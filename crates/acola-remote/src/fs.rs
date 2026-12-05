@@ -9,8 +9,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use acola_proto::{
@@ -56,6 +58,42 @@ pub trait Upstream: Send + Sync {
     fn wdata(&self, content: u64, offset: u64, bytes: Vec<u8>);
     /// Jobs of `class` not written yet.
     fn queued(&self, class: Class) -> usize;
+}
+
+/// A job that runs outside the file system's lock.
+pub type Job = Box<dyn FnOnce() + Send>;
+
+/// Where the copies a staged write waits for run: a thread of their own in the agent, inline
+/// after the lock is released in tests.
+pub trait Spawn: Send + Sync {
+    fn spawn(&self, job: Job);
+}
+
+/// Runs jobs in order on one thread, `acola-copy`, which ends when this is dropped.
+pub struct CopyThread(mpsc::Sender<Job>);
+
+impl CopyThread {
+    pub fn new() -> io::Result<CopyThread> {
+        let (tx, rx) = mpsc::channel::<Job>();
+        thread::Builder::new()
+            .name("acola-copy".into())
+            .spawn(move || {
+                for job in rx {
+                    // Already reported by the panic hook; the next copies still run.
+                    let _ = panic::catch_unwind(AssertUnwindSafe(job));
+                }
+            })?;
+        Ok(CopyThread(tx))
+    }
+}
+
+impl Spawn for CopyThread {
+    fn spawn(&self, job: Job) {
+        // The thread is gone: run it here rather than leave its waiters.
+        if let Err(mpsc::SendError(job)) = self.0.send(job) {
+            job();
+        }
+    }
 }
 
 /// An object's attributes as the build sees them.
@@ -253,7 +291,8 @@ impl Chunks {
     }
 }
 
-/// A content copied up for writing: the staging file being filled.
+/// A content copied up for writing, or a frozen staged file copied for a rewrite: the staging
+/// file being filled.
 struct Copy {
     blob: Arc<Blob>,
     failed: Option<Errno>,
@@ -296,6 +335,59 @@ pub struct Due {
     mtime: i64,
 }
 
+/// A copy into a new staged file `to`, made outside the lock; the copy entry of `ino` waits for
+/// it.
+enum Work {
+    /// A file whose every chunk is in the store, at the version of `chunks`.
+    Store {
+        ino: Ino,
+        to: Arc<Blob>,
+        chunks: Vec<Arc<[u8]>>,
+        size: u64,
+    },
+    /// A frozen staged file an upload reads, for the build to write again (D13).
+    Thaw {
+        ino: Ino,
+        from: Arc<Blob>,
+        to: Arc<Blob>,
+        size: u64,
+    },
+}
+
+/// Where a test makes a copy panic.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum Fault {
+    None,
+    /// While it copies.
+    Run,
+    /// While it ends, under the lock.
+    Done,
+}
+
+impl Work {
+    fn ino(&self) -> Ino {
+        match self {
+            Work::Store { ino, .. } | Work::Thaw { ino, .. } => *ino,
+        }
+    }
+
+    fn run(&self) -> io::Result<()> {
+        match self {
+            Work::Store { to, chunks, .. } => {
+                let file = to.file()?;
+                let mut at = 0;
+                for c in chunks {
+                    file.write_all_at(c, at)?;
+                    at += CHUNK;
+                }
+                Ok(())
+            }
+            Work::Thaw { from, to, size, .. } => copy_file(&*from.file()?, &*to.file()?, *size),
+        }
+    }
+}
+
 type Retry = Box<dyn FnOnce(&mut State, &dyn Upstream) + Send>;
 
 pub struct State {
@@ -314,6 +406,8 @@ pub struct State {
     inflight: HashMap<(Ino, u64), Option<Errno>>,
     copies: HashMap<Ino, Copy>,
     copy_wait: HashMap<Ino, Vec<Retry>>,
+    /// Copies to start once the lock is released.
+    work: Vec<Work>,
     store: Store,
     staging: Arc<Staging>,
     /// Open handles: inode and whether it may write.
@@ -331,10 +425,19 @@ pub struct State {
 }
 
 /// The remote file system: [`State`] behind a lock, and where its messages go.
+///
+/// Lock order: the state's lock, then the staging's cache of open files. Copies of staged files
+/// (`Work`) run with neither held, on `spawn`, and take the state's lock to finish.
 pub struct Fs {
     state: Mutex<State>,
     up: Arc<dyn Upstream>,
     staging: Arc<Staging>,
+    spawn: Arc<dyn Spawn>,
+    /// Itself, for the copies to report back.
+    me: Weak<Fs>,
+    /// Where the tests make a copy panic: [`Fault`].
+    #[cfg(test)]
+    fault: std::sync::atomic::AtomicU8,
 }
 
 fn now_ns() -> i64 {
@@ -366,7 +469,8 @@ enum Writable {
 }
 
 impl Fs {
-    /// A file system of the tree whose root is `root` with `attr`, staging writes in `staging`.
+    /// A file system of the tree whose root is `root` with `attr`, staging writes in `staging`;
+    /// copies of staged files run on `spawn`.
     pub fn new(
         root: NodeRef,
         attr: &acola_proto::Attr<'_>,
@@ -374,7 +478,8 @@ impl Fs {
         store_cap: u64,
         read_only: bool,
         up: Arc<dyn Upstream>,
-    ) -> Fs {
+        spawn: Arc<dyn Spawn>,
+    ) -> Arc<Fs> {
         let mut s = State {
             nodes: HashMap::new(),
             by_ref: HashMap::new(),
@@ -390,6 +495,7 @@ impl Fs {
             inflight: HashMap::new(),
             copies: HashMap::new(),
             copy_wait: HashMap::new(),
+            work: Vec::new(),
             store: Store::new(store_cap),
             staging: staging.clone(),
             handles: HashMap::new(),
@@ -402,20 +508,95 @@ impl Fs {
         };
         let ino = s.learn(root, attr);
         debug_assert_eq!(ino, ROOT);
-        Fs {
+        Arc::new_cyclic(|me| Fs {
             state: Mutex::new(s),
             up,
             staging,
-        }
+            spawn,
+            me: me.clone(),
+            #[cfg(test)]
+            fault: std::sync::atomic::AtomicU8::new(Fault::None as u8),
+        })
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Runs `f` on the state, then starts the copies it left, with the lock released.
     fn with<R>(&self, f: impl FnOnce(&mut State, &dyn Upstream) -> R) -> R {
-        let mut s = self.lock();
-        f(&mut s, &*self.up)
+        let (r, work) = {
+            let mut s = self.lock();
+            let r = f(&mut s, &*self.up);
+            (r, std::mem::take(&mut s.work))
+        };
+        self.start(work);
+        r
+    }
+
+    fn start(&self, work: Vec<Work>) {
+        for w in work {
+            let me = self.me.clone();
+            #[cfg(test)]
+            let fault = self.fault.load(std::sync::atomic::Ordering::SeqCst);
+            self.spawn.spawn(Box::new(move || {
+                // A panic fails the copy instead of leaving its waiters.
+                let r = panic::catch_unwind(AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    if fault == Fault::Run as u8 {
+                        panic!("a copy panics (test)");
+                    }
+                    w.run()
+                }))
+                .unwrap_or_else(|_| Err(io::Error::other("the copy panicked")));
+                if let Some(fs) = me.upgrade() {
+                    fs.copy_done(w, r);
+                }
+            }));
+        }
+    }
+
+    /// A copy ended: its waiters run, and may leave copies to start.
+    fn copy_done(&self, w: Work, r: io::Result<()>) {
+        let ino = w.ino();
+        let (work, dropped) = {
+            let mut s = self.lock();
+            let ended = panic::catch_unwind(AssertUnwindSafe(|| {
+                #[cfg(test)]
+                if self.fault.load(std::sync::atomic::Ordering::SeqCst) == Fault::Done as u8 {
+                    panic!("a copy's end panics (test)");
+                }
+                s.copy_done(&*self.up, w, r);
+            }));
+            // A panic part way: the copy is forgotten, so a later open copies again, and the
+            // waiters not run yet are dropped, which answers their FUSE requests with EIO.
+            let dropped = match ended {
+                Ok(()) => None,
+                Err(_) => {
+                    s.copies.remove(&ino);
+                    s.copy_wait.remove(&ino)
+                }
+            };
+            (std::mem::take(&mut s.work), dropped)
+        };
+        drop(dropped);
+        self.start(work);
+    }
+
+    /// Makes the copies started from now on panic at `fault`.
+    #[cfg(test)]
+    pub(crate) fn set_fault(&self, fault: Fault) {
+        self.fault
+            .store(fault as u8, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The state's lock is held, by this thread or another.
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        matches!(
+            self.state.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
 
     /// A message from the local side for the file system: listings, data, errors, APPLIED.
@@ -1133,24 +1314,43 @@ impl State {
         }
         let n = &self.nodes[&ino];
         let empty = size == Some(0) || (n.staged.is_none() && n.size == 0);
-        if n.staged.is_some() {
-            return self.thaw(ino, empty).map(Writable::Ready);
+        if let Some(st) = &n.staged {
+            if !st.frozen || empty || n.size == 0 {
+                return self.thaw(ino, empty).map(Writable::Ready);
+            }
+            // The copy for a rewrite, off the lock.
+            let (from, size) = (st.blob.clone(), n.size);
+            let (to, _) = self.staging_file()?;
+            self.copies.insert(ino, Copy::new(to.clone()));
+            self.work.push(Work::Thaw {
+                ino,
+                from,
+                to,
+                size,
+            });
+            return Ok(Writable::Wait);
         }
         let (blob, file) = self.staging_file()?;
         if empty {
             self.stage(ino, blob);
             return Ok(Writable::Ready(file));
         }
-        // Copy up: every chunk from the store, or the whole file from the local side.
+        // Copy up: every chunk from the store, off the lock, or the whole file from the local
+        // side.
         let (r, version, size) = (n.r, n.version, n.size);
         let chunks = size.div_ceil(CHUNK);
         if (0..chunks).all(|c| self.store.contains((ino, c), version)) {
-            for c in 0..chunks {
-                let bytes = self.store.get((ino, c), version).unwrap();
-                file.write_all_at(&bytes, c * CHUNK).map_err(io_errno)?;
-            }
-            self.stage(ino, blob);
-            return Ok(Writable::Ready(file));
+            let chunks = (0..chunks)
+                .map(|c| self.store.get((ino, c), version).unwrap())
+                .collect();
+            self.copies.insert(ino, Copy::new(blob.clone()));
+            self.work.push(Work::Store {
+                ino,
+                to: blob,
+                chunks,
+                size,
+            });
+            return Ok(Writable::Wait);
         }
         let req = self.new_req();
         self.pending.insert(req, Pending::Copy(ino));
@@ -1169,7 +1369,8 @@ impl State {
     }
 
     /// The staged file to write to. An upload reads a frozen one, so a rewrite goes to a copy
-    /// (D13), or to a new empty file with `empty`.
+    /// (D13), or to a new empty file with `empty`. Copies here under the lock: [`State::writable`]
+    /// leaves a non-empty one to [`Work::Thaw`]; a write reaches here only while the build ends.
     fn thaw(&mut self, ino: Ino, empty: bool) -> Result<Arc<File>, Errno> {
         let n = &self.nodes[&ino];
         let st = n.staged.as_ref().ok_or(libc::EIO)?;
@@ -1211,6 +1412,56 @@ impl State {
         if let Some(st) = self.nodes.get_mut(&ino).and_then(|n| n.staged.as_mut()) {
             st.dirty = true;
             self.dirty.insert(ino);
+        }
+    }
+
+    /// A copy made off the lock ended.
+    fn copy_done(&mut self, up: &dyn Upstream, w: Work, r: io::Result<()>) {
+        let (Work::Store { ino, to, .. } | Work::Thaw { ino, to, .. }) = &w;
+        let ino = *ino;
+        // Always the copy entry's own: `writable` starts no other copy of `ino` while it is
+        // there.
+        let Some(c) = self
+            .copies
+            .get_mut(&ino)
+            .filter(|c| Arc::ptr_eq(&c.blob, to))
+        else {
+            return;
+        };
+        match (w, r) {
+            (_, Err(e)) => {
+                c.failed = Some(io_errno(e));
+                self.copied(up, ino, None);
+            }
+            (Work::Store { size, .. }, Ok(())) => self.copied(up, ino, Some(size)),
+            (Work::Thaw { from, size, .. }, Ok(())) => self.thawed(up, ino, &from, size),
+        }
+    }
+
+    /// A frozen file's copy is made: the build writes to it from now on.
+    fn thawed(&mut self, up: &dyn Upstream, ino: Ino, from: &Arc<Blob>, size: u64) {
+        let to = self.copies.remove(&ino).unwrap().blob;
+        match self.nodes.get_mut(&ino).map(|n| &mut n.staged) {
+            Some(Some(st)) if Arc::ptr_eq(&st.blob, from) => (st.blob, st.frozen) = (to, false),
+            // Its last name went while no handle was open, and the frozen content with it: the
+            // opens waiting get the copy, as those of a copy-up do, and it goes at their last
+            // close.
+            Some(None) => {
+                self.nodes.get_mut(&ino).unwrap().size = size;
+                self.stage(ino, to);
+                self.nodes
+                    .get_mut(&ino)
+                    .unwrap()
+                    .staged
+                    .as_mut()
+                    .unwrap()
+                    .dirty = false;
+            }
+            // Thawed meanwhile by a write while the build ended: this copy goes.
+            _ => {}
+        }
+        for retry in self.copy_wait.remove(&ino).unwrap_or_default() {
+            retry(self, up);
         }
     }
 

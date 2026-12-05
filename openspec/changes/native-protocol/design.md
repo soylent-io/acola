@@ -862,7 +862,9 @@ Scheduling:
   session's files go with the next one or with the tree's expiry (D24). A file is journaled
   100 ms after its last close: CLOSE_WRITE leaves then, not at the close, so write-then-rename
   journals CREATE, RENAME, CLOSE_WRITE and then SETATTR with the build's mtime, and sends the
-  content once. A write during the file's upload goes to a copy. A copy is complete when the
+  content once. A write during the file's upload goes to a copy. That copy, and a copy-up whose
+  chunks are all in the content store, are made on the agent's copy thread outside the file
+  system's lock; an open or truncate that needs one waits for it. A copy is complete when the
   bytes received add up to the size the piece with eof gives, and the staged file is cut to that
   size. A piece at another version than the ones before it starts the count again if it is at
   offset 0, as the client's whole READ restarts when the file changes under it (D9); at another
@@ -874,6 +876,11 @@ Scheduling:
     piece and no second READ; a copy restarted from offset 0 at a newer, shorter version keeps
     exactly its bytes, and one with pieces of two versions fails with EIO and is asked again
     (`acola-remote` tests).
+  - [v] Fixed 2026-12-06: those copies ran under the file system's lock, so a large output
+    rewritten during its upload held up every request of the build until it was copied. Test: a
+    copy of a frozen file and a copy-up from the store are handed over with the lock released
+    while reads go on; an open waiting for a copy whose file lost its last name meanwhile gets
+    the copy (`acola-remote` tests).
   - [v] Fixed 2026-12-06: a read waiting for a copy-up that failed parked again on the failed
     copy and waited for the next copy-up of the file, which might never come, so the reader hung.
     It now reads the local content. Test: a read during a copy-up answered with ERR gets the

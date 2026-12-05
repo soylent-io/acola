@@ -195,6 +195,8 @@ once your tree has them all, unless a result cannot be applied (70) or the conne
   the build's mtime, and the content travels once.
 - An upload is cancelled when the build unlinks the file, or renames another file over it, before
   it has gone; a write during its upload goes to a copy.
+- That copy, and a copy-up from content already in the agent's store, run on a thread of their
+  own: the open that needs it waits, the build's other requests do not.
 - A file of 1 MiB or more carries its BLAKE3 hash in CLOSE_WRITE. The client keeps the file it
   would replace when size and hash match, and answers in APPLIED; content follows only for a
   file the client does not have. This is the only per-file round trip, and those round trips

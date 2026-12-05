@@ -11,7 +11,7 @@ use acola_proto::{
     Message, NAME_MAX, NodeRef, RemoteMsg,
 };
 
-use crate::fs::{Attr, Done, Errno, Fs, ROOT, SetAttrs, Upstream};
+use crate::fs::{Attr, Done, Errno, Fs, Job, ROOT, SetAttrs, Spawn, Upstream};
 use crate::staging::Staging;
 use crate::store::CHUNK;
 
@@ -69,6 +69,52 @@ fn attr(kind: Kind, size: u64) -> WireAttr<'static> {
     }
 }
 
+/// Runs a copy as soon as it is handed over, which is after the lock is released.
+struct Inline;
+
+impl Spawn for Inline {
+    fn spawn(&self, job: Job) {
+        job();
+    }
+}
+
+/// Keeps copies until [`Deferred::run_all`]; notes whether the lock was held when one came.
+#[derive(Default)]
+struct Deferred {
+    fs: std::sync::OnceLock<std::sync::Weak<Fs>>,
+    jobs: Mutex<Vec<Job>>,
+    under_lock: std::sync::atomic::AtomicBool,
+}
+
+impl Spawn for Deferred {
+    fn spawn(&self, job: Job) {
+        if self
+            .fs
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|fs| fs.is_locked())
+        {
+            self.under_lock
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.jobs.lock().unwrap().push(job);
+    }
+}
+
+impl Deferred {
+    /// Runs the copies handed over so far; returns how many.
+    fn run_all(&self) -> usize {
+        let jobs = std::mem::take(&mut *self.jobs.lock().unwrap());
+        let n = jobs.len();
+        jobs.into_iter().for_each(|job| job());
+        assert!(
+            !self.under_lock.load(std::sync::atomic::Ordering::SeqCst),
+            "a copy was handed over under the lock"
+        );
+        n
+    }
+}
+
 struct T {
     up: Arc<Up>,
     fs: Arc<Fs>,
@@ -81,17 +127,30 @@ fn setup() -> T {
 }
 
 fn setup_with(read_only: bool) -> T {
+    setup_spawn(read_only, Arc::new(Inline))
+}
+
+/// A file system whose copies wait for [`Deferred::run_all`].
+fn setup_deferred() -> (T, Arc<Deferred>) {
+    let spawn = Arc::new(Deferred::default());
+    let t = setup_spawn(false, spawn.clone());
+    let _ = spawn.fs.set(Arc::downgrade(&t.fs));
+    (t, spawn)
+}
+
+fn setup_spawn(read_only: bool, spawn: Arc<dyn Spawn>) -> T {
     let dir = tempfile::tempdir().unwrap();
     let staging = Staging::new(dir.path(), STAGING_CAP).unwrap();
     let up = Arc::new(Up::default());
-    let fs = Arc::new(Fs::new(
+    let fs = Fs::new(
         NodeRef(2),
         &attr(Kind::Dir, 0),
         staging.clone(),
         64 << 20,
         read_only,
         up.clone(),
-    ));
+        spawn,
+    );
     T {
         up,
         fs,
@@ -773,6 +832,142 @@ fn a_rewrite_during_the_upload_writes_to_a_copy() {
     t.fs.close_write(d, None);
     // The first content's upload is replaced by the second's.
     assert_eq!(t.fs.stats().upload_cancelled, 1);
+}
+
+/// Writes `o` with `data` and journals it: its staged file is frozen for the upload.
+fn frozen_file(t: &T, data: &[u8]) -> (u64, Arc<crate::staging::Blob>) {
+    let (o, fh) = write_file(t, "o", data);
+    t.fs.release(fh);
+    let d = t.fs.take_due(true).pop().unwrap();
+    let frozen = d.blob.clone();
+    t.fs.close_write(d, None);
+    (o, frozen)
+}
+
+fn read_blob(blob: &crate::staging::Blob, len: usize) -> Vec<u8> {
+    let mut buf = vec![0; len];
+    std::os::unix::fs::FileExt::read_exact_at(&*blob.file().unwrap(), &mut buf, 0).unwrap();
+    buf
+}
+
+#[test]
+fn a_thaw_copy_runs_outside_the_lock() {
+    let (t, spawn) = setup_deferred();
+    listed(&t, &[]);
+    let (o, frozen) = frozen_file(&t, b"first");
+    let (done, rx) = answer();
+    t.fs.open(o, true, false, done);
+    pending(&rx);
+    // Meanwhile the file system answers, and reads get the frozen content.
+    let (done, read) = answer();
+    t.fs.read(o, 0, 100, done);
+    assert_eq!(now(&read).unwrap(), b"first");
+    let (done, again) = answer();
+    t.fs.open(o, true, false, done);
+    pending(&again);
+    assert_eq!(spawn.run_all(), 1, "one copy for both opens");
+    let fh = now(&rx).unwrap();
+    now(&again).unwrap();
+    t.fs.write(fh, 0, b"FIRST").unwrap();
+    assert_eq!(
+        read_blob(&frozen, 5),
+        b"first",
+        "the upload's content stays"
+    );
+    let (done, read) = answer();
+    t.fs.read(o, 0, 100, done);
+    assert_eq!(now(&read).unwrap(), b"FIRST");
+}
+
+#[test]
+fn a_store_copy_up_runs_outside_the_lock() {
+    let (t, spawn) = setup_deferred();
+    listed(&t, &[(b"f", 12, Kind::File, 4)]);
+    let f = ino(&t, ROOT, "f");
+    let (done, read) = answer();
+    t.fs.read(f, 0, 100, done);
+    data(&t, req_of(&t.up.take(), "READ"), 12, 0, true, b"abcd");
+    assert_eq!(now(&read).unwrap(), b"abcd");
+    let (done, rx) = answer();
+    t.fs.open(f, true, false, done);
+    pending(&rx);
+    assert!(t.up.take().is_empty(), "copied from the store");
+    assert_eq!(spawn.run_all(), 1);
+    let fh = now(&rx).unwrap();
+    t.fs.write(fh, 4, b"ef").unwrap();
+    let (done, read) = answer();
+    t.fs.read(f, 0, 100, done);
+    assert_eq!(now(&read).unwrap(), b"abcdef");
+}
+
+#[test]
+fn an_open_waiting_for_the_thaw_copy_of_a_file_unlinked_meanwhile_gets_the_copy() {
+    let (t, spawn) = setup_deferred();
+    listed(&t, &[]);
+    let (o, _) = frozen_file(&t, b"first");
+    let (done, rx) = answer();
+    t.fs.open(o, true, false, done);
+    pending(&rx);
+    op(|d| t.fs.unlink(ROOT, b"o", false, d)).unwrap();
+    assert_eq!(spawn.run_all(), 1);
+    let fh = now(&rx).unwrap();
+    t.fs.write(fh, 0, b"F").unwrap();
+    let (done, read) = answer();
+    t.fs.read(o, 0, 100, done);
+    assert_eq!(now(&read).unwrap(), b"First");
+    t.fs.release(fh);
+    assert!(t.fs.take_due(true).is_empty(), "no name to journal");
+    let left = std::fs::read_dir(t.fs.staging_dir()).unwrap().count();
+    assert_eq!(left, 0, "the frozen file and the copy are gone");
+}
+
+#[test]
+fn a_copy_that_panics_fails_its_open_and_is_made_again() {
+    let (t, spawn) = setup_deferred();
+    listed(&t, &[]);
+    let (o, _) = frozen_file(&t, b"first");
+    t.fs.set_fault(crate::fs::Fault::Run);
+    let (done, rx) = answer();
+    t.fs.open(o, true, false, done);
+    assert_eq!(spawn.run_all(), 1);
+    assert_eq!(now(&rx), Err(libc::EIO));
+    t.fs.set_fault(crate::fs::Fault::None);
+    let (done, rx) = answer();
+    t.fs.open(o, true, false, done);
+    pending(&rx);
+    assert_eq!(spawn.run_all(), 1, "the failed copy is gone");
+    now(&rx).unwrap();
+}
+
+#[test]
+fn a_panic_while_a_copy_ends_drops_its_waiters_and_the_copy() {
+    let (t, spawn) = setup_deferred();
+    listed(&t, &[]);
+    let (o, _) = frozen_file(&t, b"first");
+    t.fs.set_fault(crate::fs::Fault::Done);
+    let (done, rx) = answer();
+    t.fs.open(o, true, false, done);
+    assert_eq!(spawn.run_all(), 1);
+    // Dropped unanswered: fuser answers such a request with EIO.
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(1)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+    t.fs.set_fault(crate::fs::Fault::None);
+    let (done, rx) = answer();
+    t.fs.open(o, true, false, done);
+    pending(&rx);
+    assert_eq!(spawn.run_all(), 1, "the copy is made again");
+    now(&rx).unwrap();
+}
+
+#[test]
+fn the_copy_thread_outlives_a_panicking_job() {
+    let copies = crate::fs::CopyThread::new().unwrap();
+    let (tx, rx) = channel();
+    copies.spawn(Box::new(|| panic!("a copy failed")));
+    copies.spawn(Box::new(move || tx.send(()).unwrap()));
+    rx.recv_timeout(Duration::from_secs(1)).unwrap();
 }
 
 #[test]

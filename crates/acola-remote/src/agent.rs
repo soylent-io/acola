@@ -21,7 +21,7 @@ use acola_proto::{
     Stream,
 };
 
-use crate::fs::{Fs, Upstream};
+use crate::fs::{CopyThread, Fs, Upstream};
 use crate::platform::{self, Launch};
 use crate::staging::{OPEN_CAP, Staging};
 use crate::{store, workdir};
@@ -175,8 +175,9 @@ fn frame(h: &Handle, s: &Shared, opts: &Options, ty: u8, body: &[u8]) -> Result<
                 store::default_cap(),
                 opts.read_only,
                 Arc::new(Lane(h.clone())),
+                Arc::new(CopyThread::new()?),
             );
-            let _ = s.fs.set(Arc::new(fs));
+            let _ = s.fs.set(fs);
             let _ = s.work.set(work);
             h.send(Job::message(&RemoteMsg::Hello(RemoteHello {
                 head: HelloHead::ours(OFFER),
