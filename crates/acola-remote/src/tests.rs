@@ -726,6 +726,26 @@ fn a_copy_with_pieces_of_two_versions_fails_and_is_asked_again() {
 }
 
 #[test]
+fn a_read_waiting_for_a_failed_copy_up_reads_the_local_content() {
+    let t = setup();
+    listed(&t, &[(b"f", 12, Kind::File, 4)]);
+    let f = ino(&t, ROOT, "f");
+    let (done, open) = answer();
+    t.fs.open(f, true, false, done);
+    let copy = req_of(&t.up.take(), "READ");
+    let (done, read) = answer();
+    t.fs.read(f, 0, 100, done);
+    pending(&read);
+    t.fs.on_msg(&LocalMsg::Err(ErrReply {
+        req: copy,
+        errno: libc::EACCES as u32,
+    }));
+    assert_eq!(now(&open), Err(libc::EACCES));
+    data(&t, req_of(&t.up.take(), "READ"), 12, 0, true, b"abcd");
+    assert_eq!(now(&read).unwrap(), b"abcd");
+}
+
+#[test]
 fn an_agent_error_is_counted() {
     let t = setup();
     t.fs.note_error();

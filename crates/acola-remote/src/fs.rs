@@ -1305,8 +1305,9 @@ impl State {
                 });
             return done(self, r.map_err(io_errno));
         }
-        if self.copies.contains_key(&ino) {
-            // Content being copied up: read it once it is staged.
+        if self.copies.get(&ino).is_some_and(|c| c.failed.is_none()) {
+            // Content being copied up: read it once it is staged. A failed copy's waiters read
+            // the local content instead of waiting for the next copy.
             return self
                 .copy_wait
                 .entry(ino)

@@ -874,6 +874,10 @@ Scheduling:
     piece and no second READ; a copy restarted from offset 0 at a newer, shorter version keeps
     exactly its bytes, and one with pieces of two versions fails with EIO and is asked again
     (`acola-remote` tests).
+  - [v] Fixed 2026-12-06: a read waiting for a copy-up that failed parked again on the failed
+    copy and waited for the next copy-up of the file, which might never come, so the reader hung.
+    It now reads the local content. Test: a read during a copy-up answered with ERR gets the
+    file's content from a READ of its own (`acola-remote` tests).
   - [v] Fixed 2026-12-05: staging files were unlinked at creation, so each staged file held a
     descriptor until the session ended. After about 1,000 written files, past the agent's soft
     `RLIMIT_NOFILE` of 1024, every create failed with EMFILE: `git checkout .` of Jellyfin could
