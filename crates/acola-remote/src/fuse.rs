@@ -28,7 +28,9 @@ const OPTIONS: InitFlags = InitFlags::FUSE_ASYNC_READ
     .union(InitFlags::FUSE_CACHE_SYMLINKS)
     .union(InitFlags::FUSE_MAX_PAGES)
     .union(InitFlags::FUSE_EXPLICIT_INVAL_DATA)
-    .union(InitFlags::FUSE_ATOMIC_O_TRUNC);
+    .union(InitFlags::FUSE_ATOMIC_O_TRUNC)
+    // Shared mmap of a direct-I/O handle (an append at a stale size); ENODEV without it.
+    .union(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP);
 
 pub struct Fuse {
     fs: Arc<Fs>,
@@ -310,12 +312,22 @@ impl Filesystem for Fuse {
     ) {
         let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
         let truncate = flags.0 & libc::O_TRUNC != 0;
+        let append = flags.0 & libc::O_APPEND != 0;
         self.fs.open(
             ino.0,
             write,
             truncate,
+            append,
+            // Direct I/O only for an append at a size the kernel may have wrong
+            // (`append_direct_io`); without KEEP_CACHE the open also drops the pages it cached
+            // at that size. Not covered: `O_APPEND` set later with `fcntl`, `pwritev2` with
+            // `RWF_APPEND` on a handle without it, and `pwritev2` with `RWF_NOAPPEND` on a
+            // direct I/O append handle.
             Box::new(move |r| match r {
-                Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE),
+                Ok(o) if o.direct_io => {
+                    reply.opened(FileHandle(o.fh), FopenFlags::FOPEN_DIRECT_IO);
+                }
+                Ok(o) => reply.opened(FileHandle(o.fh), FopenFlags::FOPEN_KEEP_CACHE),
                 Err(e) => reply.error(errno(e)),
             }),
         );
@@ -351,11 +363,17 @@ impl Filesystem for Fuse {
         offset: u64,
         data: &[u8],
         _write_flags: WriteFlags,
-        _flags: OpenFlags,
+        flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.fs.write(fh.0, offset, data) {
+        // The kernel appends at the size it has, which may be stale: see `open`.
+        let r = if flags.0 & libc::O_APPEND != 0 {
+            self.fs.append(fh.0, offset, data)
+        } else {
+            self.fs.write(fh.0, offset, data)
+        };
+        match r {
             Ok(n) => reply.written(n),
             Err(e) => reply.error(errno(e)),
         }

@@ -187,8 +187,11 @@ once your tree has them all, unless a result cannot be applied (70) or the conne
 
 - Writes go to the session's staging directory, `~/.acola/work/<tree id>/staging/<session>/`
   (mode 0700, files created with `O_EXCL`, opened with `O_NOFOLLOW`); the first write to an
-  existing file copies it there, and goes on once every byte of the file has arrived. `write`
-  and `close` never wait on the network.
+  existing file copies it there, and goes on once every byte of the file has arrived. A file
+  listed as empty is copied too, unless the open truncates it: it may have content by now.
+  Appends (`O_APPEND`) go to the end of the staged file. One at a size the kernel may have
+  wrong goes with direct I/O; the agent cannot always tell, so it errs towards direct I/O (D13
+  says what that leaves). `write` and `close` never wait on the network.
 - Every change goes into an ordered journal: CREATE, MKDIR, SYMLINK, LINK, UNLINK, RMDIR, RENAME,
   SETATTR. A file is journaled 100 ms after its last close with CLOSE_WRITE, which refers to its
   staged content. So write-then-rename journals CREATE, RENAME, CLOSE_WRITE, then SETATTR with

@@ -5,7 +5,7 @@
 //! Operations answer through a callback, at once or when the data they wait for arrives, so no
 //! thread blocks on the network. The FUSE adapter (`fuse.rs`) and the tests drive the same code.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -215,6 +215,10 @@ struct Node {
     kind: Kind,
     mode: u32,
     size: u64,
+    /// `size` moved (a copy-up, a newer listing or a read at the end of a newer version) since
+    /// the kernel last surely took it: the kernel may hold another size. Cleared only by a
+    /// reply the kernel always applies; it may drop an attribute reply that races a write.
+    diverged: bool,
     /// Set by the build; else the mtime.
     atime: Option<i64>,
     mtime: i64,
@@ -412,6 +416,9 @@ pub struct State {
     staging: Arc<Staging>,
     /// Open handles: inode and whether it may write.
     handles: HashMap<u64, (Ino, bool)>,
+    /// Handles opened with direct I/O for an append: only their appends go to the end of the
+    /// staged file. The kernel's offset is right on every other handle.
+    appends: HashSet<u64>,
     dir_snapshots: HashMap<u64, Arc<Vec<DirItem>>>,
     uploads: VecDeque<Upload>,
     /// Every inode with dirty staged content, and some whose content no longer is:
@@ -464,6 +471,20 @@ fn timed<T: 'static>(data: bool, done: Done<T>) -> Then<T> {
     })
 }
 
+/// An open file's handle, and whether the kernel must not cache its data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Opened {
+    pub fh: u64,
+    pub direct_io: bool,
+}
+
+/// An `O_APPEND` handle goes without the page cache when the kernel's size may not be the
+/// file's: the kernel appends at the size it has and would cache the bytes there, while
+/// [`Fs::append`] puts them at the end of the staged file. Every other handle keeps the cache.
+pub fn append_direct_io(append: bool, diverged: bool) -> bool {
+    append && diverged
+}
+
 /// What a staged write needs first.
 enum Writable {
     Ready(Arc<File>),
@@ -501,6 +522,7 @@ impl Fs {
             store: Store::new(store_cap),
             staging: staging.clone(),
             handles: HashMap::new(),
+            appends: HashSet::new(),
             dir_snapshots: HashMap::new(),
             uploads: VecDeque::new(),
             dirty: BTreeSet::new(),
@@ -650,9 +672,9 @@ impl Fs {
     }
 
     /// Opens a file; `write` asks for write access, copying local content up first unless
-    /// `truncate`.
-    pub fn open(&self, ino: Ino, write: bool, truncate: bool, done: Done<u64>) {
-        self.with(|s, up| s.open(up, ino, write, truncate, timed(true, done)));
+    /// `truncate`; `append` is `O_APPEND`.
+    pub fn open(&self, ino: Ino, write: bool, truncate: bool, append: bool, done: Done<Opened>) {
+        self.with(|s, up| s.open(up, ino, write, truncate, append, timed(true, done)));
     }
 
     pub fn release(&self, fh: u64) {
@@ -664,7 +686,15 @@ impl Fs {
     }
 
     pub fn write(&self, fh: u64, offset: u64, data: &[u8]) -> Result<u32, Errno> {
-        self.lock().write(fh, offset, data)
+        self.lock().write(fh, offset, false, data)
+    }
+
+    /// A write through a handle with `O_APPEND`. The kernel appends at the size it has, which
+    /// a copy-up may have left smaller: on a handle opened with direct I/O for that
+    /// ([`append_direct_io`]) the bytes go to the end of the staged file. Every other handle
+    /// writes at `offset`, which is right there, also for a `pwritev2` with `RWF_NOAPPEND`.
+    pub fn append(&self, fh: u64, offset: u64, data: &[u8]) -> Result<u32, Errno> {
+        self.lock().write(fh, offset, true, data)
     }
 
     pub fn create(&self, parent: Ino, name: &[u8], mode: u32, done: Done<(Attr, u64)>) {
@@ -858,6 +888,7 @@ impl State {
             kind,
             mode,
             size: 0,
+            diverged: false,
             atime: None,
             mtime: t,
             ctime: t,
@@ -881,12 +912,17 @@ impl State {
     fn learn(&mut self, r: NodeRef, a: &acola_proto::Attr<'_>) -> Ino {
         if let Some(&ino) = self.by_ref.get(&r) {
             let n = self.nodes.get_mut(&ino).unwrap();
-            if n.staged.is_none() && n.listing.as_ref().is_none_or(|l| !l.is_complete()) {
+            // Not while a copy-up is in flight either: it gives the size when it ends.
+            if n.staged.is_none()
+                && !self.copies.contains_key(&ino)
+                && n.listing.as_ref().is_none_or(|l| !l.is_complete())
+            {
                 if n.version != a.ctime as u64 {
                     for c in 0..n.size.div_ceil(CHUNK).max(1) {
                         self.store.remove((ino, c));
                     }
                 }
+                n.diverged |= n.size != a.size;
                 (n.kind, n.mode, n.size, n.mtime, n.ctime) =
                     (a.kind, a.mode, a.size, a.mtime, a.ctime);
                 n.version = a.ctime as u64;
@@ -1027,18 +1063,27 @@ impl State {
         match self.pending.get_mut(&req) {
             Some(Pending::Chunks(p)) => {
                 let ino = p.ino;
+                let copying = self.copies.contains_key(&ino);
                 let Some(n) = self.nodes.get_mut(&ino) else {
                     self.pending.remove(&req);
                     return;
                 };
-                if n.version != d.version {
+                // Replies come in any order: this one may be older than the copy-up that
+                // staged the file, or than one in flight, which gives the size when it ends.
+                // The size and version of a staged file are the build's.
+                let keep = copying || n.staged.is_some();
+                if !keep && n.version != d.version {
                     // The file changed locally: these bytes are its new version.
                     n.version = d.version;
                     n.ctime = d.version as i64;
                 }
                 if d.eof {
-                    n.size = d.offset + d.bytes.len() as u64;
-                    p.end = Some(n.size.div_ceil(CHUNK));
+                    let size = d.offset + d.bytes.len() as u64;
+                    if !keep {
+                        n.diverged |= n.size != size;
+                        n.size = size;
+                    }
+                    p.end = Some(size.div_ceil(CHUNK));
                 }
                 let aligned = d.offset.is_multiple_of(CHUNK);
                 if aligned {
@@ -1255,14 +1300,23 @@ impl State {
         fh
     }
 
-    fn open(&mut self, up: &dyn Upstream, ino: Ino, write: bool, truncate: bool, done: Then<u64>) {
+    fn open(
+        &mut self,
+        up: &dyn Upstream,
+        ino: Ino,
+        write: bool,
+        truncate: bool,
+        append: bool,
+        done: Then<Opened>,
+    ) {
         let kind = match self.node(ino) {
             Ok(n) => n.kind,
             Err(e) => return done(self, Err(e)),
         };
         if !write {
             let fh = self.handle(ino, false);
-            return done(self, Ok(fh));
+            let direct_io = false;
+            return done(self, Ok(Opened { fh, direct_io }));
         }
         if self.read_only {
             return done(self, Err(libc::EROFS));
@@ -1282,19 +1336,27 @@ impl State {
                     let t = now_ns();
                     (n.size, n.mtime, n.ctime) = (0, t, t);
                 }
+                if truncate {
+                    // The kernel sets its own size to 0 after the open.
+                    n.diverged = false;
+                }
                 n.staged.as_mut().unwrap().writers += 1;
+                let direct_io = append_direct_io(append, n.diverged);
                 if truncate {
                     self.mark_dirty(ino);
                 }
                 let fh = self.handle(ino, true);
-                done(self, Ok(fh))
+                if direct_io {
+                    self.appends.insert(fh);
+                }
+                done(self, Ok(Opened { fh, direct_io }))
             }
             Ok(Writable::Wait) => {
                 self.copy_wait
                     .entry(ino)
                     .or_default()
                     .push(Box::new(move |s, up| {
-                        s.open(up, ino, write, truncate, done)
+                        s.open(up, ino, write, truncate, append, done)
                     }))
             }
         }
@@ -1315,7 +1377,9 @@ impl State {
             };
         }
         let n = &self.nodes[&ino];
-        let empty = size == Some(0) || (n.staged.is_none() && n.size == 0);
+        // A local file believed empty is copied up all the same: its size is the one listed,
+        // and it may have content since. Only the build's own files are known to be empty.
+        let empty = size == Some(0) || (n.staged.is_none() && n.size == 0 && n.r.is_remote());
         if let Some(st) = &n.staged {
             if !st.frozen || empty || n.size == 0 {
                 return self.thaw(ino, empty).map(Writable::Ready);
@@ -1341,7 +1405,9 @@ impl State {
         // side.
         let (r, version, size) = (n.r, n.version, n.size);
         let chunks = size.div_ceil(CHUNK);
-        if (0..chunks).all(|c| self.store.contains((ino, c), version)) {
+        // Not for a file listed empty: every one of no chunks is in the store, and the copy
+        // would be empty whatever the file holds now.
+        if chunks > 0 && (0..chunks).all(|c| self.store.contains((ino, c), version)) {
             let chunks = (0..chunks)
                 .map(|c| self.store.get((ino, c), version).unwrap())
                 .collect();
@@ -1475,6 +1541,7 @@ impl State {
         match (c.failed, size) {
             (None, Some(size)) if self.nodes.contains_key(&ino) => {
                 let n = self.nodes.get_mut(&ino).unwrap();
+                n.diverged |= n.size != size;
                 n.size = size;
                 self.stage(ino, c.blob);
                 // Copied, not changed yet.
@@ -1511,6 +1578,7 @@ impl State {
         let Some((ino, write)) = self.handles.remove(&fh) else {
             return;
         };
+        self.appends.remove(&fh);
         let Some(n) = self.nodes.get_mut(&ino) else {
             return;
         };
@@ -1687,18 +1755,25 @@ impl State {
         }
     }
 
-    fn write(&mut self, fh: u64, offset: u64, data: &[u8]) -> Result<u32, Errno> {
+    /// Writes `data` at `offset`, or at the end of the staged file for an `append` through a
+    /// handle in [`State::appends`].
+    fn write(&mut self, fh: u64, offset: u64, append: bool, data: &[u8]) -> Result<u32, Errno> {
         let &(ino, write) = self.handles.get(&fh).ok_or(libc::EBADF)?;
         if !write {
             return Err(libc::EBADF);
         }
         // Frozen by a CLOSE_WRITE while this handle stayed open: written to a copy.
         let file = self.thaw(ino, false)?;
-        file.write_all_at(data, offset).map_err(io_errno)?;
+        let at = if append && self.appends.contains(&fh) {
+            self.nodes[&ino].size
+        } else {
+            offset
+        };
+        file.write_all_at(data, at).map_err(io_errno)?;
         self.mark_dirty(ino);
         let n = self.nodes.get_mut(&ino).unwrap();
         let t = now_ns();
-        n.size = n.size.max(offset + data.len() as u64);
+        n.size = n.size.max(at + data.len() as u64);
         (n.mtime, n.ctime) = (t, t);
         Ok(data.len() as u32)
     }
@@ -2201,7 +2276,8 @@ impl State {
                     }
                     self.mark_dirty(ino);
                     let n = self.nodes.get_mut(&ino).unwrap();
-                    n.size = size;
+                    // The kernel takes the size of a truncation's reply.
+                    (n.size, n.diverged) = (size, false);
                     let st = n.staged.as_mut().unwrap();
                     if st.writers == 0 {
                         st.closed = Some(Instant::now());

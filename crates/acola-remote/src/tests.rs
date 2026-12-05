@@ -159,6 +159,17 @@ fn setup_spawn(read_only: bool, spawn: Arc<dyn Spawn>) -> T {
     }
 }
 
+/// Opens without `O_APPEND`; answers the handle.
+fn open_fh(fs: &Fs, ino: u64, write: bool, truncate: bool, done: Done<u64>) {
+    fs.open(
+        ino,
+        write,
+        truncate,
+        false,
+        Box::new(move |r| done(r.map(|o| o.fh))),
+    );
+}
+
 /// A callback and the receiver it answers to.
 fn answer<V: Send + 'static>() -> (Done<V>, Receiver<Result<V, Errno>>) {
     let (tx, rx) = channel();
@@ -287,7 +298,7 @@ fn concurrent_reads_of_one_small_file_send_one_request() {
     let rxs: Vec<_> = (0..64)
         .map(|_| {
             let (o, orx) = answer();
-            t.fs.open(a, false, false, o);
+            open_fh(&t.fs, a, false, false, o);
             now(&orx).unwrap();
             let (done, rx) = answer();
             t.fs.read(a, 0, 4096, done);
@@ -515,7 +526,7 @@ fn opening_with_o_trunc_empties_the_file() {
     let f = ino(&t, ROOT, "f");
     let open_trunc = || {
         let (done, rx) = answer();
-        t.fs.open(f, true, true, done);
+        open_fh(&t.fs, f, true, true, done);
         now(&rx).unwrap()
     };
     // Local content, then a staged file: both start empty.
@@ -537,7 +548,7 @@ fn a_hashed_output_waits_for_the_answer() {
     let a = ino(&t, ROOT, "lib.a");
     // Rewritten from scratch: no copy-up.
     let (done, rx) = answer();
-    t.fs.open(a, true, true, done);
+    open_fh(&t.fs, a, true, true, done);
     let fh = now(&rx).unwrap();
     let big = vec![7u8; 3 << 20];
     t.fs.write(fh, 0, &big).unwrap();
@@ -630,7 +641,7 @@ fn writing_an_existing_file_copies_it_up_first() {
     listed(&t, &[(b"log", 13, Kind::File, 4)]);
     let log = ino(&t, ROOT, "log");
     let (done, rx) = answer();
-    t.fs.open(log, true, false, done);
+    open_fh(&t.fs, log, true, false, done);
     let msgs = t.up.take();
     let req = req_of(&msgs, "READ");
     pending(&rx);
@@ -652,6 +663,148 @@ fn writing_an_existing_file_copies_it_up_first() {
     uploads(&t);
     assert_eq!(names(&t.up.take()), ["CLOSE_WRITE", "SETATTR"]);
     assert_eq!(t.fs.stats().upload_bytes, 6);
+}
+
+#[test]
+fn a_local_file_believed_empty_is_copied_up_before_a_write() {
+    let t = setup();
+    listed(&t, &[(b"f", 12, Kind::File, 0)]);
+    let f = ino(&t, ROOT, "f");
+    let (done, rx) = answer();
+    t.fs.open(f, true, false, true, done);
+    let msgs = t.up.take();
+    let req = req_of(&msgs, "READ");
+    assert!(matches!(
+        RemoteMsg::decode(msgs[0].0, &msgs[0].1).unwrap(),
+        RemoteMsg::Read(r) if r.whole
+    ));
+    pending(&rx);
+    // Written locally since it was listed.
+    data(&t, req, 12, 0, true, b"abcde");
+    let o = now(&rx).unwrap();
+    assert!(o.direct_io, "the kernel has the size listed, 0");
+    // The kernel appends at the size it has.
+    assert_eq!(t.fs.append(o.fh, 0, b"x"), Ok(1));
+    let (done, read) = answer();
+    t.fs.read(f, 0, 100, done);
+    assert_eq!(now(&read).unwrap(), b"abcdex");
+    t.fs.release(o.fh);
+    uploads(&t);
+    assert_eq!(t.fs.stats().upload_bytes, 6);
+}
+
+#[test]
+fn a_file_known_to_be_empty_is_written_without_a_copy_up() {
+    let t = setup();
+    listed(&t, &[(b"f", 12, Kind::File, 0)]);
+    let f = ino(&t, ROOT, "f");
+    // Truncated by the open.
+    let fh = op(|d| open_fh(&t.fs, f, true, true, d)).unwrap();
+    assert!(t.up.take().is_empty());
+    t.fs.release(fh);
+    // Made by the build.
+    let (n, fh) = write_file(&t, "n", b"");
+    t.fs.release(fh);
+    t.up.take();
+    let o = op(|d| t.fs.open(n, true, false, true, d)).unwrap();
+    assert!(t.up.take().is_empty());
+    assert!(!o.direct_io, "the kernel's size is right");
+    assert_eq!(t.fs.append(o.fh, 0, b"y"), Ok(1));
+    assert_eq!(t.fs.append(o.fh, 1, b"z"), Ok(1));
+    let (done, read) = answer();
+    t.fs.read(n, 0, 100, done);
+    assert_eq!(now(&read).unwrap(), b"yz");
+}
+
+#[test]
+fn only_an_append_at_a_size_the_kernel_may_have_wrong_goes_without_the_page_cache() {
+    use crate::fs::append_direct_io;
+    assert!(append_direct_io(true, true));
+    assert!(!append_direct_io(true, false));
+    assert!(!append_direct_io(false, true), "not an append");
+}
+
+#[test]
+fn a_size_that_moved_stays_in_doubt_until_a_truncation() {
+    let t = setup();
+    listed(&t, &[(b"f", 12, Kind::File, 0)]);
+    let f = ino(&t, ROOT, "f");
+    let append = |t: &T| op(|d| t.fs.open(f, true, false, true, d)).unwrap();
+    // Copied up at 5 bytes, listed at 0.
+    let (done, rx) = answer();
+    t.fs.open(f, true, false, true, done);
+    data(&t, req_of(&t.up.take(), "READ"), 12, 0, true, b"abcde");
+    let o = now(&rx).unwrap();
+    assert!(o.direct_io);
+    t.fs.release(o.fh);
+    // A GETATTR reply may be dropped by the kernel: it settles nothing.
+    assert_eq!(t.fs.getattr(f).unwrap().size, 5);
+    let o = append(&t);
+    assert!(o.direct_io, "still in doubt after a GETATTR");
+    t.fs.release(o.fh);
+    // A truncation's reply is always taken.
+    let set = SetAttrs {
+        size: Some(3),
+        ..SetAttrs::default()
+    };
+    op(|d| t.fs.setattr(f, set, d)).unwrap();
+    let o = append(&t);
+    assert!(!o.direct_io);
+    t.fs.release(o.fh);
+}
+
+#[test]
+fn only_a_direct_io_handle_appends_past_the_kernels_offset() {
+    let t = setup();
+    listed(&t, &[]);
+    let (o, fh) = write_file(&t, "o", b"abcdef");
+    t.fs.release(fh);
+    // With the page cache the kernel's offset is right, also for a pwritev2 with
+    // RWF_NOAPPEND on an O_APPEND handle.
+    let a = op(|d| t.fs.open(o, true, false, true, d)).unwrap();
+    assert!(!a.direct_io);
+    assert_eq!(t.fs.append(a.fh, 0, b"XY"), Ok(2));
+    let (done, rx) = answer();
+    t.fs.read(o, 0, 100, done);
+    assert_eq!(now(&rx).unwrap(), b"XYcdef");
+}
+
+#[test]
+fn a_late_chunk_reply_leaves_a_staged_file_alone() {
+    let t = setup();
+    listed(&t, &[(b"f", 12, Kind::File, 4)]);
+    let f = ino(&t, ROOT, "f");
+    // A read, then an append whose copy-up is answered first.
+    let (done, read) = answer();
+    t.fs.read(f, 0, 100, done);
+    let chunk = req_of(&t.up.take(), "READ");
+    let (done, rx) = answer();
+    t.fs.open(f, true, false, true, done);
+    let copy = req_of(&t.up.take(), "READ");
+    data(&t, copy, 12, 0, true, b"abcde");
+    let o = now(&rx).unwrap();
+    assert!(o.direct_io);
+    assert_eq!(t.fs.append(o.fh, 4, b"xy"), Ok(2));
+    // Sent before the file changed locally, answered after the copy.
+    data(&t, chunk, 12, 0, true, b"abcd");
+    assert_eq!(now(&read).unwrap(), b"abcdexy");
+    assert_eq!(t.fs.append(o.fh, 4, b"z"), Ok(1));
+    assert_eq!(t.fs.getattr(f).unwrap().size, 8);
+    let (done, rx) = answer();
+    t.fs.read(f, 0, 100, done);
+    assert_eq!(now(&rx).unwrap(), b"abcdexyz");
+}
+
+#[test]
+fn a_write_inside_a_file_keeps_its_size() {
+    let t = setup();
+    listed(&t, &[]);
+    let (o, fh) = write_file(&t, "o", b"abcdef");
+    assert_eq!(t.fs.write(fh, 2, b"XY"), Ok(2));
+    assert_eq!(t.fs.getattr(o).unwrap().size, 6);
+    let (done, rx) = answer();
+    t.fs.read(o, 0, 100, done);
+    assert_eq!(now(&rx).unwrap(), b"abXYef");
 }
 
 /// DATA answering `req` for `node` at version 1000.
@@ -703,7 +856,7 @@ fn a_copy_up_completes_only_when_every_piece_arrived() {
     listed(&t, &[(b"f", 14, Kind::File, content.len() as u64)]);
     let f = ino(&t, ROOT, "f");
     let (done, rx) = answer();
-    t.fs.open(f, true, false, done);
+    open_fh(&t.fs, f, true, false, done);
     let req = req_of(&t.up.take(), "READ");
     // The tail, with eof, first: the copy is not complete yet.
     for i in [3, 0, 2] {
@@ -747,7 +900,7 @@ fn a_copy_restarted_at_a_new_version_keeps_only_the_new_content() {
     listed(&t, &[(b"f", 16, Kind::File, 2 * CHUNK)]);
     let f = ino(&t, ROOT, "f");
     let (done, rx) = answer();
-    t.fs.open(f, true, false, done);
+    open_fh(&t.fs, f, true, false, done);
     let req = req_of(&t.up.take(), "READ");
     data(&t, req, 16, 0, false, &vec![1; CHUNK as usize]);
     pending(&rx);
@@ -772,14 +925,14 @@ fn a_copy_with_pieces_of_two_versions_fails_and_is_asked_again() {
     listed(&t, &[(b"f", 17, Kind::File, 2 * CHUNK)]);
     let f = ino(&t, ROOT, "f");
     let (done, rx) = answer();
-    t.fs.open(f, true, false, done);
+    open_fh(&t.fs, f, true, false, done);
     let req = req_of(&t.up.take(), "READ");
     data(&t, req, 17, 0, false, &vec![1; CHUNK as usize]);
     data_at(&t, req, 17, 2_000, CHUNK, true, &[2; 10]);
     assert_eq!(now(&rx), Err(libc::EIO));
     // A later open copies again.
     let (done, rx) = answer();
-    t.fs.open(f, true, false, done);
+    open_fh(&t.fs, f, true, false, done);
     req_of(&t.up.take(), "READ");
     pending(&rx);
 }
@@ -790,7 +943,7 @@ fn a_read_waiting_for_a_failed_copy_up_reads_the_local_content() {
     listed(&t, &[(b"f", 12, Kind::File, 4)]);
     let f = ino(&t, ROOT, "f");
     let (done, open) = answer();
-    t.fs.open(f, true, false, done);
+    open_fh(&t.fs, f, true, false, done);
     let copy = req_of(&t.up.take(), "READ");
     let (done, read) = answer();
     t.fs.read(f, 0, 100, done);
@@ -821,7 +974,7 @@ fn a_rewrite_during_the_upload_writes_to_a_copy() {
     let frozen = d.blob.clone();
     t.fs.close_write(d, None);
     let (done, rx) = answer();
-    t.fs.open(o, true, false, done);
+    open_fh(&t.fs, o, true, false, done);
     let fh = now(&rx).unwrap();
     t.fs.write(fh, 0, b"FIRST").unwrap();
     let mut buf = [0u8; 5];
@@ -856,14 +1009,14 @@ fn a_thaw_copy_runs_outside_the_lock() {
     listed(&t, &[]);
     let (o, frozen) = frozen_file(&t, b"first");
     let (done, rx) = answer();
-    t.fs.open(o, true, false, done);
+    open_fh(&t.fs, o, true, false, done);
     pending(&rx);
     // Meanwhile the file system answers, and reads get the frozen content.
     let (done, read) = answer();
     t.fs.read(o, 0, 100, done);
     assert_eq!(now(&read).unwrap(), b"first");
     let (done, again) = answer();
-    t.fs.open(o, true, false, done);
+    open_fh(&t.fs, o, true, false, done);
     pending(&again);
     assert_eq!(spawn.run_all(), 1, "one copy for both opens");
     let fh = now(&rx).unwrap();
@@ -889,7 +1042,7 @@ fn a_store_copy_up_runs_outside_the_lock() {
     data(&t, req_of(&t.up.take(), "READ"), 12, 0, true, b"abcd");
     assert_eq!(now(&read).unwrap(), b"abcd");
     let (done, rx) = answer();
-    t.fs.open(f, true, false, done);
+    open_fh(&t.fs, f, true, false, done);
     pending(&rx);
     assert!(t.up.take().is_empty(), "copied from the store");
     assert_eq!(spawn.run_all(), 1);
@@ -906,7 +1059,7 @@ fn an_open_waiting_for_the_thaw_copy_of_a_file_unlinked_meanwhile_gets_the_copy(
     listed(&t, &[]);
     let (o, _) = frozen_file(&t, b"first");
     let (done, rx) = answer();
-    t.fs.open(o, true, false, done);
+    open_fh(&t.fs, o, true, false, done);
     pending(&rx);
     op(|d| t.fs.unlink(ROOT, b"o", false, d)).unwrap();
     assert_eq!(spawn.run_all(), 1);
@@ -928,12 +1081,12 @@ fn a_copy_that_panics_fails_its_open_and_is_made_again() {
     let (o, _) = frozen_file(&t, b"first");
     t.fs.set_fault(crate::fs::Fault::Run);
     let (done, rx) = answer();
-    t.fs.open(o, true, false, done);
+    open_fh(&t.fs, o, true, false, done);
     assert_eq!(spawn.run_all(), 1);
     assert_eq!(now(&rx), Err(libc::EIO));
     t.fs.set_fault(crate::fs::Fault::None);
     let (done, rx) = answer();
-    t.fs.open(o, true, false, done);
+    open_fh(&t.fs, o, true, false, done);
     pending(&rx);
     assert_eq!(spawn.run_all(), 1, "the failed copy is gone");
     now(&rx).unwrap();
@@ -946,7 +1099,7 @@ fn a_panic_while_a_copy_ends_drops_its_waiters_and_the_copy() {
     let (o, _) = frozen_file(&t, b"first");
     t.fs.set_fault(crate::fs::Fault::Done);
     let (done, rx) = answer();
-    t.fs.open(o, true, false, done);
+    open_fh(&t.fs, o, true, false, done);
     assert_eq!(spawn.run_all(), 1);
     // Dropped unanswered: fuser answers such a request with EIO.
     assert!(matches!(
@@ -955,7 +1108,7 @@ fn a_panic_while_a_copy_ends_drops_its_waiters_and_the_copy() {
     ));
     t.fs.set_fault(crate::fs::Fault::None);
     let (done, rx) = answer();
-    t.fs.open(o, true, false, done);
+    open_fh(&t.fs, o, true, false, done);
     pending(&rx);
     assert_eq!(spawn.run_all(), 1, "the copy is made again");
     now(&rx).unwrap();
@@ -1000,7 +1153,7 @@ fn read_only_refuses_writes() {
     t.fs.create(ROOT, b"x", 0o644, done);
     assert_eq!(now(&rx).map(|_| ()), Err(libc::EROFS));
     let (done, rx) = answer();
-    t.fs.open(f, true, false, done);
+    open_fh(&t.fs, f, true, false, done);
     assert_eq!(now(&rx), Err(libc::EROFS));
     let (done, rx) = answer();
     t.fs.setattr(

@@ -507,9 +507,11 @@ Remote → local:
 ### D10. Remote filesystem
 
 - Validated entries and attributes get kernel timeouts of an hour, renewed while the session runs;
-  local changes invalidate them (FUSE notify inval entry/inode) [v]. Missing names in a complete
-  listing are answered as negative entries (node id 0) with the same timeout; the kernel caches
-  them, and a plain ENOENT is not cached [v].
+  local changes are to invalidate them with FUSE notify inval entry/inode. The kernel side works
+  (task 1.2) [v]; acola sends them from task 6.3 (M2) [?], and until then a file changed locally
+  during a session keeps the attributes it was listed with on the build host. Missing names in
+  a complete listing are answered as negative entries (node id 0) with the same timeout; the
+  kernel caches them, and a plain ENOENT is not cached [v].
 - `open` never goes over the network: acola answers it locally, or the kernel does not send it
   (`NO_OPEN_SUPPORT`, below). FOPEN_KEEP_CACHE keeps the page cache across opens; `readdir` is
   served from the listing and cached by the kernel (FOPEN_CACHE_DIR): a 1000-name listing is 41
@@ -526,8 +528,9 @@ Remote → local:
 - Both hosts offer every option here and in D13 and D28 but passthrough and FUSE over io_uring
   (the 2-CPU host: kernel 6.8, FUSE 7.39; the many-core host: 5.14, FUSE 7.37); `fuser` accepts
   all the others, and the mount and every check succeed with them on and those two skipped [v].
-  Of the options outside these lists, the 2-CPU host also offers `DIRECT_IO_ALLOW_MMAP` and
-  `HAS_INODE_DAX`; neither offers `HAS_RESEND`, `ALLOW_IDMAP` or `REQUEST_TIMEOUT` [v].
+  Of the options outside these lists, the 2-CPU host also offers `DIRECT_IO_ALLOW_MMAP`, now
+  asked for (below), and `HAS_INODE_DAX`; neither offers `HAS_RESEND`, `ALLOW_IDMAP` or
+  `REQUEST_TIMEOUT` [v].
 - READDIRPLUS always, not `READDIRPLUS_AUTO`: with AUTO the kernel went back to READDIR after the
   first batch when no lookups followed, and 975 of 1000 later `stat`s went upstream [v].
 - Attributes: the link count is the client's, changed by the build's links, unlinks and
@@ -556,8 +559,11 @@ Remote → local:
     backing file and `FOPEN_KEEP_CACHE` travel in the open reply. Without open replies the
     kernel still keeps the page cache across opens: one OPEN and one OPENDIR answered ENOSYS
     were the only ones, and the inval-inode and notify-store checks passed [v].
-  - `EXPLICIT_INVAL_DATA`, not `AUTO_INVAL_DATA` (a GETATTR per open): acola invalidates itself
-    with the notify messages above.
+  - `EXPLICIT_INVAL_DATA`, not `AUTO_INVAL_DATA` (a GETATTR per open): acola is to invalidate
+    the kernel's caches itself with the notify messages above, from task 6.3 (M2) [?]; until
+    then the page cache of a file changed locally keeps what it held.
+  - `DIRECT_IO_ALLOW_MMAP` where offered (6.6 on), for the direct-I/O append handles of D13: a
+    shared `mmap` of one fails with ENODEV without it.
   - Writeback cache: D13. Passthrough, `splice` and FUSE over io_uring: D28.
 - Replies can be deferred: with one dispatch thread, a lookup answered from another thread 300 ms
   later did not hold up a lookup in the same directory meanwhile (under 0.4 ms, with parallel
@@ -855,11 +861,27 @@ Scheduling:
   case-sensitive volume applies both; an applier dropped mid-upload leaves no file.
 - Remote side (task 5.4): the build's writes go to files in the session's directory
   `~/.acola/work/<tree id>/staging/<session>/` (0700; files 0600, made with `O_EXCL`, opened with
-  `O_NOFOLLOW`); the first write to a file the build did not create copies it there. At most 256
-  staged files stay open; the others reopen by name. A file goes when the build unlinks it, and
-  the directory when the session ends. The session holds a `flock` on `<session>.lock` beside
-  it, and a new session of the tree removes every directory whose lock is free, so a killed
-  session's files go with the next one or with the tree's expiry (D24). A file is journaled
+  `O_NOFOLLOW`); the first write to a file the build did not create copies it there, one listed
+  as empty too unless the open truncates it, since it may have content by now. A write through a
+  handle opened with `O_APPEND` goes to the end of the staged file. The kernel appends at the
+  size it has, and would cache the bytes there. The agent does not always know that size (the
+  kernel drops an attribute reply that races a write), so it errs towards direct I/O: an
+  `O_APPEND` open gets it once the file's size has moved (a copy-up, a newer listing, a read at
+  the end of a newer version) until a truncation's reply, which the kernel always takes, gives
+  the kernel the size again. Every other handle keeps the page cache. In that case only, a
+  shared `mmap` of the handle fails with ENODEV where the kernel lacks `DIRECT_IO_ALLOW_MMAP`
+  (before 6.6), and before 6.6 a reader that cached the file's last page can go on reading it
+  stale. Only a direct I/O handle appends at the end of the staged file; every other handle
+  writes at the kernel's offset. Not covered: `O_APPEND` set later with `fcntl`, `pwritev2`
+  with `RWF_APPEND` on a handle without it, and `pwritev2` with `RWF_NOAPPEND` on a direct I/O
+  append handle, which still writes at the end. A DATA reply to a chunk READ can come after a
+  copy-up of the file, as the client answers READs on several threads: it changes neither the
+  size nor the version of a file staged or being copied up. At most 256 staged files stay
+  open; the others reopen by name.
+  A file goes when the build unlinks it, and the directory when the session ends. The session
+  holds a `flock` on `<session>.lock` beside it, and a new session of the tree removes every
+  directory whose lock is free, so a killed session's files go with the next one or with the
+  tree's expiry (D24). A file is journaled
   100 ms after its last close: CLOSE_WRITE leaves then, not at the close, so write-then-rename
   journals CREATE, RENAME, CLOSE_WRITE and then SETATTR with the build's mtime, and sends the
   content once. A write during the file's upload goes to a copy. That copy, and a copy-up whose
@@ -881,6 +903,18 @@ Scheduling:
     copy of a frozen file and a copy-up from the store are handed over with the lock released
     while reads go on; an open waiting for a copy whose file lost its last name meanwhile gets
     the copy (`acola-remote` tests).
+  - [v] Fixed 2026-12-06: a write to a local file listed as empty skipped the copy-up, as did one
+    the store held no chunk of: a file that got content locally during the session was replaced
+    by the build's writes, and `echo x >> f` wrote `x` at offset 0, the size the kernel had
+    cached, over it. Test: an empty-listed file opened for writing without `O_TRUNC` is read
+    whole first and an append lands after its content, while a truncating open and a file the
+    build made send no READ (`acola-remote` tests). [v] (a Linux build host, kernel 6.18,
+    2026-12-06): an empty-listed file given `abcde` locally during the build, then two appends
+    in the build: the build saw sizes 7 and 9 and the local file ended `abcdex\ny\n` (`x\ny\n`
+    before); a 9000-byte append in one write read back whole on the build host (the appended
+    bytes at offset 0 before direct I/O for an append at a stale size); a shared `mmap` of an
+    `O_APPEND` handle works, of that file too; a `tee -a` appender with `cat` after each line
+    read no NULs (that kernel drops cached pages on direct writes anyway).
   - [v] Fixed 2026-12-06: a read waiting for a copy-up that failed parked again on the failed
     copy and waited for the next copy-up of the file, which might never come, so the reader hung.
     It now reads the local content. Test: a read during a copy-up answered with ERR gets the
