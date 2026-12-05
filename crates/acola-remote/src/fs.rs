@@ -320,6 +320,9 @@ pub struct State {
     handles: HashMap<u64, (Ino, bool)>,
     dir_snapshots: HashMap<u64, Arc<Vec<DirItem>>>,
     uploads: VecDeque<Upload>,
+    /// Every inode with dirty staged content, and some whose content no longer is:
+    /// [`State::take_due`] drops those, so neither it nor [`Fs::results_done`] scans every node.
+    dirty: BTreeSet<Ino>,
     /// Files [`State::take_due`] took that [`State::close_write`] has not journaled yet: they are
     /// hashed outside the lock.
     journaling: usize,
@@ -392,6 +395,7 @@ impl Fs {
             handles: HashMap::new(),
             dir_snapshots: HashMap::new(),
             uploads: VecDeque::new(),
+            dirty: BTreeSet::new(),
             journaling: 0,
             read_only,
             stats: Counters::default(),
@@ -607,12 +611,15 @@ impl Fs {
     /// or waits for its hash answer, and no file waits to be journaled.
     pub fn results_done(&self) -> bool {
         let s = self.lock();
+        #[cfg(test)]
+        s.check_dirty();
         s.uploads.is_empty()
             && s.journaling == 0
-            && !s
-                .nodes
-                .values()
-                .any(|n| !n.names.is_empty() && n.staged.as_ref().is_some_and(|st| st.dirty))
+            && !s.dirty.iter().any(|ino| {
+                s.nodes.get(ino).is_some_and(|n| {
+                    !n.names.is_empty() && n.staged.as_ref().is_some_and(|st| st.dirty)
+                })
+            })
     }
 
     pub fn stats(&self) -> Counters {
@@ -622,6 +629,12 @@ impl Fs {
     /// Counts an error of the agent's own, shown as "agent errors" (D15).
     pub fn note_error(&self) {
         self.lock().stats.errors += 1;
+    }
+
+    /// Inodes in the dirty set, stale ones included.
+    #[cfg(test)]
+    pub(crate) fn dirty_len(&self) -> usize {
+        self.lock().dirty.len()
     }
 }
 
@@ -1086,11 +1099,10 @@ impl State {
                     let t = now_ns();
                     (n.size, n.mtime, n.ctime) = (0, t, t);
                 }
-                let st = n.staged.as_mut().unwrap();
+                n.staged.as_mut().unwrap().writers += 1;
                 if truncate {
-                    st.dirty = true;
+                    self.mark_dirty(ino);
                 }
-                st.writers += 1;
                 let fh = self.handle(ino, true);
                 done(self, Ok(fh))
             }
@@ -1187,10 +1199,19 @@ impl State {
         n.staged = Some(Staged {
             blob,
             writers: 0,
-            dirty: true,
+            dirty: false,
             closed: None,
             frozen: false,
         });
+        self.mark_dirty(ino);
+    }
+
+    /// `ino`'s staged content changed since its last CLOSE_WRITE.
+    fn mark_dirty(&mut self, ino: Ino) {
+        if let Some(st) = self.nodes.get_mut(&ino).and_then(|n| n.staged.as_mut()) {
+            st.dirty = true;
+            self.dirty.insert(ino);
+        }
     }
 
     /// A copy-up ended: with the size the local side sent, or failed.
@@ -1420,8 +1441,8 @@ impl State {
         // Frozen by a CLOSE_WRITE while this handle stayed open: written to a copy.
         let file = self.thaw(ino, false)?;
         file.write_all_at(data, offset).map_err(io_errno)?;
+        self.mark_dirty(ino);
         let n = self.nodes.get_mut(&ino).unwrap();
-        n.staged.as_mut().unwrap().dirty = true;
         let t = now_ns();
         n.size = n.size.max(offset + data.len() as u64);
         (n.mtime, n.ctime) = (t, t);
@@ -1924,10 +1945,10 @@ impl State {
                     if let Err(e) = file.set_len(size) {
                         return done(self, Err(io_errno(e)));
                     }
+                    self.mark_dirty(ino);
                     let n = self.nodes.get_mut(&ino).unwrap();
                     n.size = size;
                     let st = n.staged.as_mut().unwrap();
-                    st.dirty = true;
                     if st.writers == 0 {
                         st.closed = Some(Instant::now());
                     }
@@ -1981,24 +2002,31 @@ impl State {
     }
 
     fn take_due(&mut self, now: Instant, all: bool) -> Vec<Due> {
+        #[cfg(test)]
+        self.check_dirty();
+        let nodes = &self.nodes;
+        let mut inos = Vec::new();
+        // In inode order. Kept: dirty files not due yet, and open ones without names, until
+        // their last close drops the content.
+        self.dirty.retain(|ino| {
+            let Some(n) = nodes.get(ino) else {
+                return false;
+            };
+            let Some(st) = n.staged.as_ref().filter(|st| st.dirty) else {
+                return false;
+            };
+            let due = !n.names.is_empty()
+                && (all
+                    || st.writers == 0
+                        && st
+                            .closed
+                            .is_some_and(|c| now.duration_since(c) >= UPLOAD_DELAY));
+            if due {
+                inos.push(*ino);
+            }
+            !due
+        });
         let mut due = Vec::new();
-        let mut inos: Vec<Ino> = self
-            .nodes
-            .iter()
-            .filter(|(_, n)| {
-                n.staged.as_ref().is_some_and(|st| {
-                    st.dirty
-                        && !n.names.is_empty()
-                        && (all
-                            || st.writers == 0
-                                && st
-                                    .closed
-                                    .is_some_and(|c| now.duration_since(c) >= UPLOAD_DELAY))
-                })
-            })
-            .map(|(&ino, _)| ino)
-            .collect();
-        inos.sort_unstable();
         for ino in inos {
             let content = self.next_content;
             self.next_content += 1;
@@ -2015,6 +2043,19 @@ impl State {
         }
         self.journaling += due.len();
         due
+    }
+
+    /// Every inode with dirty staged content is in the dirty set.
+    #[cfg(test)]
+    fn check_dirty(&self) {
+        for (ino, n) in &self.nodes {
+            if n.staged.as_ref().is_some_and(|st| st.dirty) {
+                assert!(
+                    self.dirty.contains(ino),
+                    "inode {ino} is dirty outside the set"
+                );
+            }
+        }
     }
 
     fn close_write(&mut self, up: &dyn Upstream, due: Due, hash: Option<[u8; 32]>) {

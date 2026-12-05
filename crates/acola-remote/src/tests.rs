@@ -418,6 +418,26 @@ fn a_file_removed_before_its_upload_is_never_sent() {
 }
 
 #[test]
+fn an_unlinked_written_file_leaves_the_dirty_set() {
+    let t = setup();
+    listed(&t, &[]);
+    let (_, a) = write_file(&t, "a.o", b"a");
+    let (_, b) = write_file(&t, "b.o", b"b");
+    let (_, c) = write_file(&t, "c.o", b"c");
+    assert_eq!(t.fs.dirty_len(), 3);
+    t.fs.release(a);
+    t.fs.release(c);
+    op(|d| t.fs.unlink(ROOT, b"a.o", false, d)).unwrap();
+    // Removed while open: its content stays until the close.
+    op(|d| t.fs.unlink(ROOT, b"b.o", false, d)).unwrap();
+    assert!(t.fs.take_due(false).is_empty(), "c.o closed just now");
+    assert_eq!(t.fs.dirty_len(), 2, "b.o still open, c.o not due yet");
+    t.fs.release(b);
+    assert_eq!(t.fs.take_due(true).len(), 1, "c.o only");
+    assert_eq!(t.fs.dirty_len(), 0);
+}
+
+#[test]
 fn the_upload_waits_until_the_delay_after_the_last_close() {
     let t = setup();
     listed(&t, &[]);
