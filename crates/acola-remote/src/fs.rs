@@ -426,8 +426,10 @@ pub struct State {
 
 /// The remote file system: [`State`] behind a lock, and where its messages go.
 ///
-/// Lock order: the state's lock, then the staging's cache of open files. Copies of staged files
-/// (`Work`) run with neither held, on `spawn`, and take the state's lock to finish.
+/// Lock order: the tree's session lock (`workdir::TreeLock`, taken before the file system exists
+/// and held for the session), the state's lock, then the staging's cache of open files. Copies of
+/// staged files (`Work`) run with neither of the last two held, on `spawn`, and take the state's
+/// lock to finish.
 pub struct Fs {
     state: Mutex<State>,
     up: Arc<dyn Upstream>,

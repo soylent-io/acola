@@ -164,8 +164,9 @@ fails the build with its error.
 ### Host state
 
 A tree's state on the host (`~/.acola/work/<tree id>/`: output directories, staged results) is
-removed after 30 days without a build. The tree id is kept on this machine, not derived from
-the path: a moved or renamed tree keeps it. To forget the tree here and its state on a host:
+removed after 30 days without a build, never while a build of the tree runs there. The tree
+id is kept on this machine, not derived from the path: a moved or renamed tree keeps it. To
+forget the tree here and its state on a host (it fails while a build of the tree runs there):
 
 ```sh
 acola --forget buildhost

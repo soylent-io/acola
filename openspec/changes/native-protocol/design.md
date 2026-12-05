@@ -1439,6 +1439,18 @@ has is a fast path behind this layer, never something the protocol depends on.
   a tree moved away takes the entry over, and the moved tree gets a new id when it next builds.
 - On the host a tree's last use is the mtime of `~/.acola/work/<tree id>/used`; removal follows
   no symlink and leaves a mount inside (a session's `src`) in place.
+- A session holds a shared `flock` on `~/.acola/work/<tree id>/lock` from HELLO to its end. A
+  removal takes it exclusively and removes the tree while holding it, the lock file last; a
+  tree whose lock is held, or one of whose staging locks (D13) is held by a session of an older
+  agent, is in use: expiry skips it and `--forget` fails, saying so. Expiry checks the last use
+  again under the lock. A session that opens the tree during a removal waits, then makes the
+  tree again.
+  - [v] Fixed 2026-12-06: a removal did not know a session used the tree. The mount `src` is
+    visible only in the build's namespace, so to another agent it is an empty directory:
+    `acola --forget HOST` during a build, or an expiry that read the last use just before a
+    session started, removed the session's staged files and output directories under the build.
+    Test: a tree with its lock held, or a staging lock held, is neither expired nor forgotten;
+    a tree removed while a session waits to open it is made again (`acola-remote` tests).
 - [v] (`acola-local` and `acola-remote` tests, 2026-12-04): a renamed tree keeps its id and key;
   another tree at the old path while the first exists, and the same path in a second registry,
   get other ids; a tree at the path of a removed root takes its entry over; a subdirectory finds

@@ -75,6 +75,8 @@ struct RunCmd {
 struct Shared {
     fs: OnceLock<Arc<Fs>>,
     work: OnceLock<PathBuf>,
+    /// Keeps the tree from removal while the session runs (D24).
+    tree: OnceLock<workdir::TreeLock>,
     run: Mutex<Option<RunCmd>>,
     /// The process group to signal, once the build runs, and the signal waiting for it.
     signal: Mutex<(Option<u32>, Option<i32>)>,
@@ -160,7 +162,7 @@ fn frame(h: &Handle, s: &Shared, opts: &Options, ty: u8, body: &[u8]) -> Result<
         LocalMsg::Hello(hello) => {
             acola_proto::hello::settle::<RemoteMsg>(&hello.head, hello.decodes)?;
             let root = workdir::work_root(&opts.home);
-            let work = workdir::open_tree(&root, &hello.tree_id)?;
+            let (work, tree) = workdir::open_tree(&root, &hello.tree_id)?;
             let root = root.clone();
             // Other trees' state unused for long goes now (D24), off the lane's thread.
             thread::spawn(move || {
@@ -179,6 +181,7 @@ fn frame(h: &Handle, s: &Shared, opts: &Options, ty: u8, body: &[u8]) -> Result<
             );
             let _ = s.fs.set(fs);
             let _ = s.work.set(work);
+            let _ = s.tree.set(tree);
             h.send(Job::message(&RemoteMsg::Hello(RemoteHello {
                 head: HelloHead::ours(OFFER),
                 system: std::env::consts::OS.as_bytes(),
