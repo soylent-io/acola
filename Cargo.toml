@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["tests"]
 
 [workspace.package]
-version = "26.12.0-rc0"
+version = "26.12.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/soylent-io/acola"
@@ -13,12 +13,12 @@ keywords = ["build", "remote", "ssh", "fuse", "cargo"]
 categories = ["development-tools::build-utils", "command-line-utilities"]
 
 [workspace.dependencies]
-acola = { path = "crates/acola", version = "=26.12.0-rc0" }
-acola-proto = { path = "crates/acola-proto", version = "=26.12.0-rc0" }
-acola-link = { path = "crates/acola-link", version = "=26.12.0-rc0" }
-acola-local = { path = "crates/acola-local", version = "=26.12.0-rc0" }
-acola-remote = { path = "crates/acola-remote", version = "=26.12.0-rc0" }
-acola-tools = { path = "crates/acola-tools", version = "=26.12.0-rc0" }
+acola = { path = "crates/acola", version = "=26.12.0" }
+acola-proto = { path = "crates/acola-proto", version = "=26.12.0" }
+acola-link = { path = "crates/acola-link", version = "=26.12.0" }
+acola-local = { path = "crates/acola-local", version = "=26.12.0" }
+acola-remote = { path = "crates/acola-remote", version = "=26.12.0" }
+acola-tools = { path = "crates/acola-tools", version = "=26.12.0" }
 aws-lc-rs = "1.19"
 arbitrary = "1.4"
 blake3 = "1.8"

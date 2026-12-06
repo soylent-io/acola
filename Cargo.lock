@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acola"
-version = "26.12.0-rc0"
+version = "26.12.0"
 dependencies = [
  "acola-link",
  "acola-local",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "acola-link"
-version = "26.12.0-rc0"
+version = "26.12.0"
 dependencies = [
  "acola-proto",
  "libc",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "acola-local"
-version = "26.12.0-rc0"
+version = "26.12.0"
 dependencies = [
  "acola-proto",
  "blake3",
@@ -41,14 +41,14 @@ dependencies = [
 
 [[package]]
 name = "acola-proto"
-version = "26.12.0-rc0"
+version = "26.12.0"
 dependencies = [
  "arbitrary",
 ]
 
 [[package]]
 name = "acola-remote"
-version = "26.12.0-rc0"
+version = "26.12.0"
 dependencies = [
  "acola-link",
  "acola-proto",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "acola-tools"
-version = "26.12.0-rc0"
+version = "26.12.0"
 dependencies = [
  "globset",
  "serde",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-acola"
-version = "26.12.0-rc0"
+version = "26.12.0"
 dependencies = [
  "acola",
  "acola-local",
