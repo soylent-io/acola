@@ -1170,7 +1170,10 @@ mod tests {
         std::fs::write(t.path().join("sub/f"), "source").unwrap();
         let (stdout, stderr) = (Sink::default(), Sink::default());
         let a = start(
-            params(t.path(), false),
+            Params {
+                log_waits: true,
+                ..params(t.path(), false)
+            },
             Box::new(stdout.clone()),
             Box::new(stderr.clone()),
             || None,
@@ -1183,8 +1186,8 @@ mod tests {
             unreachable!()
         };
         assert_eq!(
-            (r.cwd, r.argv[0], r.env[0].name, r.umask),
-            (sub, &b"make"[..], &b"LANG"[..], Some(0o027))
+            (r.cwd, r.argv[0], r.env[0].name, r.umask, r.log_waits),
+            (sub, &b"make"[..], &b"LANG"[..], Some(0o027), Some(true))
         );
 
         // A read of sub/f, output, and a new file sub/new.

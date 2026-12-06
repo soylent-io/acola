@@ -109,6 +109,11 @@ impl PushFiles {
     pub fn matches(&self, path: &Path) -> bool {
         self.0.is_match(path)
     }
+
+    /// One pattern compiled, as `push_files` would compile it.
+    pub(crate) fn of(pattern: &str) -> Result<PushFiles, Error> {
+        crate::plan::glob_set([pattern]).map(PushFiles)
+    }
 }
 
 /// Settings a tree takes from its `.acola`, else from the host's configuration, else the

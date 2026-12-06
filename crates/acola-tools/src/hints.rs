@@ -286,6 +286,8 @@ struct Costs<'a> {
     sums: Vec<Cost>,
     extensions: HashMap<&'a str, Cost>,
     subtrees: HashMap<&'a str, Cost>,
+    /// The bytes `push_files` pushes already.
+    named_bytes: u64,
 }
 
 impl<'a> Costs<'a> {
@@ -293,8 +295,13 @@ impl<'a> Costs<'a> {
         let mut names = Vec::new();
         let mut extensions: HashMap<&str, Cost> = HashMap::new();
         let mut subtrees: HashMap<&str, Cost> = HashMap::new();
+        let mut named_bytes = 0;
         for &(path, size) in files {
-            if !pushable(size, file_max) || named.path(path) {
+            if !pushable(size, file_max) {
+                continue;
+            }
+            if named.path(path) {
+                named_bytes += size;
                 continue;
             }
             let (dir, name) = dir_name(path);
@@ -318,9 +325,11 @@ impl<'a> Costs<'a> {
             sums,
             extensions,
             subtrees,
+            named_bytes,
         }
     }
 
+    /// What a candidate pushes by its name alone: an estimate, which [`exact`] checks.
     fn of(&self, c: Candidate<'_>) -> Cost {
         match c {
             Candidate::Stem(s) => {
@@ -334,6 +343,27 @@ impl<'a> Costs<'a> {
     }
 }
 
+/// What `pattern` would push, with the walk's rules: a matching directory names every file
+/// below it.
+fn exact<'a>(
+    pattern: &str,
+    files: &[(&'a str, u64)],
+    file_max: u64,
+    named: &mut Named<'a>,
+) -> Cost {
+    let Ok(p) = PushFiles::of(pattern) else {
+        return Cost::default();
+    };
+    let mut by = Named::new(Some(&p));
+    let mut cost = Cost::default();
+    for &(path, size) in files {
+        if pushable(size, file_max) && by.path(path) && !named.path(path) {
+            cost.add(size);
+        }
+    }
+    cost
+}
+
 /// A file the build waited on: the serial wait a push would remove, and its waits.
 #[derive(Default)]
 struct Read {
@@ -343,12 +373,12 @@ struct Read {
 
 /// The greedy ranking (H4).
 fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
-    let files: Vec<(&str, u64)> = input
+    let tree_files: Vec<(&str, u64)> = input
         .files
         .iter()
         .filter_map(|(p, s)| Some((p.to_str()?, *s)))
         .collect();
-    let sizes: HashMap<&str, u64> = files.iter().copied().collect();
+    let sizes: HashMap<&str, u64> = tree_files.iter().copied().collect();
     let mut named = Named::new(input.pushed);
     let mut reads: BTreeMap<&str, Read> = BTreeMap::new();
     for (w, &s) in input.waits.iter().zip(serial_us) {
@@ -375,7 +405,7 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
             by_candidate.entry(c).or_default().push(i);
         }
     }
-    let costs = Costs::new(&files, input.file_max, &mut named);
+    let costs = Costs::new(&tree_files, input.file_max, &mut named);
     let rate = input.rate.filter(|r| *r > 0.0).unwrap_or(DEFAULT_RATE);
     let cost_us = |bytes: u64| bytes as f64 / rate * 1e6;
     let saved = |files: &[usize], taken: &[bool]| -> u64 {
@@ -386,13 +416,14 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
             .sum()
     };
     let mut taken = vec![false; reads.len()];
+    // Room left under the walk's cap.
+    let mut room = input.push_cap.saturating_sub(costs.named_bytes);
     // Savings only fall as reads are taken: a candidate under the floor now never pays.
-    let priced: Vec<(Candidate<'_>, Vec<usize>, Cost)> = by_candidate
+    let mut priced: Vec<(Candidate<'_>, Vec<usize>, Cost, bool)> = by_candidate
         .into_iter()
-        .map(|(c, files)| (c, files, costs.of(c)))
-        .filter(|(_, files, cost)| {
-            cost.bytes <= input.push_cap
-                && saved(files, &taken) as f64 - cost_us(cost.bytes) >= floor
+        .map(|(c, files)| (c, files, costs.of(c), false))
+        .filter(|(_, files, cost, _)| {
+            cost.bytes <= room && saved(files, &taken) as f64 - cost_us(cost.bytes) >= floor
         })
         .collect();
     let mut out = Vec::new();
@@ -400,14 +431,20 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
         // Highest net; on a tie, the first candidate in order.
         let best = priced
             .iter()
-            .map(|(_, files, cost)| saved(files, &taken) as f64 - cost_us(cost.bytes))
+            .map(|(_, files, cost, _)| saved(files, &taken) as f64 - cost_us(cost.bytes))
             .enumerate()
-            .filter(|&(_, net)| net >= floor)
+            .filter(|&(i, net)| net >= floor && priced[i].2.bytes <= room)
             .reduce(|a, b| if b.1 > a.1 { b } else { a });
         let Some((best, _)) = best else {
             break;
         };
-        let (c, files, cost) = &priced[best];
+        let (c, files, cost, checked) = &mut priced[best];
+        if !*checked {
+            // Count it as the walk would, then rank again.
+            *cost = exact(&c.pattern(), &tree_files, input.file_max, &mut named);
+            *checked = true;
+            continue;
+        }
         let fresh: Vec<usize> = files.iter().copied().filter(|&i| !taken[i]).collect();
         out.push(Hint {
             pattern: c.pattern(),
@@ -417,6 +454,7 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
             waits: fresh.iter().map(|&i| reads[i].1.waits).sum(),
             files_read: fresh.len() as u64,
         });
+        room -= cost.bytes;
         for i in fresh {
             taken[i] = true;
         }
@@ -477,14 +515,14 @@ impl Report {
                 })
                 .collect();
             if !cx.walk {
-                h.push("(walk off: unlisted files not counted)".into());
+                h.push("(push_files needs breadth on; unlisted files not counted)".into());
             }
             h.join("; ")
         };
         [chained, format!("push_files hints: {hints}")]
     }
 
-    /// The `--trace-out` lines (H5): one per wait, then one per hint.
+    /// The `--trace-out` lines (H5): a header, one line per wait, then one per hint.
     pub fn trace_lines<'a>(&'a self, waits: &'a [Wait]) -> impl Iterator<Item = String> + 'a {
         let waits = waits.iter().zip(&self.serial_us).map(|(w, s)| {
             format!(
@@ -507,6 +545,9 @@ impl Report {
                 h.files_read
             )
         });
-        waits.chain(hints)
+        // A block of its own: W times are the build host's, H lines have none.
+        std::iter::once("# push hints: W on the build host's clock, H per hint".to_string())
+            .chain(waits)
+            .chain(hints)
     }
 }

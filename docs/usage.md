@@ -197,7 +197,7 @@ push_files hints: "**/Kconfig*" saves ~S s for M MB
 The estimate assumes each pushed file arrives before the build reads it.
 
 `--trace-out FILE` writes a line per message: time, direction, type, name and body length. At
-the end it adds a line per wait (`T W data|listing WAIT_MS SERIAL_MS PATH`, T the wait's start
+the end it adds a block after a `# push hints` line: a line per wait (`T W data|listing WAIT_MS SERIAL_MS PATH`, T the wait's start
 in seconds on the build host) and one per hint (`0 H PATTERN SAVED_S BYTES FILES WAITS FILES_READ`).
 
 ## Limits

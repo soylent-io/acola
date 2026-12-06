@@ -82,16 +82,20 @@ patterns that would remove most of that wait, with what each costs.
   table, that is not empty, at most 256 KiB, and not named by `push_files` already. Over the time
   the link takes to send them, at its measured rate to the agent (1 MB/s when it has none): the
   push shares the link with the build's own reads, below them.
-- A candidate whose bytes exceed the push cap (64 MiB) is skipped: the walk would stop part way.
+- A candidate whose bytes exceed the room under the push cap (64 MiB less what `push_files` and
+  the hints ranked above it push) is skipped: the walk would stop part way.
 - Ranking is greedy: the candidate with the highest saving minus cost wins; its reads leave the
   others' savings; repeat. It stops after 10 or when the best nets under 1 s or under 1% of the
   build's time. `**/Kconfig*` and `arch/**` overlap; the second is shown only if it still pays
   after the first.
 - Counting the tree's files per candidate scans sorted lists: the names (a stem is a prefix
-  range), the extensions, and each directory's subtree totals, computed once. These follow the
-  glob semantics of `push_files` (F1 of file push); a test checks each against the matcher.
+  range), the extensions, and each directory's subtree totals, computed once. That estimate
+  misses files below a directory the pattern names (F1 of file push), so a candidate about to
+  be ranked first is counted again with the compiled pattern and the directory rule, and ranked
+  again with that cost; a test checks each hint against the matcher. Paths that are not UTF-8
+  are left out of both.
 - With the breadth walk off the node table holds only the directories the build listed: costs are
-  then a lower bound, and the hints say so. Pattern push needs the walk anyway.
+  then a lower bound, and the hints say so, and that `push_files` needs the walk on.
 
 ### H5. Output
 
@@ -101,8 +105,8 @@ patterns that would remove most of that wait, with what each costs.
   `push_files hints: "**/Kconfig*" saves ~S s for M MB; "…" …` (at most three; `none` when
   none pays; the breadth advice of H3 when listings dominate). With an older agent one line:
   `chained reads: - (no waits from the agent)`.
-- `--trace-out`, appended once the build ends, in the trace's line format with `W` and `H` in
-  the direction column: `T W data|listing WAIT_MS SERIAL_MS PATH` per wait (T is the agent's start
+- `--trace-out`, appended once the build ends as a block after a `# push hints` header, in the
+  trace's line format with `W` and `H` in the direction column: `T W data|listing WAIT_MS SERIAL_MS PATH` per wait (T is the agent's start
   time of the wait in seconds), then `0 H PATTERN SAVED_S BYTES FILES WAITS FILES_READ` per ranked candidate. The trace's
   file handle is kept from the session, so the lines go to the same file.
 

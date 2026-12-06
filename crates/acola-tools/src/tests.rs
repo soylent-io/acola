@@ -785,7 +785,10 @@ mod hints {
             let (n, bytes) = input
                 .files
                 .iter()
-                .filter(|(p, s)| *s > 0 && *s <= input.file_max && m.matches(p))
+                .filter(|(p, s)| {
+                    // A matching directory names every file below it.
+                    *s > 0 && *s <= input.file_max && p.ancestors().any(|a| m.matches(a))
+                })
                 .fold((0, 0), |(n, b), (_, s)| (n + 1, b + s));
             assert_eq!((h.files, h.bytes), (n, bytes), "{}", h.pattern);
         }
@@ -853,10 +856,11 @@ mod hints {
             "{hints}"
         );
         let trace: Vec<String> = r.trace_lines(&waits).collect();
-        assert_eq!(trace.len(), waits.len() + r.hints.len());
-        assert_eq!(trace[0], "0.000000 W data 113.000 113.000 arch/d0/Kconfig");
+        assert_eq!(trace.len(), 1 + waits.len() + r.hints.len());
+        assert!(trace[0].starts_with("# push hints"));
+        assert_eq!(trace[1], "0.000000 W data 113.000 113.000 arch/d0/Kconfig");
         assert_eq!(
-            trace[waits.len()],
+            trace[1 + waits.len()],
             "0 H **/Kconfig* 11.300 402000 101 100 100"
         );
     }
@@ -911,6 +915,36 @@ mod hints {
         let first = &r.hints[0];
         assert_eq!(first.pattern, "**/Kconfig*");
         assert_eq!((first.waits, first.files), (50, 51));
+    }
+
+    #[test]
+    fn a_directory_a_pattern_matches_counts_whole() {
+        let (mut all, kconfig) = linux(50);
+        all.extend((0..10).map(|i| (format!("tools/Kconfig.d/blob{i}"), 200_000)));
+        let tree = files(&all);
+        let waits = chain(&kconfig, 0);
+        let i = input(&waits, &tree);
+        let r = analyse(&i);
+        assert_eq!(r.hints[0].pattern, "**/Kconfig*");
+        assert_eq!(r.hints[0].bytes, 100 * 4_000 + 2_000 + 10 * 200_000);
+        counts_match(&i, &r);
+    }
+
+    #[test]
+    fn a_hint_fits_in_the_room_push_files_leaves() {
+        let (mut all, kconfig) = linux(50);
+        all.extend((0..300).map(|i| (format!("blobs/b{i}"), 200_000)));
+        let tree = files(&all);
+        let waits = chain(&kconfig, 0);
+        let c = Config::parse(r#"push_files = ["blobs"]"#).unwrap();
+        let pushed = c.push_files().unwrap().unwrap();
+        let mut i = input(&waits, &tree);
+        i.pushed = Some(&pushed);
+        // blobs/ takes 60 MB of the cap: 402 KB still fit, 4.1 MB would not.
+        i.push_cap = 60_500_000;
+        assert_eq!(analyse(&i).hints[0].pattern, "**/Kconfig*");
+        i.push_cap = 60_300_000;
+        assert!(analyse(&i).hints.is_empty());
     }
 
     #[test]
