@@ -1067,8 +1067,19 @@ fn walk(
     cap: u64,
     rec: &Arc<Recorder>,
 ) -> (Breadth, Arc<dyn Transport>) {
+    walk_with(tree, workdir, cap, None, rec)
+}
+
+/// [`walk`] with the files `matcher` names pushed.
+fn walk_with(
+    tree: &Arc<Tree>,
+    workdir: &str,
+    cap: u64,
+    matcher: Option<breadth::Matcher>,
+    rec: &Arc<Recorder>,
+) -> (Breadth, Arc<dyn Transport>) {
     let outputs = [PathBuf::from("out"), PathBuf::from("w/w2")];
-    let b = Breadth::new(tree.clone(), Path::new(workdir), outputs, cap);
+    let b = Breadth::new(tree.clone(), Path::new(workdir), outputs, matcher, cap);
     let tap = b.tap(rec.clone());
     push_path(tree, &*tap, Path::new(workdir)).unwrap();
     rec.take();
@@ -1193,6 +1204,143 @@ fn breadth_threads_push_every_listing_once_after_its_parent() {
         assert!(seen.contains(parent), "{p} before its parent");
         assert!(seen.insert(p.clone()), "{p} twice");
     }
+}
+
+// ---- 7.9 file push ----
+
+/// Names `Kconfig*` files at any depth, and the directory `docs`.
+fn kconfig() -> breadth::Matcher {
+    Arc::new(|p: &Path| {
+        p == Path::new("docs")
+            || p.file_name()
+                .is_some_and(|n| n.as_bytes().starts_with(b"Kconfig"))
+    })
+}
+
+/// What the walk sent, in order: `D path` for a pushed listing, `F path` for pushed contents.
+fn pushed_items(rec: &Recorder, tree: &Tree) -> Vec<String> {
+    rec.take()
+        .iter()
+        .filter_map(|f| match decode(f) {
+            LocalMsg::Dir(d) if d.req.is_none() && d.page == 0 => {
+                Some(format!("D {}", tree.display(d.dir)))
+            }
+            LocalMsg::Data(d) if d.req.is_none() => {
+                assert!(d.offset == 0 && d.eof);
+                Some(format!("F {} {}", tree.display(d.node), d.bytes.len()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn file_push_tree(root: &Path) -> Arc<Tree> {
+    for d in ["a/b", "docs/sub", "out", "w"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    for (f, s) in [
+        ("Kconfig", "k"),
+        ("a/Kconfig.debug", "kd"),
+        ("a/f", "f"),
+        ("a/Kconfig.empty", ""),
+        ("a/b/Kconfig", "kb"),
+        ("docs/x", "x"),
+        ("docs/sub/y", "y"),
+        ("out/Kconfig", "o"),
+    ] {
+        write(&root.join(f), s);
+    }
+    fs::write(
+        root.join("a/Kconfig.big"),
+        vec![b'x'; breadth::FILE_MAX as usize + 1],
+    )
+    .unwrap();
+    Arc::new(Tree::open(root).unwrap())
+}
+
+#[test]
+fn file_push_follows_each_listing() {
+    let t = TempDir::new();
+    let tree = file_push_tree(t.path());
+    let rec = Arc::new(Recorder::default());
+    let (mut b, _) = walk_with(&tree, "", breadth::CAP, Some(kconfig()), &rec);
+    b.start(rec.clone(), Arc::default(), 1).unwrap();
+    let stats = b.join();
+    // The root's file before any listing; each listing's files right after it. Not pushed: the
+    // empty and the big file, `a/f`, and the output directory's.
+    assert_eq!(
+        pushed_items(&rec, &tree),
+        [
+            "F Kconfig 1",
+            "D a",
+            "F a/Kconfig.debug 2",
+            "D docs",
+            "F docs/x 1",
+            "D w",
+            "D a/b",
+            "F a/b/Kconfig 2",
+            "D docs/sub",
+            "F docs/sub/y 1",
+        ]
+    );
+    assert_eq!((stats.files, stats.file_bytes), (5, 7));
+}
+
+#[test]
+fn file_push_skips_what_the_build_read() {
+    let t = TempDir::new();
+    let tree = file_push_tree(t.path());
+    let rec = Arc::new(Recorder::default());
+    let (mut b, tap) = walk_with(&tree, "", breadth::CAP, Some(kconfig()), &rec);
+    let a = node(&tree, tree.root(), "a");
+    let debug = node(&tree, a, "Kconfig.debug");
+    // Read by the build, through the tap, before the walk reaches `a`.
+    serve(&tree, &*tap, &whole(9, debug)).unwrap();
+    rec.take();
+    b.start(rec.clone(), Arc::default(), 1).unwrap();
+    let stats = b.join();
+    let items = pushed_items(&rec, &tree);
+    assert!(
+        !items.iter().any(|i| i.contains("Kconfig.debug")),
+        "{items:?}"
+    );
+    assert!(items.contains(&"F a/b/Kconfig 2".to_string()), "{items:?}");
+    // `Kconfig`, `a/b/Kconfig`, `docs/x` and `docs/sub/y`.
+    assert_eq!(stats.files, 4);
+}
+
+#[test]
+fn a_file_grown_after_its_listing_sends_one_piece() {
+    let t = TempDir::new();
+    let tree = file_push_tree(t.path());
+    let rec = Arc::new(Recorder::default());
+    let (mut b, _) = walk_with(&tree, "", breadth::CAP, Some(kconfig()), &rec);
+    // Listed at 1 byte, 3 chunks now.
+    fs::write(t.path().join("Kconfig"), vec![b'k'; 3 * CHUNK]).unwrap();
+    b.start(rec.clone(), Arc::default(), 1).unwrap();
+    b.join();
+    let root_file = node(&tree, tree.root(), "Kconfig");
+    let pieces: Vec<(u64, bool, usize)> = rec
+        .take()
+        .iter()
+        .filter_map(|f| match decode(f) {
+            LocalMsg::Data(d) if d.node == root_file => Some((d.offset, d.eof, d.bytes.len())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pieces, [(0, false, CHUNK)]);
+}
+
+#[test]
+fn file_push_needs_patterns() {
+    let t = TempDir::new();
+    let tree = file_push_tree(t.path());
+    let rec = Arc::new(Recorder::default());
+    let (mut b, _) = walk(&tree, "", breadth::CAP, &rec);
+    b.start(rec.clone(), Arc::default(), 1).unwrap();
+    let stats = b.join();
+    assert!(!pushed_items(&rec, &tree).iter().any(|i| i.starts_with('F')));
+    assert_eq!(stats.files, 0);
 }
 
 // ---- 4.4 applier ----

@@ -52,7 +52,7 @@ fn glob(pattern: &str) -> Result<Glob, Error> {
         .map_err(|e| Error(format!("pattern `{pattern}`: {e}")))
 }
 
-fn glob_set<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<GlobSet, Error> {
+pub(crate) fn glob_set<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<GlobSet, Error> {
     let mut b = GlobSetBuilder::new();
     for p in patterns {
         b.add(glob(p)?);

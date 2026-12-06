@@ -13,8 +13,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use acola_proto::{
-    Attr, AttrReply, Data, Dir, Entry, EntryReply, ErrReply, Kind, LocalMsg, NodeAttr, NodeRef,
-    RemoteMsg,
+    Attr, AttrReply, Class, Data, Dir, Entry, EntryReply, ErrReply, Kind, LocalMsg, NodeAttr,
+    NodeRef, RemoteMsg,
 };
 
 use crate::apply::is_temp;
@@ -41,9 +41,9 @@ pub trait Transport: Send + Sync {
         Ok(())
     }
 
-    /// Waits up to `wait` for room on the link for another pushed listing: true when there is.
-    /// An error ends the push: the session is ending.
-    fn push_room(&self, _wait: Duration) -> io::Result<bool> {
+    /// Waits up to `wait` for room in `class` on the link for another push (C3 for a listing, C4
+    /// for contents): true when there is. An error ends the push: the session is ending.
+    fn push_room(&self, _class: Class, _wait: Duration) -> io::Result<bool> {
         Ok(true)
     }
 }
@@ -126,6 +126,14 @@ impl From<io::Error> for Fail {
     }
 }
 
+impl From<Fail> for io::Error {
+    fn from(f: Fail) -> io::Error {
+        match f {
+            Fail::Tree(e) | Fail::Link(e) => e,
+        }
+    }
+}
+
 fn send(out: &dyn Transport, msg: LocalMsg<'_>) -> Result<(), Fail> {
     out.send(&msg).map_err(Fail::Link)
 }
@@ -144,7 +152,7 @@ pub fn serve(tree: &Tree, out: &dyn Transport, r: &Request) -> io::Result<()> {
             offset,
             length,
             whole,
-        } => read(tree, out, *req, *node, *offset, *length, *whole),
+        } => read(tree, out, Some(*req), *node, *offset, *length, *whole).map(drop),
     };
     match result {
         Ok(()) => Ok(()),
@@ -216,7 +224,7 @@ pub fn push_path(tree: &Tree, out: &dyn Transport, path: &Path) -> io::Result<No
                     ),
                 ));
             }
-            Err(Fail::Tree(e) | Fail::Link(e)) => return Err(e),
+            Err(f) => return Err(f.into()),
         };
     }
     push_dir(tree, out, dir).map(|()| dir)
@@ -224,10 +232,14 @@ pub fn push_path(tree: &Tree, out: &dyn Transport, path: &Path) -> io::Result<No
 
 /// Pushes `dir`'s listing.
 pub(crate) fn push_dir(tree: &Tree, out: &dyn Transport, dir: NodeRef) -> io::Result<()> {
-    match get_dir(tree, out, None, dir, None) {
-        Ok(_) => Ok(()),
-        Err(Fail::Tree(e) | Fail::Link(e)) => Err(e),
-    }
+    get_dir(tree, out, None, dir, None)?;
+    Ok(())
+}
+
+/// Pushes a file's first chunk (D12, source 6), with eof when that is the whole file; returns
+/// the bytes sent. A file that grew past a chunk since its listing sends one piece without eof.
+pub(crate) fn push_file(tree: &Tree, out: &dyn Transport, file: NodeRef) -> io::Result<u64> {
+    Ok(read(tree, out, None, file, 0, CHUNK as u64, false)?)
 }
 
 /// Sends `dir`'s listing, as the answer to `req` or as a push; returns the node of `wanted`.
@@ -367,8 +379,9 @@ fn get_attr(tree: &Tree, out: &dyn Transport, req: u64, node: NodeRef) -> Result
 }
 
 /// Sends the file's bytes in `[offset, offset + length)`, or all of them with `whole`, as DATA
-/// pieces of at most [`CHUNK`] bytes, each read and sent in turn at the version it was read at.
-/// A range past the end gets one empty piece with eof.
+/// pieces of at most [`CHUNK`] bytes, answering `req` or pushed without it, each read and sent in
+/// turn at the version it was read at; returns the end of the last piece. A range past the end
+/// gets one empty piece with eof.
 ///
 /// A whole READ is one version of the file: when the file gets a new version after its first
 /// piece, it starts again from offset 0 at the new version, at most [`ATTEMPTS`] times, then
@@ -379,12 +392,12 @@ fn get_attr(tree: &Tree, out: &dyn Transport, req: u64, node: NodeRef) -> Result
 fn read(
     tree: &Tree,
     out: &dyn Transport,
-    req: u64,
+    req: Option<u64>,
     node: NodeRef,
     offset: u64,
     length: u64,
     whole: bool,
-) -> Result<(), Fail> {
+) -> Result<u64, Fail> {
     let l = match tree.resolve(node)? {
         Resolved::Object(l) => l,
         Resolved::Root(_) | Resolved::MountPoint(_) => return Err(err(libc::EISDIR).into()),
@@ -441,7 +454,7 @@ fn read(
             first.get_or_insert(read_at);
         }
         let msg = Data {
-            req: Some(req),
+            req,
             node,
             version: st.version(),
             offset: from,
@@ -452,7 +465,7 @@ fn read(
         send(out, LocalMsg::Data(msg))?;
         sent += 1;
         if end == limit {
-            return Ok(());
+            return Ok(end);
         }
         at = end;
     }

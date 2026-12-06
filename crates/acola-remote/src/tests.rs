@@ -127,18 +127,22 @@ fn setup() -> T {
 }
 
 fn setup_with(read_only: bool) -> T {
-    setup_spawn(read_only, Arc::new(Inline))
+    setup_spawn(read_only, Arc::new(Inline), 64 << 20)
+}
+
+fn setup_store(read_only: bool, store_cap: u64) -> T {
+    setup_spawn(read_only, Arc::new(Inline), store_cap)
 }
 
 /// A file system whose copies wait for [`Deferred::run_all`].
 fn setup_deferred() -> (T, Arc<Deferred>) {
     let spawn = Arc::new(Deferred::default());
-    let t = setup_spawn(false, spawn.clone());
+    let t = setup_spawn(false, spawn.clone(), 64 << 20);
     let _ = spawn.fs.set(Arc::downgrade(&t.fs));
     (t, spawn)
 }
 
-fn setup_spawn(read_only: bool, spawn: Arc<dyn Spawn>) -> T {
+fn setup_spawn(read_only: bool, spawn: Arc<dyn Spawn>, store_cap: u64) -> T {
     let dir = tempfile::tempdir().unwrap();
     let staging = Staging::new(dir.path(), STAGING_CAP).unwrap();
     let up = Arc::new(Up::default());
@@ -146,7 +150,7 @@ fn setup_spawn(read_only: bool, spawn: Arc<dyn Spawn>) -> T {
         NodeRef(2),
         &attr(Kind::Dir, 0),
         staging.clone(),
-        64 << 20,
+        store_cap,
         read_only,
         up.clone(),
         spawn,
@@ -820,8 +824,21 @@ fn data(t: &T, req: u64, node: u64, offset: u64, eof: bool, bytes: &[u8]) {
 
 /// DATA answering `req` for `node` at `version`.
 fn data_at(t: &T, req: u64, node: u64, version: u64, offset: u64, eof: bool, bytes: &[u8]) {
+    data_msg(t, Some(req), node, version, offset, eof, bytes);
+}
+
+/// DATA answering `req`, or pushed without it.
+fn data_msg(
+    t: &T,
+    req: Option<u64>,
+    node: u64,
+    version: u64,
+    offset: u64,
+    eof: bool,
+    bytes: &[u8],
+) {
     t.fs.on_msg(&LocalMsg::Data(Data {
-        req: Some(req),
+        req,
         node: NodeRef(node),
         version,
         offset,
@@ -1396,4 +1413,109 @@ fn a_listing_pushed_ahead_needs_no_request() {
     assert!(t.up.take().is_empty());
     let s = t.fs.stats();
     assert_eq!((s.dir_requests, s.dir_pushed, s.dir_ahead), (1, 1, 1));
+}
+
+// ---- 7.9 file push ----
+
+/// Pushed DATA for `node` at `version`: offset, eof and bytes.
+fn push(t: &T, node: u64, version: u64, offset: u64, eof: bool, bytes: &[u8]) {
+    data_msg(t, None, node, version, offset, eof, bytes);
+}
+
+fn read_all(t: &T, ino: u64) -> Result<Vec<u8>, Errno> {
+    op(|done| t.fs.read(ino, 0, CHUNK as u32, done))
+}
+
+#[test]
+fn a_pushed_file_is_read_without_a_request() {
+    let t = setup();
+    listed(&t, &[(b"Kconfig", 20, Kind::File, 5)]);
+    push(&t, 20, 1_000, 0, true, b"hello");
+    let f = ino(&t, ROOT, "Kconfig");
+    assert_eq!(read_all(&t, f).unwrap(), b"hello");
+    assert_eq!(read_all(&t, f).unwrap(), b"hello");
+    assert!(t.up.take().is_empty(), "nothing asked");
+    let s = t.fs.stats();
+    assert_eq!(
+        (
+            s.push_files,
+            s.push_bytes,
+            s.push_read,
+            s.push_dropped,
+            s.read_requests
+        ),
+        (1, 5, 1, 0, 0)
+    );
+}
+
+#[test]
+fn a_push_answers_a_reader_waiting_for_its_read() {
+    let t = setup();
+    listed(&t, &[(b"f", 21, Kind::File, 3)]);
+    let f = ino(&t, ROOT, "f");
+    let (done, rx) = answer();
+    t.fs.read(f, 0, CHUNK as u32, done);
+    let req = req_of(&t.up.take(), "READ");
+    pending(&rx);
+    push(&t, 21, 1_000, 0, true, b"abc");
+    assert_eq!(now(&rx).unwrap(), b"abc");
+    // The answer that follows changes nothing.
+    data(&t, req, 21, 0, true, b"abc");
+    assert_eq!(read_all(&t, f).unwrap(), b"abc");
+    assert!(t.up.take().is_empty());
+}
+
+#[test]
+fn pushes_that_do_not_fit_are_dropped() {
+    let t = setup();
+    listed(
+        &t,
+        &[
+            (b"a", 22, Kind::File, 3),
+            (b"big", 23, Kind::File, CHUNK + 1),
+            (b"d", 24, Kind::Dir, 0),
+        ],
+    );
+    // Another version, another size, a piece of a file, not a file, an unknown node.
+    push(&t, 22, 2_000, 0, true, b"abc");
+    push(&t, 22, 1_000, 0, true, b"ab");
+    push(&t, 23, 1_000, 0, false, &vec![0; CHUNK as usize]);
+    push(&t, 24, 1_000, 0, true, b"x");
+    push(&t, 99, 1_000, 0, true, b"x");
+    assert_eq!(t.fs.stats().push_dropped, 5);
+    assert_eq!(t.fs.stats().push_files, 0);
+    // Read on demand.
+    let a = ino(&t, ROOT, "a");
+    let (done, rx) = answer();
+    t.fs.read(a, 0, 3, done);
+    let req = req_of(&t.up.take(), "READ");
+    data(&t, req, 22, 0, true, b"abc");
+    assert_eq!(now(&rx).unwrap(), b"abc");
+    assert_eq!(t.fs.stats().push_read, 0);
+}
+
+#[test]
+fn pushes_fill_at_most_half_the_store() {
+    let t = setup_store(false, 4 * CHUNK);
+    let size = CHUNK;
+    listed(
+        &t,
+        &[
+            (b"a", 25, Kind::File, size),
+            (b"b", 26, Kind::File, size),
+            (b"c", 27, Kind::File, size),
+        ],
+    );
+    let bytes = vec![7; size as usize];
+    for node in [25, 26, 27] {
+        push(&t, node, 1_000, 0, true, &bytes);
+    }
+    let s = t.fs.stats();
+    assert_eq!((s.push_files, s.push_dropped), (2, 1));
+    // Read on demand: `c` was dropped.
+    let c = ino(&t, ROOT, "c");
+    let (done, rx) = answer();
+    t.fs.read(c, 0, 1, done);
+    req_of(&t.up.take(), "READ");
+    pending(&rx);
 }

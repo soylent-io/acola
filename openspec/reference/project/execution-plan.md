@@ -42,7 +42,7 @@ specs are read, not documents. So the order lives here, in `openspec/reference/`
 | M1 | Native acola over ssh, demand only: wire format, link, local tree server, remote file system, command and output | S1–S5 | smoke suite passes natively; corpus faster than `sshfs/` (5.9, on confirmation) |
 | M2 | Metadata cache and kept outputs: warm and incremental builds | S6 | 6.7 |
 | M3 | Trace-driven push | S7 (7.1–7.3) | 7.3 |
-| M4 | Changed-file, structure and reference predictors, metadata breadth | S7 (7.4–7.8) | 7.5 |
+| M4 | Changed-file, structure and reference predictors, metadata breadth, pattern push | S7 (7.4–7.9) | 7.5 |
 | M5 | Sockets without ssh, trusted mode, LAN profile, forwarded ports | S8 | 8.1–8.6, 8.8 and 8.10–8.12 |
 | M6 | Scale-out where measured, overlayfs and `LD_PRELOAD` decisions, QUIC decision | S9 | 9.1–9.11 |
 | Native default | acola replaces the prototype; native-protocol archived | S10 | 10.3 |
@@ -65,7 +65,7 @@ specs are read, not documents. So the order lives here, in `openspec/reference/`
 | S4 | Local tree server, local platform layer, tree identity | native-protocol 4.1–4.5 | S2 | tests on case-insensitive APFS, on a case-sensitive volume and on a Linux build host; tree identity in tests (its scenarios end to end: 5.7) | — | — |
 | S5 | Remote file system behind the remote platform layer (Linux); command, output and signals (M1) | native-protocol 5.1–5.9 | S3, S4 | the smoke suite with native acola (5.7) | 5.9: faster than `sshfs/` on every corpus project | — |
 | S6 | Metadata cache and kept outputs (M2) | native-protocol 6.1–6.7 | S5 | the smoke suite, run twice (the second warm) | 6.7 | — |
-| S7 | Predictive push (M3, M4) | native-protocol 7.1–7.8 (7.8: archive 2026-12-06-metadata-breadth) | S6; 7.8 only S5 | the smoke suite with push on; 7.1, 7.2, 7.4, 7.6, 7.7's tests | 7.3 (M3) and 7.5 | — |
+| S7 | Predictive push (M3, M4) | native-protocol 7.1–7.9 (7.8: archive 2026-12-06-metadata-breadth; 7.9: archive 2026-12-06-file-push) | S6; 7.8 only S5; 7.9 only 7.8 | the smoke suite with push on; 7.1, 7.2, 7.4, 7.6, 7.7's tests | 7.3 (M3) and 7.5 | — |
 | S8 | Sockets without ssh, trusted mode, LAN profile (M5) | native-protocol 8.1–8.12 | S5 | 8.1–8.6 and 8.8 over an ssh-forwarded port to a Linux build host; 8.10 and 8.12 over a LAN link to a build host with an open port and to a KubeVirt VM; the smoke suite over `tcp` | 8.11 (LAN) | — |
 | S9 | Scale-out where gates call for it, overlayfs check, `LD_PRELOAD` fast path, QUIC decision (M6) | native-protocol 9.1–9.11 | S5; 9.3 and 9.4 also S8 | the smoke suite with each fast path on | 9.1–9.11's measurements on a 2-CPU and a many-core Linux build host, 9.10 and 9.11 on one with root | — |
 | S10 | Integration: native by default, the future of `sshfs/` | native-protocol 10.1–10.3 | S7 | the smoke suite with native acola as the default | 10.3, then native-protocol is archived | — |

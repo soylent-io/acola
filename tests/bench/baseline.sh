@@ -54,9 +54,13 @@ field() {
 
 # config LIST RULES PUSH: writes the tree's .acola, which keeps LIST (paths, space-separated) and
 # RULES (TOML inline tables) on the build host and pushes the contents of files matching PUSH
-# (patterns, space-separated) ahead of the build; nothing when all are empty.
+# (patterns, space-separated) ahead of the build. With all empty it removes a .acola an earlier
+# row left, which a tarball's re-extract keeps.
 config() {
-	[ -n "$1$2$3" ] || return 0
+	[ -n "$1$2$3" ] || {
+		rm -f "$src/.acola"
+		return 0
+	}
 	set -f # split, never glob
 	# shellcheck disable=SC2086 # plain relative paths and patterns without spaces
 	{

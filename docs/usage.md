@@ -176,7 +176,7 @@ acola --forget buildhost
 
 `--stats` prints after the build's output: transport and cipher, round-trip time and rate, the
 time the build waited on the network (metadata and data), requests and misses, content-store
-hits, listings pushed ahead of the build, results sent and skipped, the FUSE options the build host's kernel did not grant (a line
+hits, listings and files pushed ahead of the build (and how many pushed files the build read), results sent and skipped, the FUSE options the build host's kernel did not grant (a line
 only when there are some), and messages and bytes per priority class each way.
 `--trace-out FILE` writes a line per message: time, direction, type, name and body length.
 
@@ -189,8 +189,13 @@ only when there are some), and messages and bytes per priority class each way.
   the background (the working directory's first, output directories skipped), so the build
   rarely waits for one. `breadth = false` turns this off: in `.acola` for a tree, in a host's
   entry of `~/.config/acola/config.toml` for that host. `breadth_threads = N` in a host's entry
-  walks with N threads (0 to 4, default 1; 0 turns it off). A listing is the tree as of when it was sent. Contents are
-  not pushed. Content read in a run is cached in the agent's RAM for that run.
+  walks with N threads (0 to 4, default 1; 0 turns it off). A listing is the tree as of when it was sent.
+  `push_files = ["**/Kconfig*"]` in `.acola` also pushes the contents of the files these patterns
+  name, after their listing and below the build's own reads: files a build reads one after another, such as Kconfig files or
+  Makefiles. `**` crosses directories, `*` and `?` match within one name, and a pattern that names
+  a directory names every file below it. Files over 256 KiB are skipped, and at most 64 MiB is
+  pushed in a run; the agent keeps pushed contents in at most half its store. Turning the walk off
+  turns this off too. Content read in a run is cached in the agent's RAM for that run.
 - Standard input is `/dev/null`.
 
 ## Tests

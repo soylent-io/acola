@@ -7,8 +7,12 @@
 //!
 //! The walk learns what the remote has from the messages themselves: everything sent to the
 //! remote goes through [`Breadth::tap`], which notes each listing and each directory found.
+//!
+//! File push (D12, source 6): with patterns, the files of each listing sent that match go to a
+//! queue the threads take before directories, so their contents follow the listing.
 
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -17,10 +21,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use acola_proto::{Kind, LocalMsg, NodeRef};
+use acola_proto::{Class as Priority, Entry, Kind, LocalMsg, NodeRef};
 
 use crate::node::Tree;
-use crate::serve::{Transport, push_dir};
+use crate::serve::{CHUNK, Transport, push_dir, push_file};
 
 /// Entries pushed before the walk stops (D2: about 10 MB compressed, est.).
 pub const CAP: u64 = 1_000_000;
@@ -30,6 +34,13 @@ pub const MAX_THREADS: usize = 4;
 const PAUSE: Duration = Duration::from_millis(5);
 /// How long a wait for room on the link lasts before the walk looks at its stop flag.
 const ROOM_WAIT: Duration = Duration::from_millis(50);
+/// Largest file pushed: one DATA message.
+pub const FILE_MAX: u64 = CHUNK as u64;
+/// Contents pushed before the walk pushes no more files.
+pub const FILE_CAP: u64 = 64 << 20;
+
+/// Whether a path relative to the tree root is named by the tree's `push_files`.
+pub type Matcher = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 /// `--stats` counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +51,9 @@ pub struct Stats {
     pub entries: u64,
     /// Times a walk thread paused for waiting requests.
     pub pauses: u64,
+    /// Files whose contents the walk pushed, and their bytes.
+    pub files: u64,
+    pub file_bytes: u64,
 }
 
 /// Which queue a directory's subtree goes to.
@@ -52,11 +66,37 @@ enum Class {
     Git,
 }
 
-/// Where a directory is: its class, and its node in the tree of named paths, if on one.
+/// Where a directory is: its class, its node in the tree of named paths, if on one, and
+/// whether a pattern named it or a directory above it.
 #[derive(Debug, Clone, Copy)]
 struct Place {
     class: Class,
     mark: Option<usize>,
+    all: bool,
+}
+
+/// A directory queued or done.
+struct Known {
+    place: Place,
+    /// The remote has its listing, and its subdirectories are queued.
+    done: bool,
+    /// Relative to the tree root; only with patterns.
+    path: Option<PathBuf>,
+}
+
+/// What a walk thread pushes next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Item {
+    Dir(NodeRef),
+    File(NodeRef, u64),
+}
+
+/// A file named by a pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum File {
+    Queued,
+    /// Pushed, or read by the build.
+    Done,
 }
 
 /// A node of the tree of named paths: the working directory and the output directories.
@@ -74,18 +114,27 @@ struct Queue {
     workdir: VecDeque<NodeRef>,
     rest: VecDeque<NodeRef>,
     git: VecDeque<NodeRef>,
-    /// Each directory queued or done, and whether it is done: the remote has its listing, and
-    /// its subdirectories are queued.
-    nodes: HashMap<NodeRef, (Place, bool)>,
+    nodes: HashMap<NodeRef, Known>,
     /// The tree of named paths; the root is the first.
     marks: Vec<Mark>,
-    /// Directories being listed.
+    /// Directories being listed or files being pushed.
     active: usize,
     stats: Stats,
+    /// With patterns: the files to push, the state of each file named and the bytes queued so
+    /// far.
+    matcher: Option<Matcher>,
+    files: VecDeque<(NodeRef, u64)>,
+    named: HashMap<NodeRef, File>,
+    queued_bytes: u64,
 }
 
 impl Queue {
-    fn new(root: NodeRef, workdir: &Path, output_dirs: impl IntoIterator<Item = PathBuf>) -> Queue {
+    fn new(
+        root: NodeRef,
+        workdir: &Path,
+        output_dirs: impl IntoIterator<Item = PathBuf>,
+        matcher: Option<Matcher>,
+    ) -> Queue {
         let mut q = Queue {
             front: VecDeque::new(),
             workdir: VecDeque::new(),
@@ -95,6 +144,10 @@ impl Queue {
             marks: vec![Mark::default()],
             active: 0,
             stats: Stats::default(),
+            matcher,
+            files: VecDeque::new(),
+            named: HashMap::new(),
+            queued_bytes: 0,
         };
         q.mark(workdir).workdir = true;
         for d in output_dirs {
@@ -103,17 +156,20 @@ impl Queue {
         let root_place = Place {
             class: Class::Rest,
             mark: Some(0),
+            all: false,
         };
         let class = q.child_class(root_place, None, Some(0));
+        let path = q.matcher.as_ref().map(|_| PathBuf::new());
         q.nodes.insert(
             root,
-            (
-                Place {
+            Known {
+                place: Place {
                     class,
                     ..root_place
                 },
-                false,
-            ),
+                done: false,
+                path,
+            },
         );
         q
     }
@@ -146,34 +202,50 @@ impl Queue {
         }
     }
 
-    /// The place of `parent`'s subdirectory `name`; None for an output directory.
-    fn child(&self, parent: Place, name: &[u8]) -> Option<Place> {
-        let mark = parent
+    /// `parent`'s subdirectory `name`; None for an output directory.
+    fn child(&self, parent: &Known, name: &[u8]) -> Option<Known> {
+        let place = parent.place;
+        let mark = place
             .mark
             .and_then(|m| self.marks[m].children.get(name).copied());
         if mark.is_some_and(|m| self.marks[m].output) {
             return None;
         }
-        Some(Place {
-            class: self.child_class(parent, Some(name), mark),
-            mark,
+        let path = parent
+            .path
+            .as_ref()
+            .map(|p| p.join(OsStr::from_bytes(name)));
+        let all = place.all || path.as_deref().is_some_and(|p| self.named(p));
+        Some(Known {
+            place: Place {
+                class: self.child_class(place, Some(name), mark),
+                mark,
+                all,
+            },
+            done: false,
+            path,
         })
+    }
+
+    /// Whether a pattern names `path`.
+    fn named(&self, path: &Path) -> bool {
+        self.matcher.as_ref().is_some_and(|m| m(path))
     }
 
     /// Notes that the remote has `dir`'s listing, and queues its subdirectories: at the front for
     /// one the build asked for. True when a directory was queued.
     fn listed(&mut self, dir: NodeRef, subdirs: Vec<(&[u8], NodeRef)>, front: bool) -> bool {
-        if let Some((_, done)) = self.nodes.get_mut(&dir) {
-            *done = true;
+        if let Some(k) = self.nodes.get_mut(&dir) {
+            k.done = true;
         }
         self.queue(dir, subdirs, front)
     }
 
     /// Queues the subdirectories of `dir` that are not done, at the front or at the back.
     fn queue(&mut self, dir: NodeRef, mut subdirs: Vec<(&[u8], NodeRef)>, front: bool) -> bool {
-        let Some(&(place, _)) = self.nodes.get(&dir) else {
+        if !self.nodes.contains_key(&dir) {
             return false;
-        };
+        }
         if front {
             // Pushed one by one at the front: reversed, the batch keeps its order there.
             subdirs.reverse();
@@ -181,12 +253,11 @@ impl Queue {
         let mut queued = false;
         for (name, node) in subdirs {
             match self.nodes.get(&node) {
-                Some((_, true)) => continue,
-                Some((_, false)) if !front => continue,
+                Some(k) if k.done || !front => continue,
                 Some(_) => {}
-                None => match self.child(place, name) {
-                    Some(p) => {
-                        self.nodes.insert(node, (p, false));
+                None => match self.child(&self.nodes[&dir], name) {
+                    Some(k) => {
+                        self.nodes.insert(node, k);
                     }
                     None => continue,
                 },
@@ -196,7 +267,7 @@ impl Queue {
                 self.front.push_front(node);
                 continue;
             }
-            match self.nodes[&node].0.class {
+            match self.nodes[&node].place.class {
                 Class::Workdir => self.workdir.push_back(node),
                 Class::Rest => self.rest.push_back(node),
                 Class::Git => self.git.push_back(node),
@@ -205,8 +276,54 @@ impl Queue {
         queued
     }
 
-    /// The next directory to list; it counts as done from now on.
-    fn next(&mut self) -> Option<NodeRef> {
+    /// Queues the files of `dir`'s listing that the patterns name and that are not empty, at
+    /// most [`FILE_MAX`] bytes and within [`FILE_CAP`]: each file once, none the build has read.
+    fn files_of(&mut self, dir: NodeRef, entries: &[Entry<'_>]) -> bool {
+        let Some(m) = &self.matcher else {
+            return false;
+        };
+        let Some(Known {
+            place,
+            path: Some(path),
+            ..
+        }) = self.nodes.get(&dir)
+        else {
+            return false;
+        };
+        let mut queued = false;
+        for e in entries {
+            let (node, size) = (e.node, e.attr.size);
+            if e.attr.kind != Kind::File
+                || size == 0
+                || size > FILE_MAX
+                || self.named.contains_key(&node)
+                || self.queued_bytes + size > FILE_CAP
+            {
+                continue;
+            }
+            if place.all || m(&path.join(OsStr::from_bytes(e.name))) {
+                self.named.insert(node, File::Queued);
+                self.files.push_back((node, size));
+                self.queued_bytes += size;
+                queued = true;
+            }
+        }
+        queued
+    }
+
+    /// The next item: a file queued while `files` (C4 has room), else a directory to list. It
+    /// counts as done from now on.
+    fn next(&mut self, files: bool) -> Option<Item> {
+        while files && let Some((node, size)) = self.files.pop_front() {
+            let state = self.named.get_mut(&node).expect("queued");
+            if *state == File::Queued {
+                *state = File::Done;
+                self.active += 1;
+                return Some(Item::File(node, size));
+            }
+            // Read by the build: its bytes leave the cap.
+            self.queued_bytes -= size;
+        }
         loop {
             let dir = [
                 &mut self.front,
@@ -216,11 +333,11 @@ impl Queue {
             ]
             .into_iter()
             .find_map(VecDeque::pop_front)?;
-            let done = &mut self.nodes.get_mut(&dir).expect("queued").1;
+            let done = &mut self.nodes.get_mut(&dir).expect("queued").done;
             if !*done {
                 *done = true;
                 self.active += 1;
-                return Some(dir);
+                return Some(Item::Dir(dir));
             }
         }
     }
@@ -229,6 +346,8 @@ impl Queue {
 struct Walk {
     tree: Arc<Tree>,
     cap: u64,
+    /// Whether the tree has patterns.
+    matching: bool,
     stop: AtomicBool,
     q: Mutex<Queue>,
     /// Signalled when a directory is queued, a listing ends or the walk stops.
@@ -249,28 +368,52 @@ impl Walk {
         self.cv.notify_all();
     }
 
-    /// One walk thread: lists directories through `out` until none is left or the walk stops.
+    /// One walk thread: pushes listings and files through `out` until none is left or the walk
+    /// stops.
     fn run(&self, out: &dyn Transport, waiting: &AtomicUsize) {
-        while self.room(out) {
+        loop {
+            // Before the take, so what the build asks for meanwhile goes first.
             self.pause(waiting);
-            let Some(dir) = self.take() else {
+            let Some(item) = self.take(out) else {
                 return;
             };
-            // A directory removed meanwhile has nothing to push.
-            let pushed = push_dir(&self.tree, out, dir).is_ok();
+            let class = match item {
+                Item::Dir(_) => Priority::C3,
+                Item::File(..) => Priority::C4,
+            };
+            let ready = self.room(out, class);
+            if ready {
+                // Again, as the room may have taken a while.
+                self.pause(waiting);
+            }
+            // An object removed meanwhile has nothing to push.
+            let pushed = match item {
+                _ if !ready => Err(io::ErrorKind::Interrupted.into()),
+                Item::Dir(dir) => push_dir(&self.tree, out, dir).map(|()| 0),
+                Item::File(file, _) => push_file(&self.tree, out, file),
+            };
             let mut q = lock(&self.q);
             q.active -= 1;
-            q.stats.listings += u64::from(pushed);
+            match (item, pushed) {
+                (Item::Dir(_), Ok(_)) => q.stats.listings += 1,
+                (Item::File(..), Ok(bytes)) => {
+                    q.stats.files += 1;
+                    q.stats.file_bytes += bytes;
+                }
+                // Its bytes leave the cap.
+                (Item::File(_, size), Err(_)) => q.queued_bytes -= size,
+                (Item::Dir(_), Err(_)) => {}
+            }
             if q.active == 0 {
                 self.cv.notify_all();
             }
         }
     }
 
-    /// Waits for room on the link for another listing; false when the walk stops.
-    fn room(&self, out: &dyn Transport) -> bool {
+    /// Waits for room in `class` on the link for another push; false when the walk stops.
+    fn room(&self, out: &dyn Transport, class: Priority) -> bool {
         while !self.stopping() {
-            match out.push_room(ROOM_WAIT) {
+            match out.push_room(class, ROOM_WAIT) {
                 Ok(true) => return true,
                 Ok(false) => {}
                 Err(_) => self.end(),
@@ -290,24 +433,44 @@ impl Walk {
         }
     }
 
-    /// The next directory; None once the walk stops, or when every queue is empty and no
-    /// listing in progress can add to them.
-    fn take(&self) -> Option<NodeRef> {
+    /// The next item; None once the walk stops, or when every queue is empty and no push in
+    /// progress can add to them.
+    /// A thread takes a file only while C4 has room, so threads waiting for room for contents
+    /// never hold back listings.
+    fn take(&self, out: &dyn Transport) -> Option<Item> {
         let mut q = lock(&self.q);
         loop {
             if self.stopping() {
                 return None;
             }
-            if let Some(next) = q.next() {
+            let files = q.files.is_empty()
+                || match out.push_room(Priority::C4, Duration::ZERO) {
+                    Ok(room) => room,
+                    Err(_) => {
+                        drop(q);
+                        self.end();
+                        return None;
+                    }
+                };
+            if let Some(next) = q.next(files) {
                 return Some(next);
             }
-            if q.active == 0 {
-                // Every listing is sent: the tap need not note any more.
+            if q.active == 0 && q.files.is_empty() {
+                // Every listing and file is sent: the tap need not note any more.
                 drop(q);
                 self.end();
                 return None;
             }
-            q = self.cv.wait(q).unwrap_or_else(PoisonError::into_inner);
+            q = match files {
+                true => self.cv.wait(q).unwrap_or_else(PoisonError::into_inner),
+                // Files wait for C4 to drain.
+                false => {
+                    self.cv
+                        .wait_timeout(q, ROOM_WAIT)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
         }
     }
 
@@ -330,7 +493,13 @@ impl Walk {
                         return;
                     }
                 }
-                q.listed(d.dir, subdirs, d.req.is_some())
+                let dirs = q.listed(d.dir, subdirs, d.req.is_some());
+                q.files_of(d.dir, &d.entries) || dirs
+            }
+            // A file the build read is not pushed; one over a piece never is.
+            LocalMsg::Data(d) if self.matching && d.req.is_some() && d.offset == 0 && d.eof => {
+                lock(&self.q).named.insert(d.node, File::Done);
+                false
             }
             LocalMsg::Entry(e) => match &e.found {
                 Some(f) if f.attr.kind == Kind::Dir => {
@@ -354,8 +523,14 @@ struct Tap {
 
 impl Transport for Tap {
     fn send(&self, msg: &LocalMsg<'_>) -> io::Result<()> {
+        // A file read is noted first, so the walk does not push it meanwhile; a listing after it
+        // is sent, so nothing it queues can overtake it.
+        let data = matches!(msg, LocalMsg::Data(_));
+        if data && !self.walk.stopping() {
+            self.walk.note(msg);
+        }
         self.out.send(msg)?;
-        if !self.walk.stopping() {
+        if !data && !self.walk.stopping() {
             self.walk.note(msg);
         }
         Ok(())
@@ -365,8 +540,8 @@ impl Transport for Tap {
         self.out.wait_room()
     }
 
-    fn push_room(&self, wait: Duration) -> io::Result<bool> {
-        self.out.push_room(wait)
+    fn push_room(&self, class: Priority, wait: Duration) -> io::Result<bool> {
+        self.out.push_room(class, wait)
     }
 }
 
@@ -378,19 +553,22 @@ pub struct Breadth {
 
 impl Breadth {
     /// A walk of `tree` from `workdir` (relative to the tree root) that never lists
-    /// `output_dirs` (relative too) and stops after `cap` entries pushed. It starts with
-    /// [`Breadth::start`].
+    /// `output_dirs` (relative too), pushes the contents of the files `matcher` names and stops
+    /// after `cap` entries pushed. It starts with [`Breadth::start`].
     pub fn new(
         tree: Arc<Tree>,
         workdir: &Path,
         output_dirs: impl IntoIterator<Item = PathBuf>,
+        matcher: Option<Matcher>,
         cap: u64,
     ) -> Breadth {
-        let q = Queue::new(tree.root(), workdir, output_dirs);
+        let matching = matcher.is_some();
+        let q = Queue::new(tree.root(), workdir, output_dirs, matcher);
         Breadth {
             walk: Arc::new(Walk {
                 tree,
                 cap,
+                matching,
                 stop: AtomicBool::new(false),
                 q: Mutex::new(q),
                 cv: Condvar::new(),
@@ -448,5 +626,69 @@ impl Breadth {
 impl Drop for Breadth {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use acola_proto::Attr;
+
+    use super::*;
+
+    fn file(name: &'static str, node: u64, size: u64) -> Entry<'static> {
+        Entry {
+            name: name.as_bytes(),
+            node: NodeRef(node),
+            attr: Attr {
+                kind: Kind::File,
+                mode: 0o644,
+                size,
+                mtime: 1,
+                ctime: 1,
+                nlink: 1,
+                birth: None,
+                target: b"",
+            },
+        }
+    }
+
+    fn queue() -> (NodeRef, Queue) {
+        let root = NodeRef(1);
+        let all: Matcher = Arc::new(|_: &Path| true);
+        (root, Queue::new(root, Path::new(""), [], Some(all)))
+    }
+
+    #[test]
+    fn files_are_queued_once_within_the_size_and_the_cap() {
+        let (root, mut q) = queue();
+        let mut dir = file("d", 7, 1);
+        dir.attr.kind = Kind::Dir;
+        let files = [
+            file("a", 2, FILE_MAX),
+            file("big", 3, FILE_MAX + 1),
+            file("empty", 4, 0),
+            dir,
+        ];
+        assert!(q.files_of(root, &files));
+        // No room in C4: no file.
+        assert_eq!(q.next(false), None);
+        // Listed again: nothing new.
+        assert!(!q.files_of(root, &files));
+        assert_eq!(q.next(true), Some(Item::File(NodeRef(2), FILE_MAX)));
+        // Up to the cap, counting what was queued.
+        let half = FILE_CAP / 2;
+        q.queued_bytes = FILE_CAP - half;
+        assert!(q.files_of(root, &[file("b", 5, 1), file("c", 6, half)]));
+        assert_eq!(q.next(true), Some(Item::File(NodeRef(5), 1)));
+        assert_eq!(q.next(true), None);
+    }
+
+    #[test]
+    fn a_file_read_before_its_push_is_skipped() {
+        let (root, mut q) = queue();
+        assert!(q.files_of(root, &[file("a", 2, 1)]));
+        q.named.insert(NodeRef(2), File::Done);
+        assert_eq!(q.next(true), None);
+        assert_eq!(q.queued_bytes, 0);
     }
 }

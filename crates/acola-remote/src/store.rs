@@ -32,6 +32,8 @@ struct Chunk {
     /// The file's version (D3) the bytes were read at.
     version: u64,
     tick: u64,
+    /// Pushed (D12) and not read yet.
+    pushed: bool,
 }
 
 pub struct Store {
@@ -42,6 +44,8 @@ pub struct Store {
     bytes: u64,
     cap: u64,
     pub evicted: u64,
+    /// Pushed chunks read for the first time.
+    pub pushed_read: u64,
 }
 
 impl Store {
@@ -53,6 +57,7 @@ impl Store {
             bytes: 0,
             cap,
             evicted: 0,
+            pushed_read: 0,
         }
     }
 
@@ -66,6 +71,9 @@ impl Store {
         if c.version != version {
             return None;
         }
+        if std::mem::take(&mut c.pushed) {
+            self.pushed_read += 1;
+        }
         self.tick += 1;
         self.lru.remove(&c.tick);
         c.tick = self.tick;
@@ -78,6 +86,21 @@ impl Store {
     }
 
     pub fn insert(&mut self, key: Key, version: u64, bytes: Arc<[u8]>) {
+        self.put(key, version, bytes, false);
+    }
+
+    /// Inserts pushed bytes if they fit without evicting and leave the store at most half full,
+    /// and the chunk is not there already. True when inserted.
+    pub fn insert_pushed(&mut self, key: Key, version: u64, bytes: Arc<[u8]>) -> bool {
+        let fits = self.bytes + bytes.len() as u64 <= self.cap / 2;
+        if !fits || self.contains(key, version) {
+            return false;
+        }
+        self.put(key, version, bytes, true);
+        true
+    }
+
+    fn put(&mut self, key: Key, version: u64, bytes: Arc<[u8]>, pushed: bool) {
         self.remove(key);
         self.tick += 1;
         self.bytes += bytes.len() as u64;
@@ -88,6 +111,7 @@ impl Store {
                 bytes,
                 version,
                 tick: self.tick,
+                pushed,
             },
         );
         while self.bytes > self.cap {
@@ -138,5 +162,16 @@ mod tests {
         s.insert((1, 0), 6, bytes(20));
         assert_eq!(s.get((1, 0), 6).unwrap().len(), 20);
         assert_eq!(s.bytes(), 20);
+    }
+
+    #[test]
+    fn pushed_chunks_fill_half_and_count_their_first_read() {
+        let mut s = Store::new(300);
+        assert!(s.insert_pushed((1, 0), 1, bytes(100)));
+        assert!(!s.insert_pushed((1, 0), 1, bytes(100)), "already there");
+        assert!(!s.insert_pushed((2, 0), 1, bytes(100)), "over half");
+        s.get((1, 0), 1);
+        s.get((1, 0), 1);
+        assert_eq!((s.pushed_read, s.evicted), (1, 0));
     }
 }

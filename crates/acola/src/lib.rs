@@ -407,9 +407,12 @@ fn run_build(
         .unwrap_or_default();
     let host_config = settings::Config::load(&settings::config_path(home))?.host(host);
     let breadth = breadth_threads(tree_config.breadth, &host_config)?;
-    let output_dirs = match breadth {
-        0 => Vec::new(),
-        _ => tree_output_dirs(&root, &tree_config).unwrap_or_default(),
+    let (output_dirs, push_files) = match breadth {
+        0 => (Vec::new(), None),
+        _ => (
+            tree_output_dirs(&root, &tree_config).unwrap_or_default(),
+            push_matcher(&tree_config),
+        ),
     };
     let env = std::env::vars_os()
         .filter(|(k, _)| {
@@ -440,6 +443,7 @@ fn run_build(
         keep_setid,
         breadth,
         output_dirs,
+        push_files,
     };
     let outcome = session::run(
         params,
@@ -473,6 +477,13 @@ fn run_build(
         print_stats(&outcome, &launcher);
     }
     Ok(outcome.code())
+}
+
+/// The walk's matcher for `.acola`'s `push_files`; none for an invalid one, which the agent
+/// reports.
+fn push_matcher(config: &acola_tools::Config) -> Option<acola_local::breadth::Matcher> {
+    let m = config.push_files().ok()??;
+    Some(Arc::new(move |p: &Path| m.matches(p)))
 }
 
 /// The breadth walk's threads: none when `.acola` or the host's entry says `breadth = false`,
@@ -549,12 +560,19 @@ fn print_stats(o: &session::Outcome, launcher: &Launcher) {
     ));
     lines.push(match &o.breadth {
         Some(b) => format!(
-            "push: {} listings, {} entries, {} pauses; agent: {} pages received, {} listings whole before asked",
+            "push: {} listings, {} entries, {} pauses, {} files ({} B); agent: {} pages received, {} listings whole before asked, {} files stored ({} B), {} dropped, {} read, {} never read",
             b.listings,
             b.entries,
             b.pauses,
+            b.files,
+            b.file_bytes,
             stat("dir_pushed"),
-            stat("dir_ahead")
+            stat("dir_ahead"),
+            stat("push_files"),
+            stat("push_bytes"),
+            stat("push_dropped"),
+            stat("push_read"),
+            stat("push_files").saturating_sub(stat("push_read"))
         ),
         None => "push: off".into(),
     });

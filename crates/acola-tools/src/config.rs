@@ -13,6 +13,7 @@
 //! push = [{ from = "kernel.config", to = "linux/.config" }]
 //! vars = { CFLAGS = "-O2" }
 //! breadth = false                     # no listings pushed ahead (native-protocol D12)
+//! push_files = ["**/Kconfig*"]        # contents pushed with their listing (D12, source 6)
 //!
 //! [preset.cargo]                       # each key replaces the preset's own; vars merge
 //! output_dirs = ["target", "target-alt"]
@@ -25,6 +26,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path};
 
+use globset::GlobSet;
 use serde::Deserialize;
 
 use crate::preset::{OutputDir, Preset, Return, Rules, Transfer, Var};
@@ -73,6 +75,10 @@ pub struct Config {
     pub env: Option<toml::Table>,
     /// `false`: the client pushes no listings ahead of the build (native-protocol D12).
     pub breadth: Option<bool>,
+    /// Files whose contents the client pushes with their listing (D12, source 6): patterns
+    /// relative to the tree root; one that names a directory names every file below it.
+    #[serde(default)]
+    pub push_files: Vec<String>,
 }
 
 /// Replaces items of one preset's rules; an absent key keeps the preset's default. `vars`
@@ -91,6 +97,18 @@ pub struct PresetOverride {
     pub host_caches: Option<Vec<String>>,
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
+}
+
+/// `push_files` compiled: `**` crosses directories, `*`, `?` and `[...]` stay within one name.
+#[derive(Clone, Debug)]
+pub struct PushFiles(GlobSet);
+
+impl PushFiles {
+    /// Whether a pattern matches `path`, relative to the tree root. Files below a matched
+    /// directory are the caller's to include.
+    pub fn matches(&self, path: &Path) -> bool {
+        self.0.is_match(path)
+    }
 }
 
 /// Settings a tree takes from its `.acola`, else from the host's configuration, else the
@@ -197,6 +215,7 @@ impl Config {
         }
         check_rules(&self.output_dirs, &self.returns, &self.keep, &self.fetch)?;
         check_rules(&[], &[], &[], &self.push)?;
+        self.push_files()?;
         for o in self.preset.values() {
             check_rules(
                 o.output_dirs.as_deref().unwrap_or_default(),
@@ -206,6 +225,18 @@ impl Config {
             )?;
         }
         Ok(())
+    }
+
+    /// The matcher of `push_files`; None when it is empty.
+    pub fn push_files(&self) -> Result<Option<PushFiles>, Error> {
+        if self.push_files.is_empty() {
+            return Ok(None);
+        }
+        for p in &self.push_files {
+            relative("push_files", p)?;
+        }
+        crate::plan::glob_set(self.push_files.iter().map(String::as_str))
+            .map(|set| Some(PushFiles(set)))
     }
 
     /// The tree's settings over the host's.

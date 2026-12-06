@@ -360,6 +360,7 @@ fetch = [{ from = "obj/kernel", to = "out/" }]
 push = [{ from = "kernel.config", to = "linux/.config" }]
 vars = { CFLAGS = "-O2" }
 breadth = false
+push_files = ["**/Kconfig*"]
 
 [preset.cargo]
 output_dirs = ["target", "target-alt"]
@@ -403,6 +404,7 @@ fn config_parses() {
     assert_eq!(c.push[0].to, "linux/.config");
     assert!(c.env.is_some());
     assert_eq!(c.breadth, Some(false));
+    assert_eq!(c.push_files, ["**/Kconfig*"]);
 
     let t = tree(&["Cargo.toml", "Makefile", "crates/a/Cargo.toml"]);
     let p = plan_with(&t, FULL);
@@ -684,4 +686,32 @@ fn symlinked_module_marker() {
         plan(&t).output_dirs,
         paths(&["mod/target", "real/target", "target"])
     );
+}
+
+#[test]
+fn push_files_patterns() {
+    let c = Config::parse(r#"push_files = ["**/Kconfig*", "scripts/k?", "a/*.mk"]"#).unwrap();
+    let m = c.push_files().unwrap().unwrap();
+    for p in [
+        "Kconfig",
+        "Kconfig.debug",
+        "arch/x86/Kconfig",
+        "scripts/kc",
+        "a/x.mk",
+    ] {
+        assert!(m.matches(Path::new(p)), "{p}");
+    }
+    // `*` and `?` stay within one name.
+    for p in ["Kconfig/x", "scripts/kcx", "a/b/x.mk", "xKconfig"] {
+        assert!(!m.matches(Path::new(p)), "{p}");
+    }
+    assert!(Config::default().push_files().unwrap().is_none());
+}
+
+#[test]
+fn push_files_refuses_bad_patterns() {
+    let e = Config::parse(r#"push_files = ["a[b"]"#).unwrap_err();
+    assert!(e.0.contains("a[b"), "{e}");
+    let e = Config::parse(r#"push_files = ["../x"]"#).unwrap_err();
+    assert!(e.0.contains("push_files"), "{e}");
 }

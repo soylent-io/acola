@@ -36,7 +36,8 @@ const APPLY_QUEUE: usize = 64 << 20;
 const OUTPUT_QUEUE: usize = 1 << 20;
 /// DATA replies queued ahead of the link before a large read waits for room.
 const DATA_ROOM: usize = 4 << 20;
-/// Pushed listings queued ahead of the link before the breadth walk waits for room.
+/// Pushed listings (C3), and pushed contents (C4), queued ahead of the link before the breadth
+/// walk waits for room.
 const PUSH_ROOM: usize = 256 << 10;
 
 /// What to run where.
@@ -59,6 +60,8 @@ pub struct Params {
     pub breadth: usize,
     /// In-tree output directories, relative to the tree root: the walk skips them.
     pub output_dirs: Vec<PathBuf>,
+    /// The files whose contents the walk pushes (D12, source 6).
+    pub push_files: Option<breadth::Matcher>,
 }
 
 /// How the build ended.
@@ -245,11 +248,11 @@ impl Transport for Out {
         r
     }
 
-    fn push_room(&self, wait: Duration) -> io::Result<bool> {
+    fn push_room(&self, class: Class, wait: Duration) -> io::Result<bool> {
         if self.ending() {
             return Err(session_ending());
         }
-        Ok(self.h.wait_below(Class::C3, PUSH_ROOM, wait))
+        Ok(self.h.wait_below(class, PUSH_ROOM, wait))
     }
 }
 
@@ -500,8 +503,15 @@ fn run_with(
         counts: counts.clone(),
         room: room.clone(),
     };
-    let mut walk =
-        (p.breadth > 0).then(|| Breadth::new(p.tree.clone(), &p.cwd, p.output_dirs, breadth::CAP));
+    let mut walk = (p.breadth > 0).then(|| {
+        Breadth::new(
+            p.tree.clone(),
+            &p.cwd,
+            p.output_dirs,
+            p.push_files,
+            breadth::CAP,
+        )
+    });
     // The tree's answers and pushes go through the walk's tap, so it knows what the agent has.
     let to_agent: Arc<dyn Transport> = Arc::new(out.clone());
     let served = walk
@@ -1036,6 +1046,7 @@ mod tests {
             keep_setid: false,
             breadth: 0,
             output_dirs: Vec::new(),
+            push_files: None,
         }
     }
 
@@ -1218,6 +1229,25 @@ mod tests {
         let b = outcome.breadth.unwrap();
         // The root's 3 entries and `sub`'s 1, pushed before RUN; `sub/x` and `other` are empty.
         assert_eq!((b.listings, b.entries), (2, 4));
+    }
+
+    #[test]
+    fn the_walk_pushes_named_files() {
+        let t = tree();
+        std::fs::write(t.path().join("sub/Kconfig"), "config X").unwrap();
+        std::fs::write(t.path().join("sub/other"), "x").unwrap();
+        let mut p = params(t.path(), false);
+        p.breadth = 1;
+        p.push_files = Some(Arc::new(|p: &Path| p.ends_with("Kconfig")));
+        let a = start(p, Box::new(io::sink()), Box::new(io::sink()), || None);
+        let body = next(&a.rx, "DATA");
+        let LocalMsg::Data(d) = decode("DATA", &body) else {
+            unreachable!()
+        };
+        assert_eq!((d.req, d.bytes), (None, &b"config X"[..]));
+        a.exit(Some(0), None, vec![]);
+        let b = a.end().breadth.unwrap();
+        assert_eq!((b.files, b.file_bytes), (1, 8));
     }
 
     #[test]

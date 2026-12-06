@@ -6,7 +6,7 @@ pub mod config;
 pub mod plan;
 pub mod preset;
 
-pub use config::{Config, Error, PresetOverride, Settings, Store};
+pub use config::{Config, Error, PresetOverride, PushFiles, Settings, Store};
 pub use plan::{Mode, Plan};
 pub use preset::{Kind, OutputDir, Preset, Return, RootFiles, Rules, Transfer, Var, detect};
 

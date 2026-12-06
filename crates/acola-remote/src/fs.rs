@@ -135,6 +135,12 @@ pub struct Counters {
     /// Waits that joined a request already in flight.
     pub coalesced: u64,
     pub store_hits: u64,
+    /// Pushed contents (D12, source 6): files kept in the store and their bytes, files dropped,
+    /// and files the build then read from the store.
+    pub push_files: u64,
+    pub push_bytes: u64,
+    pub push_dropped: u64,
+    pub push_read: u64,
     /// Time operations waited on the network, metadata and data (C1, C2).
     pub stall_meta_ns: u64,
     pub stall_data_ns: u64,
@@ -160,6 +166,10 @@ impl Counters {
             ("data_misses", self.data_misses),
             ("coalesced", self.coalesced),
             ("store_hits", self.store_hits),
+            ("push_files", self.push_files),
+            ("push_bytes", self.push_bytes),
+            ("push_dropped", self.push_dropped),
+            ("push_read", self.push_read),
             ("stall_meta_ns", self.stall_meta_ns),
             ("stall_data_ns", self.stall_data_ns),
             ("journal_ops", self.journal_ops),
@@ -835,7 +845,11 @@ impl Fs {
     }
 
     pub fn stats(&self) -> Counters {
-        self.lock().stats.clone()
+        let s = self.lock();
+        Counters {
+            push_read: s.store.pushed_read,
+            ..s.stats.clone()
+        }
     }
 
     /// Counts an error of the agent's own, shown as "agent errors" (D15).
@@ -960,10 +974,10 @@ impl State {
                     self.pending.remove(&req);
                 }
             }
-            LocalMsg::Data(d) => {
-                let Some(req) = d.req else { return };
-                self.data(up, req, d);
-            }
+            LocalMsg::Data(d) => match d.req {
+                Some(req) => self.data(up, req, d),
+                None => self.pushed_data(up, d),
+            },
             LocalMsg::Err(e) => {
                 if let Some(p) = self.pending.remove(&e.req) {
                     self.stats.errors += 1;
@@ -1053,6 +1067,33 @@ impl State {
         for retry in self.chunk_wait.remove(&key).unwrap_or_default() {
             retry(self, up);
         }
+    }
+
+    /// Pushed contents: kept when they are a whole file at the version the build sees and the
+    /// store takes them ([`Store::insert_pushed`]); otherwise dropped.
+    fn pushed_data(&mut self, up: &dyn Upstream, d: &acola_proto::Data<'_>) {
+        let len = d.bytes.len() as u64;
+        let whole = self.by_ref.get(&d.node).copied().filter(|ino| {
+            let n = &self.nodes[ino];
+            n.kind == Kind::File
+                && n.staged.is_none()
+                && !self.copies.contains_key(ino)
+                && n.version == d.version
+                && d.offset == 0
+                && d.eof
+                && len == n.size
+        });
+        let Some(ino) = whole.filter(|&ino| {
+            self.store
+                .insert_pushed((ino, 0), d.version, d.bytes.into())
+        }) else {
+            self.stats.push_dropped += 1;
+            return;
+        };
+        self.stats.push_files += 1;
+        self.stats.push_bytes += len;
+        // A reader waiting on a READ in flight is answered now.
+        self.wake_chunk(up, (ino, 0));
     }
 
     fn data(&mut self, up: &dyn Upstream, req: u64, d: &acola_proto::Data<'_>) {

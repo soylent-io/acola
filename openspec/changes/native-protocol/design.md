@@ -692,6 +692,10 @@ Sources, highest confidence first:
    too. It never pushes content and is not subject to the waste cap. The archived change
    `2026-12-06-metadata-breadth` holds its design, settings and gate; its requirements are in the main
    `predictive-push` spec.
+6. Pattern push: the walk of source 5 also pushes the contents of files that match `push_files`
+   in `.acola` (build-description files such as `**/Kconfig*`), as DATA in C4 after their
+   listing, up to 256 KiB a file and 64 MiB a session. The archived change `2026-12-06-file-push`
+   holds its design, settings and gate; its requirements are in the main `predictive-push` spec.
 
 Scheduling:
 
