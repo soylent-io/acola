@@ -346,6 +346,7 @@ enum Work {
     Store {
         ino: Ino,
         to: Arc<Blob>,
+        file: Arc<File>,
         chunks: Vec<Arc<[u8]>>,
         size: u64,
     },
@@ -354,6 +355,7 @@ enum Work {
         ino: Ino,
         from: Arc<Blob>,
         to: Arc<Blob>,
+        file: Arc<File>,
         size: u64,
     },
 }
@@ -376,18 +378,18 @@ impl Work {
         }
     }
 
-    fn run(&self) -> io::Result<()> {
+    /// Makes the copy; the store's chunks are let go here, not when the copy ends.
+    fn run(&mut self) -> io::Result<()> {
         match self {
-            Work::Store { to, chunks, .. } => {
-                let file = to.file()?;
-                let mut at = 0;
-                for c in chunks {
-                    file.write_all_at(c, at)?;
-                    at += CHUNK;
+            Work::Store { file, chunks, .. } => {
+                for (c, bytes) in std::mem::take(chunks).iter().enumerate() {
+                    file.write_all_at(bytes, c as u64 * CHUNK)?;
                 }
                 Ok(())
             }
-            Work::Thaw { from, to, size, .. } => copy_file(&*from.file()?, &*to.file()?, *size),
+            Work::Thaw {
+                from, file, size, ..
+            } => copy_file(&*from.file()?, file, *size),
         }
     }
 }
@@ -478,13 +480,6 @@ pub struct Opened {
     pub direct_io: bool,
 }
 
-/// An `O_APPEND` handle goes without the page cache when the kernel's size may not be the
-/// file's: the kernel appends at the size it has and would cache the bytes there, while
-/// [`Fs::append`] puts them at the end of the staged file. Every other handle keeps the cache.
-pub fn append_direct_io(append: bool, diverged: bool) -> bool {
-    append && diverged
-}
-
 /// What a staged write needs first.
 enum Writable {
     Ready(Arc<File>),
@@ -559,7 +554,7 @@ impl Fs {
     }
 
     fn start(&self, work: Vec<Work>) {
-        for w in work {
+        for mut w in work {
             let me = self.me.clone();
             #[cfg(test)]
             let fault = self.fault.load(std::sync::atomic::Ordering::SeqCst);
@@ -691,7 +686,7 @@ impl Fs {
 
     /// A write through a handle with `O_APPEND`. The kernel appends at the size it has, which
     /// a copy-up may have left smaller: on a handle opened with direct I/O for that
-    /// ([`append_direct_io`]) the bytes go to the end of the staged file. Every other handle
+    /// ([`State::open`]) the bytes go to the end of the staged file. Every other handle
     /// writes at `offset`, which is right there, also for a `pwritev2` with `RWF_NOAPPEND`.
     pub fn append(&self, fh: u64, offset: u64, data: &[u8]) -> Result<u32, Errno> {
         self.lock().write(fh, offset, true, data)
@@ -912,9 +907,7 @@ impl State {
     fn learn(&mut self, r: NodeRef, a: &acola_proto::Attr<'_>) -> Ino {
         if let Some(&ino) = self.by_ref.get(&r) {
             let n = self.nodes.get_mut(&ino).unwrap();
-            // Not while a copy-up is in flight either: it gives the size when it ends.
-            if n.staged.is_none()
-                && !self.copies.contains_key(&ino)
+            if State::follows_local(&self.copies, ino, n)
                 && n.listing.as_ref().is_none_or(|l| !l.is_complete())
             {
                 if n.version != a.ctime as u64 {
@@ -1063,15 +1056,14 @@ impl State {
         match self.pending.get_mut(&req) {
             Some(Pending::Chunks(p)) => {
                 let ino = p.ino;
-                let copying = self.copies.contains_key(&ino);
                 let Some(n) = self.nodes.get_mut(&ino) else {
                     self.pending.remove(&req);
                     return;
                 };
+                let keep = !State::follows_local(&self.copies, ino, n);
                 // Replies come in any order: this one may be older than the copy-up that
                 // staged the file, or than one in flight, which gives the size when it ends.
                 // The size and version of a staged file are the build's.
-                let keep = copying || n.staged.is_some();
                 if !keep && n.version != d.version {
                     // The file changed locally: these bytes are its new version.
                     n.version = d.version;
@@ -1341,7 +1333,10 @@ impl State {
                     n.diverged = false;
                 }
                 n.staged.as_mut().unwrap().writers += 1;
-                let direct_io = append_direct_io(append, n.diverged);
+                // An append goes without the page cache when the kernel's size may not be the
+                // file's: the kernel appends at the size it has and would cache the bytes
+                // there, while `write` puts them at the end of the staged file.
+                let direct_io = append && n.diverged;
                 if truncate {
                     self.mark_dirty(ino);
                 }
@@ -1386,12 +1381,13 @@ impl State {
             }
             // The copy for a rewrite, off the lock.
             let (from, size) = (st.blob.clone(), n.size);
-            let (to, _) = self.staging_file()?;
+            let (to, file) = self.staging_file()?;
             self.copies.insert(ino, Copy::new(to.clone()));
             self.work.push(Work::Thaw {
                 ino,
                 from,
                 to,
+                file,
                 size,
             });
             return Ok(Writable::Wait);
@@ -1399,6 +1395,7 @@ impl State {
         let (blob, file) = self.staging_file()?;
         if empty {
             self.stage(ino, blob);
+            self.mark_dirty(ino);
             return Ok(Writable::Ready(file));
         }
         // Copy up: every chunk from the store, off the lock, or the whole file from the local
@@ -1407,14 +1404,19 @@ impl State {
         let chunks = size.div_ceil(CHUNK);
         // Not for a file listed empty: every one of no chunks is in the store, and the copy
         // would be empty whatever the file holds now.
-        if chunks > 0 && (0..chunks).all(|c| self.store.contains((ino, c), version)) {
-            let chunks = (0..chunks)
-                .map(|c| self.store.get((ino, c), version).unwrap())
-                .collect();
+        let stored = (chunks > 0)
+            .then(|| {
+                (0..chunks)
+                    .map(|c| self.store.get((ino, c), version))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten();
+        if let Some(chunks) = stored {
             self.copies.insert(ino, Copy::new(blob.clone()));
             self.work.push(Work::Store {
                 ino,
                 to: blob,
+                file,
                 chunks,
                 size,
             });
@@ -1463,6 +1465,7 @@ impl State {
         Ok((Arc::new(blob), file))
     }
 
+    /// Stages `blob` as `ino`'s content, not changed yet.
     fn stage(&mut self, ino: Ino, blob: Arc<Blob>) {
         let n = self.nodes.get_mut(&ino).unwrap();
         n.staged = Some(Staged {
@@ -1472,7 +1475,20 @@ impl State {
             closed: None,
             frozen: false,
         });
-        self.mark_dirty(ino);
+    }
+
+    /// Stages a copy of `size` bytes as `ino`'s content.
+    fn stage_copy(&mut self, ino: Ino, blob: Arc<Blob>, size: u64) {
+        let n = self.nodes.get_mut(&ino).unwrap();
+        n.diverged |= n.size != size;
+        n.size = size;
+        self.stage(ino, blob);
+    }
+
+    /// The size and version of `ino` follow the local side: it is neither staged nor being
+    /// copied up, which gives the size when it ends.
+    fn follows_local(copies: &HashMap<Ino, Copy>, ino: Ino, n: &Node) -> bool {
+        n.staged.is_none() && !copies.contains_key(&ino)
     }
 
     /// `ino`'s staged content changed since its last CLOSE_WRITE.
@@ -1514,17 +1530,7 @@ impl State {
             // Its last name went while no handle was open, and the frozen content with it: the
             // opens waiting get the copy, as those of a copy-up do, and it goes at their last
             // close.
-            Some(None) => {
-                self.nodes.get_mut(&ino).unwrap().size = size;
-                self.stage(ino, to);
-                self.nodes
-                    .get_mut(&ino)
-                    .unwrap()
-                    .staged
-                    .as_mut()
-                    .unwrap()
-                    .dirty = false;
-            }
+            Some(None) => self.stage_copy(ino, to, size),
             // Thawed meanwhile by a write while the build ended: this copy goes.
             _ => {}
         }
@@ -1540,18 +1546,7 @@ impl State {
         };
         match (c.failed, size) {
             (None, Some(size)) if self.nodes.contains_key(&ino) => {
-                let n = self.nodes.get_mut(&ino).unwrap();
-                n.diverged |= n.size != size;
-                n.size = size;
-                self.stage(ino, c.blob);
-                // Copied, not changed yet.
-                self.nodes
-                    .get_mut(&ino)
-                    .unwrap()
-                    .staged
-                    .as_mut()
-                    .unwrap()
-                    .dirty = false;
+                self.stage_copy(ino, c.blob, size)
             }
             (failed, _) => {
                 // Waiters see the error once, then a later open tries again.

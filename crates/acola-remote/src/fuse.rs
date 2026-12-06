@@ -319,7 +319,7 @@ impl Filesystem for Fuse {
             truncate,
             append,
             // Direct I/O only for an append at a size the kernel may have wrong
-            // (`append_direct_io`); without KEEP_CACHE the open also drops the pages it cached
+            // (`State::open`); without KEEP_CACHE the open also drops the pages it cached
             // at that size. Not covered: `O_APPEND` set later with `fcntl`, `pwritev2` with
             // `RWF_APPEND` on a handle without it, and `pwritev2` with `RWF_NOAPPEND` on a
             // direct I/O append handle.

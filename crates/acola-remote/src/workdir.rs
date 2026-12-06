@@ -16,6 +16,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::staging;
+
 /// Host state of a tree unused this long is removed (default).
 pub const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 
@@ -43,21 +45,28 @@ pub fn tree_dir(work_root: &Path, id: &[u8; 16]) -> PathBuf {
 /// Creates the tree's directory if needed, locks it for the session and marks it used now.
 /// Waits while the tree is being removed.
 pub fn open_tree(work_root: &Path, id: &[u8; 16]) -> io::Result<(PathBuf, TreeLock)> {
+    open_tree_at(work_root, id, |_, _| {})
+}
+
+/// [`open_tree`], calling `at` at each [`Step`].
+fn open_tree_at(
+    work_root: &Path,
+    id: &[u8; 16],
+    mut at: impl FnMut(Step, &Path),
+) -> io::Result<(PathBuf, TreeLock)> {
     let dir = tree_dir(work_root, id);
     for _ in 0..ATTEMPTS {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&dir)?;
-        #[cfg(test)]
-        at_step(Step::Made, &dir);
+        at(Step::Made, &dir);
         // A removal took the directory since it was made: make it again.
         let lock = match open_lock(&dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             r => r?,
         };
-        #[cfg(test)]
-        at_step(Step::Opened, &dir);
+        at(Step::Opened, &dir);
         lock.lock_shared()?;
         // A removal between the open and the lock took the file with the tree: make it again.
         if !same_file(&lock, &dir.join(LOCK))? {
@@ -78,30 +87,12 @@ pub fn open_tree(work_root: &Path, id: &[u8; 16]) -> io::Result<(PathBuf, TreeLo
 }
 
 /// Steps of [`open_tree`] where a test removes the tree.
-#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     /// The directory is made.
     Made,
     /// The lock file is open, not locked yet.
     Opened,
-}
-
-#[cfg(test)]
-type StepHook = Box<dyn FnMut(Step, &Path)>;
-
-#[cfg(test)]
-thread_local! {
-    static STEP_HOOK: std::cell::RefCell<Option<StepHook>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn at_step(step: Step, dir: &Path) {
-    STEP_HOOK.with_borrow_mut(|hook| {
-        if let Some(hook) = hook {
-            hook(step, dir);
-        }
-    });
 }
 
 /// `<dir>/lock`, made if missing, never through a symlink.
@@ -191,7 +182,7 @@ fn remove_tree(dir: &Path, still: impl FnOnce() -> bool) -> io::Result<bool> {
         Err(TryLockError::WouldBlock) => return Err(busy("in use by a session")),
         Err(TryLockError::Error(e)) => return Err(e),
     }
-    if staging_in_use(dir) {
+    if staging::in_use(dir) {
         return Err(busy("in use by a session"));
     }
     if !still() {
@@ -206,22 +197,6 @@ fn remove_tree(dir: &Path, still: impl FnOnce() -> bool) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Err(busy("in use by a session")),
         r => r.map(|()| true),
     }
-}
-
-/// A session holds one of the tree's staging locks (D13).
-fn staging_in_use(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir.join("staging")) else {
-        return false;
-    };
-    entries.flatten().any(|e| {
-        let path = e.path();
-        path.extension().is_some_and(|x| x == "lock")
-            && fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&path)
-                .is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))
-    })
 }
 
 /// Removes what is below `dir` on device `dev` but `keep`; true if a mount was left in place.
@@ -257,7 +232,7 @@ mod tests {
     /// holds a copy of a dropped lock's descriptor until its exec.
     fn free(dir: &Path) {
         let end = std::time::Instant::now() + Duration::from_secs(10);
-        while open_lock(dir).unwrap().try_lock().is_err() || staging_in_use(dir) {
+        while open_lock(dir).unwrap().try_lock().is_err() || staging::in_use(dir) {
             assert!(std::time::Instant::now() < end, "the tree stays locked");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -285,12 +260,7 @@ mod tests {
         fs::create_dir(root.join("not-a-tree")).unwrap();
 
         let now = SystemTime::now();
-        fs::File::options()
-            .write(true)
-            .open(old_dir.join(USED))
-            .unwrap()
-            .set_modified(now - MAX_AGE - Duration::from_secs(60))
-            .unwrap();
+        age(&old_dir, now);
         free(&old_dir);
         assert_eq!(expire(&root, now, MAX_AGE).unwrap(), ["01".repeat(16)]);
         assert!(!old_dir.exists() && new_dir.exists() && root.join("not-a-tree").exists());
@@ -362,11 +332,6 @@ mod tests {
         assert!(forget(&root, &id).unwrap());
     }
 
-    /// Runs `hook` at each step of [`open_tree`] on this thread.
-    fn on_step(hook: impl FnMut(Step, &Path) + 'static) {
-        STEP_HOOK.with_borrow_mut(|h| *h = Some(Box::new(hook)));
-    }
-
     fn opened_whole(dir: &Path, lock: &TreeLock) {
         assert!(same_file(&lock._file, &dir.join(LOCK)).unwrap());
         assert!(dir.join(USED).exists());
@@ -381,19 +346,19 @@ mod tests {
 
         // Removed between making the directory and opening the lock file.
         let mut once = true;
-        on_step(move |step, dir| {
+        let (dir, lock) = open_tree_at(&root, &id, move |step, dir| {
             if step == Step::Made && std::mem::take(&mut once) {
                 fs::remove_dir_all(dir).unwrap();
             }
-        });
-        let (dir, lock) = open_tree(&root, &id).unwrap();
+        })
+        .unwrap();
         opened_whole(&dir, &lock);
         drop(lock);
 
         // A removal locks the tree after the session opened the lock file and removes it while
         // the session waits for the lock.
         let mut once = true;
-        on_step(move |step, dir| {
+        let (dir, lock) = open_tree_at(&root, &id, move |step, dir| {
             if step == Step::Opened && std::mem::take(&mut once) {
                 let removal = open_lock(dir).unwrap();
                 removal.lock().unwrap();
@@ -403,8 +368,8 @@ mod tests {
                     drop(removal);
                 });
             }
-        });
-        let (dir, lock) = open_tree(&root, &id).unwrap();
+        })
+        .unwrap();
         opened_whole(&dir, &lock);
         // Held: the tree is in use.
         assert!(forget(&root, &id).is_err());

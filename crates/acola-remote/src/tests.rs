@@ -717,14 +717,6 @@ fn a_file_known_to_be_empty_is_written_without_a_copy_up() {
 }
 
 #[test]
-fn only_an_append_at_a_size_the_kernel_may_have_wrong_goes_without_the_page_cache() {
-    use crate::fs::append_direct_io;
-    assert!(append_direct_io(true, true));
-    assert!(!append_direct_io(true, false));
-    assert!(!append_direct_io(false, true), "not an append");
-}
-
-#[test]
 fn a_size_that_moved_stays_in_doubt_until_a_truncation() {
     let t = setup();
     listed(&t, &[(b"f", 12, Kind::File, 0)]);
@@ -968,18 +960,16 @@ fn an_agent_error_is_counted() {
 fn a_rewrite_during_the_upload_writes_to_a_copy() {
     let t = setup();
     listed(&t, &[]);
-    let (o, fh) = write_file(&t, "o", b"first");
-    t.fs.release(fh);
-    let d = t.fs.take_due(true).pop().unwrap();
-    let frozen = d.blob.clone();
-    t.fs.close_write(d, None);
+    let (o, frozen) = frozen_file(&t, b"first");
     let (done, rx) = answer();
     open_fh(&t.fs, o, true, false, done);
     let fh = now(&rx).unwrap();
     t.fs.write(fh, 0, b"FIRST").unwrap();
-    let mut buf = [0u8; 5];
-    std::os::unix::fs::FileExt::read_exact_at(&*frozen.file().unwrap(), &mut buf, 0).unwrap();
-    assert_eq!(&buf, b"first", "the upload's content stays");
+    assert_eq!(
+        read_blob(&frozen, 5),
+        b"first",
+        "the upload's content stays"
+    );
     t.fs.release(fh);
     let d = t.fs.take_due(true).pop().unwrap();
     t.fs.close_write(d, None);

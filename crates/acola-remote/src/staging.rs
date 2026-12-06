@@ -4,7 +4,7 @@
 //! session of the tree, which removes every directory whose lock no session holds.
 
 use std::collections::VecDeque;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -188,6 +188,19 @@ fn remove_stale(root: &Path) {
             let _ = fs::remove_dir_all(&path);
         }
     }
+}
+
+/// A session holds one of the staging locks below `tree_dir`.
+pub fn in_use(tree_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(tree_dir.join("staging")) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let path = e.path();
+        path.extension().is_some_and(|x| x == "lock")
+            && open(&path, false)
+                .is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))
+    })
 }
 
 /// A staged or lock file, read-write, owner-only; never through a symlink.
