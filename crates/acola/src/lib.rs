@@ -619,9 +619,10 @@ fn linux_arch(uname: &str) -> Result<&'static str, String> {
 }
 
 /// The agent binary for a Linux host of `arch`: this one on such a client when it is `acola`
-/// (`self_is_agent`; not `cargo-acola`), else `acola-linux-<arch>` beside it, or `linux-<arch>/acola` in `dist/` (scripts/build.sh) next to
-/// a client in `dist/<os>-<arch>/` or in `target/release/`, else the one from the release of
-/// this version (cached in `~/.acola/agents/<version>/`).
+/// (`self_is_agent`; not `cargo-acola`), else `acola-linux-<arch>` beside it, or
+/// `linux-<arch>/acola` in `dist/` (scripts/build.sh) next to a client in `dist/<os>-<arch>/` or
+/// in `target/release/`, else the one from the release of this version (cached in
+/// `~/.acola/agents/<version>/`).
 fn linux_agent(arch: &str, self_is_agent: bool) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
     if self_is_agent && cfg!(target_os = "linux") && arch == std::env::consts::ARCH {

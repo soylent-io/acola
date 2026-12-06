@@ -47,8 +47,8 @@ be installable from crates.io with `cargo install`.
   after it runs on that host
 
 #### Scenario: Installed from crates.io
-- **WHEN** `cargo install acola cargo-acola` runs on a macOS client, `acola --install HOST` then
-  runs against a Linux build host that has no agent yet, and `cargo acola build` after it
+- **WHEN** `cargo install cargo-acola` runs on a macOS client, `cargo acola --install --host HOST`
+  then runs against a Linux build host that has no agent yet, and `cargo acola build` after it
 - **THEN** the client takes the agent of its own version from the GitHub release, checks its
   checksum, installs it, and the build succeeds
 
