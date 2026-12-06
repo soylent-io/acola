@@ -20,11 +20,11 @@ would remove that wait: today `--stats` gives only the sum of all stalls.
 - From the chained reads it derives candidate `push_files` patterns: name stems (`**/Kconfig*`,
   `**/Makefile*`), extensions (`**/*.mk`) and subtrees (`sys/conf/**`). It ranks them by the
   serial wait each would remove against the time its push would take on the link, counting every
-  file of the tree the pattern matches, and keeps those that save more than they cost.
+  file of the tree the pattern matches that is not pushed already, and keeps those that save more than they cost.
 - `--stats` gets two lines: the chained reads and listing waits (count, wait, serial against
   overlapped, the serial wait's share of the build's time), and up to three suggested patterns
   with the seconds saved and the MB pushed, ready for `.acola`; or, when listing waits dominate,
-  advice to keep the breadth walk on.
+  advice to turn the breadth walk on, or that it came too late.
 - `--trace-out` gets the detail at the end: one line per wait, then the ranked candidates.
 
 ## Capabilities

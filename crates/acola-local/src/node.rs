@@ -384,7 +384,7 @@ impl Tree {
             .map
             .values()
             .filter_map(|n| {
-                let size = n.seen?.size;
+                let seen = n.seen?;
                 let link = n.links.first()?;
                 let dir = dirs.entry(link.parent).or_insert_with(|| {
                     // Nothing below a mount point has a path.
@@ -395,13 +395,14 @@ impl Tree {
                     let path = self.path_in(&nodes, link.parent).ok();
                     path.filter(|_| !mount).map(|p| joined(&p))
                 });
-                Some((dir.as_ref()?.join(OsStr::from_bytes(&link.name)), size))
+                let path = dir.as_ref()?.join(OsStr::from_bytes(&link.name));
+                Some((path, std::cmp::Reverse(seen.ctime), seen.size))
             })
             .collect::<Vec<_>>();
-        // A stale node may still hold a name a newer one took: one file per path.
+        // A stale node may still hold a name a newer one took: the newest per path.
         files.sort_unstable();
         files.dedup_by(|a, b| a.0 == b.0);
-        files
+        files.into_iter().map(|(p, _, size)| (p, size)).collect()
     }
 
     /// A real object's names and birth time.

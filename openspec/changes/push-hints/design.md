@@ -91,7 +91,9 @@ patterns that would remove most of that wait, with what each costs.
   the hints ranked above it push) is skipped: the walk would stop part way.
 - Ranking is greedy: the candidate with the highest saving minus cost wins; the reads its
   compiled pattern matches leave the others' savings, and the others are counted again without
-  the files it pushes; repeat. It stops after 10 or when the best nets under 1 s or under 1% of the
+  the files it pushes; repeat. Until a candidate is counted again its cost may have fallen by up
+  to the bytes ranked since, so it is ranked with that lowest cost and counted before it is
+  rejected. A hint's waits and files read are those of files a push would carry. It stops after 10 or when the best nets under 1 s or under 1% of the
   build's time. `**/Kconfig*` and `arch/**` overlap; the second is shown only if it still pays
   after the first.
 - Counting the tree's files per candidate scans sorted lists: the names (a stem is a prefix

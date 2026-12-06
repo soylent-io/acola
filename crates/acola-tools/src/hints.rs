@@ -390,6 +390,8 @@ fn exact<'a>(
 struct Read {
     saved_us: u64,
     waits: u64,
+    /// A push would carry it: not over the size limit.
+    pushable: bool,
 }
 
 /// The greedy ranking (H4).
@@ -411,13 +413,13 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
         }
         let r = reads.entry(path).or_default();
         // A file of unknown size counts as pushable.
-        if sizes
+        r.pushable = sizes
             .get(path)
-            .is_none_or(|&size| pushable(size, input.file_max))
-        {
+            .is_none_or(|&size| pushable(size, input.file_max));
+        if r.pushable {
             r.saved_us += s;
+            r.waits += 1;
         }
-        r.waits += 1;
     }
     let reads: Vec<(&str, Read)> = reads.into_iter().collect();
     let mut by_candidate: BTreeMap<Candidate<'_>, Vec<usize>> = BTreeMap::new();
@@ -452,38 +454,45 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
             .sum()
     };
     let mut taken = vec![false; reads.len()];
-    // Room left under the walk's cap, and the files the hints ranked so far push.
+    // Room left under the walk's cap, and the files and bytes the hints ranked so far push.
     let mut room = input.push_cap.saturating_sub(costs.named_bytes);
     let mut chosen: HashSet<&str> = HashSet::new();
-    // Savings only fall as reads are taken: a candidate under the floor now never pays.
+    let mut chosen_bytes = 0u64;
     struct Priced<'a> {
         c: Candidate<'a>,
         /// The reads it covers: those naming it, until it is counted.
         covers: Vec<usize>,
         cost: Cost,
+        /// `chosen_bytes` when `cost` was taken: since then up to the difference may have gone.
+        at: u64,
+        /// Counted since the last hint was ranked: the files it pushes.
         counted: Option<Vec<&'a str>>,
     }
+    // A cost never rises as hints are ranked, so one over the room now never fits.
     let mut priced: Vec<Priced<'_>> = by_candidate
         .into_iter()
         .map(|(c, covers)| Priced {
             c,
             covers,
             cost: costs.of(c),
+            at: 0,
             counted: None,
         })
-        .filter(|p| {
-            p.cost.bytes <= room && saved(&p.covers, &taken) as f64 - cost_us(p.cost.bytes) >= floor
-        })
+        .filter(|p| p.cost.bytes <= room)
         .collect();
     let mut out = Vec::new();
     while out.len() < MAX_HINTS {
-        // Highest net; on a tie, the first candidate in order.
+        // Highest net, with a cost not counted since the last hint taken at its lowest; on a
+        // tie, the first candidate in order.
         let best = priced
             .iter()
-            .map(|p| saved(&p.covers, &taken) as f64 - cost_us(p.cost.bytes))
+            .map(|p| {
+                let bytes = p.cost.bytes.saturating_sub(chosen_bytes - p.at);
+                (saved(&p.covers, &taken) as f64 - cost_us(bytes), bytes)
+            })
             .enumerate()
-            .filter(|&(i, net)| net >= floor && priced[i].cost.bytes <= room)
-            .reduce(|a, b| if b.1 > a.1 { b } else { a });
+            .filter(|&(_, (net, bytes))| net >= floor && bytes <= room)
+            .reduce(|a, b| if b.1.0 > a.1.0 { b } else { a });
         let Some((best, _)) = best else {
             break;
         };
@@ -502,20 +511,23 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
                 Some(c) => (p.cost, p.covers, p.counted) = (c.cost, c.covers, Some(c.pushes)),
                 None => p.cost.bytes = u64::MAX,
             }
+            p.at = chosen_bytes;
             continue;
         };
         let fresh: Vec<usize> = p.covers.iter().copied().filter(|&i| !taken[i]).collect();
+        let carried = || fresh.iter().filter(|&&i| reads[i].1.pushable);
         out.push(Hint {
             pattern: p.c.pattern(),
             saved_us: fresh.iter().map(|&i| reads[i].1.saved_us).sum(),
             files: p.cost.files,
             bytes: p.cost.bytes,
-            waits: fresh.iter().map(|&i| reads[i].1.waits).sum(),
-            files_read: fresh.len() as u64,
+            waits: carried().map(|&i| reads[i].1.waits).sum(),
+            files_read: carried().count() as u64,
         });
         room -= p.cost.bytes;
+        chosen_bytes += p.cost.bytes;
         chosen.extend(pushes);
-        for i in fresh {
+        for &i in &fresh {
             taken[i] = true;
         }
         // The others' counts may overlap what this one pushes: count them again.

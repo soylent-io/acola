@@ -186,7 +186,8 @@ while mostly alone on it, so that it ran them one after another, for file conten
 directory listings, with how much of each was serial, and how much of the build's time it spent
 waiting on the link. `push_files hints` names up to three patterns for `.acola`'s `push_files`
 that would remove most of that wait, with the seconds saved and the MB the push would send,
-counting every file of the tree each pattern names. When listing waits weigh more, it says to
+counting every file of the tree each pattern names that `push_files` and the hints before it do
+not push already. When listing waits weigh more, it says to
 turn the breadth walk on, or, with it on, that the walk came too late, instead. The shape of the lines:
 
 ```

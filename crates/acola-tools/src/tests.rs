@@ -719,8 +719,8 @@ fn push_files_refuses_bad_patterns() {
 mod hints {
     use std::path::PathBuf;
 
-    use crate::Config;
     use crate::hints::{Context, Input, Report, Wait, analyse};
+    use crate::{Config, PushFiles};
 
     const RTT: u64 = 113_000;
 
@@ -777,21 +777,53 @@ mod hints {
         (all, kconfig)
     }
 
-    /// Every hint's counts are those of `push_files` set to its pattern.
+    /// Every hint's counts are those of `push_files` set to its pattern, less the files
+    /// `push_files` and the hints above it name.
     fn counts_match(input: &Input<'_>, report: &Report) {
+        let matcher = |pattern: &str| {
+            let c = Config::parse(&format!("push_files = [{pattern:?}]")).unwrap();
+            c.push_files().unwrap().unwrap()
+        };
+        // A matching directory names every file below it.
+        let names = |m: &PushFiles, p: &std::path::Path| p.ancestors().any(|a| m.matches(a));
+        let mut before: Vec<PushFiles> = input.pushed.into_iter().cloned().collect();
         for h in &report.hints {
-            let c = Config::parse(&format!("push_files = [{:?}]", h.pattern)).unwrap();
-            let m = c.push_files().unwrap().unwrap();
+            let m = matcher(&h.pattern);
             let (n, bytes) = input
                 .files
                 .iter()
                 .filter(|(p, s)| {
-                    // A matching directory names every file below it.
-                    *s > 0 && *s <= input.file_max && p.ancestors().any(|a| m.matches(a))
+                    *s > 0
+                        && *s <= input.file_max
+                        && names(&m, p)
+                        && !before.iter().any(|b| names(b, p))
                 })
                 .fold((0, 0), |(n, b), (_, s)| (n + 1, b + s));
             assert_eq!((h.files, h.bytes), (n, bytes), "{}", h.pattern);
+            before.push(m);
         }
+    }
+
+    #[test]
+    fn a_hint_that_fits_once_another_pushes_its_overlap_is_found() {
+        // lib/** (50 MB) goes first; `**/*.mk` (40 MB, 30 MB of it under lib/) no longer fits
+        // the 17 MB left by its estimate, but adds only mk/'s 10 MB once counted again.
+        let mut all: Vec<(String, u64)> = Vec::new();
+        all.extend((0..150).map(|i| (format!("lib/m{i}.mk"), 200_000)));
+        all.extend((0..50).map(|i| (format!("mk/m{i}.mk"), 200_000)));
+        all.extend((0..100).map(|i| (format!("lib/o{i}.c"), 200_000)));
+        let tree = files(&all);
+        let mut reads: Vec<String> = (0..150).map(|i| format!("lib/m{i}.mk")).collect();
+        reads.extend((0..50).map(|i| format!("mk/m{i}.mk")));
+        reads.extend((0..100).map(|i| format!("lib/o{i}.c")));
+        let waits = chain(&reads, 0);
+        let mut i = input(&waits, &tree);
+        (i.rate, i.push_cap, i.wall_us) = (Some(10e6), 67_100_000, 120_000_000);
+        let r = analyse(&i);
+        let p: Vec<&str> = r.hints.iter().map(|h| h.pattern.as_str()).collect();
+        assert_eq!(p, ["lib/**", "**/*.mk"]);
+        assert_eq!(r.hints[1].bytes, 10_000_000);
+        counts_match(&i, &r);
     }
 
     #[test]
