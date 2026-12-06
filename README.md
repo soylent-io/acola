@@ -9,9 +9,31 @@ cd my-project
 acola buildhost -- make        # or cargo build, mvn package, npm run build, ./build.sh …
 ```
 
-Install from the [GitHub releases](https://github.com/soylent-io/acola/releases), or with
-`cargo install acola cargo-acola`, which adds `cargo acola build`; then `acola --install buildhost`
-puts the agent on the host. More in [docs/usage.md](docs/usage.md#install).
+## Installation
+
+Download a release, or install with cargo; then put the agent on each build host.
+
+**A release** from [GitHub](https://github.com/soylent-io/acola/releases/latest), for Linux
+(x86_64, aarch64) and macOS (Intel, Apple silicon):
+
+- macOS: `acola_<version>_macos_<arch>.zip`; Linux: `acola_<version>_linux_<arch>.tar.gz`. Unpack
+  it and put `acola` on your PATH, keeping the `acola-linux-*` agents beside it.
+- Linux packages: `sudo apt install ./acola_<version>_linux_<arch>.deb`, or
+  `sudo dnf install ./acola_<version>_linux_<arch>.rpm`.
+- `SHA256SUMS` lists every file's checksum: `sha256sum -c --ignore-missing SHA256SUMS`
+  (`shasum -a 256` on macOS).
+
+**With cargo**, from crates.io (needs a C compiler; on macOS the Xcode command line tools):
+
+```sh
+cargo install acola cargo-acola   # cargo-acola adds `cargo acola build`
+```
+
+**The agent.** `acola --install buildhost` copies the Linux agent to the host's
+`~/.acola/bin/`: `acola` itself on a Linux client of the host's architecture, else the agent
+beside it, else the one of its own version from the GitHub release, checked against its
+`SHA256SUMS`. The host needs Linux with FUSE and unprivileged user namespaces; nothing else is
+installed there. More in [docs/usage.md](docs/usage.md#install).
 
 ## How it compares
 
