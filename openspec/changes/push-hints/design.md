@@ -74,7 +74,8 @@ patterns that would remove most of that wait, with what each costs.
 - Only data waits on files of the local tree count (a node the agent created has no local path),
   and not those on files that `push_files` already names, with the walk on or off: pushing them
   again changes nothing.
-- Candidates, from the path of each such read:
+- Candidates, from the path of each such read (a stem or an extension is credited with every
+  read whose name or a directory above it matches, as the walk's directory rule pushes):
   - name stem: the name up to its first `.`, as `**/STEM*` (`Kconfig.debug` → `**/Kconfig*`,
     `Makefile.inc` → `**/Makefile*`); not for a name starting with `.`;
   - extension: the part after the last `.`, as `**/*.EXT` (`bsd.prog.mk` → `**/*.mk`);
@@ -111,8 +112,10 @@ patterns that would remove most of that wait, with what each costs.
   `chained reads: data N of N waits (S s, S s serial), listings N of N (S s, S s serial; N
   directory requests); serial wait S s, P% of S s`
   `push_files hints: "**/Kconfig*" saves ~S s for M MB; "…" …` (at most three; `none` when
-  none pays; the breadth advice of H3 when listings dominate). With an older agent one line:
-  `chained reads: - (no waits from the agent)`.
+  none pays; the breadth advice of H3 when listings dominate). The first line ends with `; N
+  waits not logged` when the log was full. With an older agent one line, `chained reads: - (no
+  waits from the agent)`; when the connection ended before EXIT, `chained reads: - (the
+  connection ended before EXIT)`.
 - `--trace-out`, appended once the build ends as a block after a `# push hints` header, in the
   trace's line format with `W` and `H` in the direction column: `T W data|listing WAIT_MS SERIAL_MS PATH` per wait (T is the agent's start
   time of the wait in seconds), then `0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN` per ranked candidate (path and pattern

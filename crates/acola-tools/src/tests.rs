@@ -812,17 +812,20 @@ mod hints {
         all.extend((0..150).map(|i| (format!("lib/m{i}.mk"), 200_000)));
         all.extend((0..50).map(|i| (format!("mk/m{i}.mk"), 200_000)));
         all.extend((0..100).map(|i| (format!("lib/o{i}.c"), 200_000)));
+        all.push(("z.mk".into(), 200_000));
         let tree = files(&all);
         let mut reads: Vec<String> = (0..150).map(|i| format!("lib/m{i}.mk")).collect();
         reads.extend((0..50).map(|i| format!("mk/m{i}.mk")));
         reads.extend((0..100).map(|i| format!("lib/o{i}.c")));
+        // So `**/*.mk` beats mk/** on its own, not by the order of candidates.
+        reads.push("z.mk".into());
         let waits = chain(&reads, 0);
         let mut i = input(&waits, &tree);
         (i.rate, i.push_cap, i.wall_us) = (Some(10e6), 67_100_000, 120_000_000);
         let r = analyse(&i);
         let p: Vec<&str> = r.hints.iter().map(|h| h.pattern.as_str()).collect();
         assert_eq!(p, ["lib/**", "**/*.mk"]);
-        assert_eq!(r.hints[1].bytes, 10_000_000);
+        assert_eq!(r.hints[1].bytes, 10_200_000);
         counts_match(&i, &r);
     }
 
@@ -992,6 +995,20 @@ mod hints {
         let p: Vec<&str> = r.hints.iter().map(|h| h.pattern.as_str()).collect();
         assert_eq!(p, ["**/config*"]);
         assert_eq!((r.hints[0].waits, r.hints[0].files), (60, 60));
+        counts_match(&i, &r);
+    }
+
+    #[test]
+    fn a_pattern_is_credited_with_reads_below_a_directory_it_names() {
+        // `**/Kconfig*` names Kconfig.d/ and so the 20 reads below it: one hint for all 21.
+        let mut reads: Vec<String> = (0..20).map(|i| format!("Kconfig.d/f{i}")).collect();
+        reads.push("a/Kconfig".into());
+        let tree = files(&reads.iter().map(|p| (p.clone(), 1_000)).collect::<Vec<_>>());
+        let waits = chain(&reads, 0);
+        let i = input(&waits, &tree);
+        let r = analyse(&i);
+        assert_eq!(r.hints[0].pattern, "**/Kconfig*");
+        assert_eq!(r.hints[0].waits, 21);
         counts_match(&i, &r);
     }
 

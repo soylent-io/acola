@@ -428,20 +428,33 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
             by_candidate.entry(c).or_default().push(i);
         }
     }
-    // A stem names every read whose name starts with it, not only those of that stem.
+    // A stem or an extension names every read whose name, or a directory's above it, starts
+    // with the stem or has the extension (a matching directory names every file below it): the
+    // covers before counting are those the pattern really has.
     let mut names: Vec<(&str, usize)> = reads
         .iter()
         .enumerate()
-        .map(|(i, (p, _))| (dir_name(p).1, i))
+        .flat_map(|(i, (p, _))| p.split('/').map(move |n| (n, i)))
         .collect();
     names.sort_unstable();
-    for (c, covers) in &mut by_candidate {
-        if let Candidate::Stem(st) = *c {
-            let lo = names.partition_point(|(n, _)| *n < st);
-            let hi = names.partition_point(|(n, _)| *n < st || n.starts_with(st));
-            *covers = names[lo..hi].iter().map(|&(_, i)| i).collect();
-            covers.sort_unstable();
+    let mut by_extension: HashMap<&str, Vec<usize>> = HashMap::new();
+    for &(n, i) in &names {
+        if let Some(e) = extension(n) {
+            by_extension.entry(e).or_default().push(i);
         }
+    }
+    for (c, covers) in &mut by_candidate {
+        *covers = match *c {
+            Candidate::Stem(st) => {
+                let lo = names.partition_point(|(n, _)| *n < st);
+                let hi = names.partition_point(|(n, _)| *n < st || n.starts_with(st));
+                names[lo..hi].iter().map(|&(_, i)| i).collect()
+            }
+            Candidate::Extension(e) => by_extension[e].clone(),
+            Candidate::Subtree(_) => continue,
+        };
+        covers.sort_unstable();
+        covers.dedup();
     }
     let costs = Costs::new(&tree_files, input.file_max, &mut named);
     let rate = input.rate.filter(|r| *r > 0.0).unwrap_or(DEFAULT_RATE);

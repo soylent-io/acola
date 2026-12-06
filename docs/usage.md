@@ -195,6 +195,10 @@ chained reads: data N of N waits (S s, S s serial), listings N of N (S s, S s se
 push_files hints: "**/Kconfig*" saves ~S s for M MB
 ```
 
+The first line ends with `; N waits not logged` when the build host's log of waits was full. It
+reads `chained reads: - (no waits from the agent)` with an agent from before this report, and
+`chained reads: - (the connection ended before EXIT)` when the session was lost.
+
 The estimate assumes each pushed file arrives before the build reads it.
 
 `--trace-out FILE` writes a line per message: time, direction, type, name and body length. At
