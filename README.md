@@ -72,6 +72,25 @@ though, so for builds with bulky intermediate output we recommend:
 
 More in [docs/usage.md](docs/usage.md#output-directories).
 
+### With cargo-acola
+
+`cargo acola ARGS` runs `cargo ARGS` on the build host, without the `acola` binary. The host comes
+from `--host HOST`, given before the cargo arguments, else from `host` in the tree's `.acola`:
+
+```sh
+cargo acola --install --host buildhost   # once per host: the agent of the same version
+cargo acola --host buildhost build --release
+```
+
+```toml
+# .acola
+host = "buildhost"
+output_dirs = ["target"]
+```
+
+With that `.acola`, `cargo acola build`, `cargo acola test` or `cargo acola clippy` need no
+`--host`; `target/` stays on the host. More in [docs/usage.md](docs/usage.md#install).
+
 ## Status
 
 - **Design** ([DESIGN.md](docs/DESIGN.md)): how acola works as built: the agent's FUSE file system,
