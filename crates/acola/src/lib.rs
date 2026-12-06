@@ -618,13 +618,13 @@ fn linux_arch(uname: &str) -> Result<&'static str, String> {
     }
 }
 
-/// The agent binary for a Linux host of `arch`: this one on such a client, else
-/// `acola-linux-<arch>` beside it, or `linux-<arch>/acola` in `dist/` (scripts/build.sh) next to
+/// The agent binary for a Linux host of `arch`: this one on such a client when it is `acola`
+/// (`self_is_agent`; not `cargo-acola`), else `acola-linux-<arch>` beside it, or `linux-<arch>/acola` in `dist/` (scripts/build.sh) next to
 /// a client in `dist/<os>-<arch>/` or in `target/release/`, else the one from the release of
 /// this version (cached in `~/.acola/agents/<version>/`).
-fn linux_agent(arch: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+fn linux_agent(arch: &str, self_is_agent: bool) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
-    if cfg!(target_os = "linux") && arch == std::env::consts::ARCH {
+    if self_is_agent && cfg!(target_os = "linux") && arch == std::env::consts::ARCH {
         return Ok(exe);
     }
     let dir = exe.parent().ok_or("no directory")?;
@@ -674,22 +674,24 @@ fn install(args: &[String]) -> ExitCode {
         [h, f] => (h, Some(PathBuf::from(f))),
         _ => return usage(),
     };
-    match install_agent(host, &reach, file) {
+    match install_agent(host, &reach, file, true) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail("acola", e),
     }
 }
 
-/// `acola --install HOST` without options: copies the Linux agent `host` needs.
+/// `acola --install HOST` without options, for a client that is not itself an agent
+/// (`cargo-acola`): copies the Linux agent `host` needs.
 pub fn install_on(host: &str) -> Result<(), Box<dyn std::error::Error>> {
-    install_agent(host, &Reach::default(), None)
+    install_agent(host, &Reach::default(), None, false)
 }
 
-/// Copies `file`, else the Linux agent for the host's architecture, to the host.
+/// Copies `file`, else the Linux agent for the host's architecture ([`linux_agent`]), to the host.
 fn install_agent(
     host: &str,
     reach: &Reach,
     file: Option<PathBuf>,
+    self_is_agent: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let home = home().ok_or("HOME is not set")?;
     let launcher = reach.launcher(&home, host)?;
@@ -698,7 +700,7 @@ fn install_agent(
         None => {
             let mut uname = Vec::new();
             run_remote(&launcher, "uname -sm", None, &mut uname)?;
-            linux_agent(linux_arch(&String::from_utf8_lossy(&uname))?)?
+            linux_agent(linux_arch(&String::from_utf8_lossy(&uname))?, self_is_agent)?
         }
     };
     let src = std::fs::File::open(&file)?;
