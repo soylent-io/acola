@@ -1,5 +1,5 @@
 //! The acola client and agent: the `acola` binary runs [`main`]; `cargo-acola` runs the client
-//! in-process with [`run_on`].
+//! in-process with [`run_on`] and [`install_on`].
 
 mod queue;
 mod release;
@@ -674,31 +674,40 @@ fn install(args: &[String]) -> ExitCode {
         [h, f] => (h, Some(PathBuf::from(f))),
         _ => return usage(),
     };
-    let Some(home) = home() else {
-        return fail("acola", "HOME is not set");
-    };
-    let r = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let launcher = reach.launcher(&home, host)?;
-        let file = match file {
-            Some(f) => f,
-            None => {
-                let mut uname = Vec::new();
-                run_remote(&launcher, "uname -sm", None, &mut uname)?;
-                linux_agent(linux_arch(&String::from_utf8_lossy(&uname))?)?
-            }
-        };
-        let src = std::fs::File::open(&file)?;
-        run_remote(
-            &launcher,
-            &install_command(reach.agent()),
-            Some(src),
-            &mut std::io::stdout(),
-        )
-    })();
-    match r {
+    match install_agent(host, &reach, file) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail("acola", e),
     }
+}
+
+/// `acola --install HOST` without options: copies the Linux agent `host` needs.
+pub fn install_on(host: &str) -> Result<(), Box<dyn std::error::Error>> {
+    install_agent(host, &Reach::default(), None)
+}
+
+/// Copies `file`, else the Linux agent for the host's architecture, to the host.
+fn install_agent(
+    host: &str,
+    reach: &Reach,
+    file: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let home = home().ok_or("HOME is not set")?;
+    let launcher = reach.launcher(&home, host)?;
+    let file = match file {
+        Some(f) => f,
+        None => {
+            let mut uname = Vec::new();
+            run_remote(&launcher, "uname -sm", None, &mut uname)?;
+            linux_agent(linux_arch(&String::from_utf8_lossy(&uname))?)?
+        }
+    };
+    let src = std::fs::File::open(&file)?;
+    run_remote(
+        &launcher,
+        &install_command(reach.agent()),
+        Some(src),
+        &mut std::io::stdout(),
+    )
 }
 
 /// The host's side of `--install`: the agent arrives on stdin as `AGENT.new`, and replaces the

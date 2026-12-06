@@ -509,8 +509,12 @@ lib.rs.
 - Unlike the `cargo` shim (T2), it needs no PATH change and no `ACOLA=1`: the subcommand itself
   is the switch.
 - `cargo install` installs only the binaries of the package it names, never a dependency's, so
-  `cargo install cargo-acola` gives `cargo-acola` only; `acola` itself, for `acola --install HOST`
-  and plain runs, is `cargo install acola`. Rejected: a second `acola` binary in `cargo-acola`,
+  `cargo install cargo-acola` gives `cargo-acola` only. `cargo acola --install [--host HOST]`
+  does what `acola --install HOST` does (the host found as for a build), so a Rust user needs no
+  `acola` binary at all; `acola` itself, for plain runs, is `cargo install acola`.
+  [v] (task 3.10, 2026-12-06: from the Intel Mac client, `cargo acola --install --host HOST`
+  copied the Linux agent beside it to a Linux host that had none, which then answered
+  `acola-agent --version`.) Rejected: a second `acola` binary in `cargo-acola`,
   which collides with the `acola` package's own in the workspace's `target/` (Cargo warns, and
   rust-lang/cargo#6313 may make it an error), and finding `acola` beside `cargo-acola` or on PATH.
 - Every workspace crate is published to crates.io at each release tag, in dependency order

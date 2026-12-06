@@ -28,8 +28,9 @@ not. A shim SHALL NOT call itself.
 ### Requirement: Cargo subcommand
 `cargo acola <args>` SHALL run `cargo <args>` on the build host as `acola HOST -- cargo <args>`
 does, with HOST from `--host`, else `host` in `.acola`, and SHALL fail before connecting, naming
-both, when neither is set. It SHALL need no `acola` binary, and
-acola and `cargo-acola` SHALL be installable from crates.io with `cargo install`.
+both, when neither is set. `cargo acola --install` SHALL install the agent on that host as
+`acola --install HOST` does. It SHALL need no `acola` binary, and acola and `cargo-acola` SHALL
+be installable from crates.io with `cargo install`.
 
 #### Scenario: Remote through the subcommand
 - **WHEN** `cargo acola build --release` runs in a Cargo project whose `.acola` sets `host`
@@ -38,6 +39,12 @@ acola and `cargo-acola` SHALL be installable from crates.io with `cargo install`
 #### Scenario: No host
 - **WHEN** `cargo acola build` runs with no `--host` and no `host` in `.acola`
 - **THEN** it exits non-zero without connecting, and its message names both ways to set a host
+
+#### Scenario: Agent installed through the subcommand
+- **WHEN** `cargo acola --install --host HOST` runs on a client with only `cargo-acola` installed,
+  against a Linux build host with no agent
+- **THEN** the agent for the host's architecture is installed there, and `cargo acola build`
+  after it runs on that host
 
 #### Scenario: Installed from crates.io
 - **WHEN** `cargo install acola cargo-acola` runs on a macOS client, `acola --install HOST` then

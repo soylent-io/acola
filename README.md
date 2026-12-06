@@ -26,13 +26,13 @@ Download a release, or install with cargo; then put the agent on each build host
 **With cargo**, from crates.io (needs a C compiler; on macOS the Xcode command line tools):
 
 ```sh
-cargo install acola cargo-acola   # cargo-acola adds `cargo acola build`
+cargo install cargo-acola        # `cargo acola build`; `cargo install acola` adds acola itself
 ```
 
-**The agent.** `acola --install buildhost` copies the Linux agent to the host's
-`~/.acola/bin/`: `acola` itself on a Linux client of the host's architecture, else the agent
-beside it, else the one of its own version from the GitHub release, checked against its
-`SHA256SUMS`. The host needs Linux with FUSE and unprivileged user namespaces; nothing else is
+**The agent.** `acola --install buildhost`, or `cargo acola --install --host buildhost`, copies
+the Linux agent to the host's `~/.acola/bin/`: `acola` itself on a Linux client of the host's
+architecture, else the agent beside it, else the one of its own version from the GitHub release,
+checked against its `SHA256SUMS`. The host needs Linux with FUSE and unprivileged user namespaces; nothing else is
 installed there. More in [docs/usage.md](docs/usage.md#install).
 
 ## How it compares

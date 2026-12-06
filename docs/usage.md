@@ -25,10 +25,12 @@ From crates.io, with a C compiler on this machine (for aws-lc-rs; on macOS the X
 tools):
 
 ```sh
-cargo install acola cargo-acola
-acola --install buildhost        # the agent from the GitHub release of the same version
-cargo acola build --release      # = acola HOST -- cargo build --release
+cargo install cargo-acola
+cargo acola --install --host buildhost   # the agent from the GitHub release of the same version
+cargo acola build --release              # = acola HOST -- cargo build --release
 ```
+
+`cargo install acola` adds the `acola` binary, for builds other than Cargo's.
 
 A client with no Linux agent beside it downloads and checks the agent of its own version from the
 GitHub release (with curl and tar), and keeps it in `~/.acola/agents/<version>/`. `cargo acola`

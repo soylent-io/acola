@@ -1,28 +1,43 @@
 //! `cargo acola [--host HOST] ARGS`: does what `acola HOST -- cargo ARGS` does, with acola's
-//! client in-process (tool-integration design.md T12).
+//! client in-process (tool-integration design.md T12). `cargo acola --install [--host HOST]`
+//! does what `acola --install HOST` does, so the `acola` binary is not needed.
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cargo acola [--host HOST] CARGO-ARG...";
+const USAGE: &str =
+    "usage: cargo acola [--host HOST] CARGO-ARG...\n       cargo acola --install [--host HOST]";
 
 /// The command line, after Cargo's own `acola`.
 #[derive(Debug, PartialEq)]
 struct Args {
     host: Option<String>,
-    cargo: Vec<OsString>,
+    command: Command,
 }
 
-/// Parses `[acola] [--host HOST | --host=HOST] ARG...`; None when it is not that.
+#[derive(Debug, PartialEq)]
+enum Command {
+    /// Install the agent on the host.
+    Install,
+    /// Run `cargo ARGS` on the host.
+    Cargo(Vec<OsString>),
+}
+
+/// Parses `[acola] [--host HOST | --host=HOST] (--install | ARG...)`, the options in any order
+/// before the first other argument; None when it is not that.
 fn parse(mut args: &[OsString]) -> Option<Args> {
     // Cargo runs `cargo-acola acola ARGS`.
     if args.first().is_some_and(|a| a == "acola") {
         args = &args[1..];
     }
-    let mut host = None;
+    let (mut host, mut install) = (None, false);
     loop {
         match args.first().and_then(|a| a.to_str()) {
+            Some("--install") => {
+                install = true;
+                args = &args[1..];
+            }
             Some("--host") => {
                 host = Some(args.get(1)?.to_str()?.to_string());
                 args = &args[2..];
@@ -34,13 +49,15 @@ fn parse(mut args: &[OsString]) -> Option<Args> {
             _ => break,
         }
     }
-    if args.is_empty() || host.as_deref() == Some("") {
+    if host.as_deref() == Some("") {
         return None;
     }
-    Some(Args {
-        host,
-        cargo: args.to_vec(),
-    })
+    let command = match (install, args.is_empty()) {
+        (true, true) => Command::Install,
+        (false, false) => Command::Cargo(args.to_vec()),
+        _ => return None,
+    };
+    Some(Args { host, command })
 }
 
 /// The build host: `flag`, else `host` in the tree's `.acola`.
@@ -76,7 +93,12 @@ fn try_main() -> Result<ExitCode, String> {
     let host = host(args.host, || {
         acola_tools::Config::load(&acola_local::tree_root(&cwd))
     })?;
-    Ok(acola::run_on(&host, &cargo_argv(args.cargo)))
+    match args.command {
+        Command::Install => acola::install_on(&host)
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(|e| e.to_string()),
+        Command::Cargo(cargo) => Ok(acola::run_on(&host, &cargo_argv(cargo))),
+    }
 }
 
 #[cfg(test)]
@@ -96,7 +118,7 @@ mod tests {
         let args = |host: Option<&str>, cargo: &[&str]| {
             Some(Args {
                 host: host.map(str::to_string),
-                cargo: os(cargo),
+                command: Command::Cargo(os(cargo)),
             })
         };
         assert_eq!(parse(&os(&["acola", "build"])), args(None, &["build"]));
@@ -118,6 +140,32 @@ mod tests {
         ] {
             assert_eq!(parse(&os(bad)), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn install_takes_only_the_host() {
+        let install = |host: Option<&str>| {
+            Some(Args {
+                host: host.map(str::to_string),
+                command: Command::Install,
+            })
+        };
+        assert_eq!(parse(&os(&["acola", "--install"])), install(None));
+        assert_eq!(
+            parse(&os(&["acola", "--install", "--host", "h"])),
+            install(Some("h"))
+        );
+        assert_eq!(
+            parse(&os(&["acola", "--host=h", "--install"])),
+            install(Some("h"))
+        );
+        // `--install` with cargo arguments is neither.
+        assert_eq!(parse(&os(&["acola", "--install", "build"])), None);
+        // After the first cargo argument, `--install` is cargo's.
+        assert_eq!(
+            parse(&os(&["acola", "build", "--install"])).map(|a| a.command),
+            Some(Command::Cargo(os(&["build", "--install"])))
+        );
     }
 
     #[test]
