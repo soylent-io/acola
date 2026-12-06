@@ -488,6 +488,20 @@ fn a_file_removed_before_its_upload_is_never_sent() {
 }
 
 #[test]
+fn a_file_created_and_closed_unwritten_is_journaled() {
+    let t = setup();
+    listed(&t, &[]);
+    let (done, rx) = answer();
+    t.fs.create(ROOT, b"stamp", 0o644, done);
+    let (_, fh) = now(&rx).unwrap();
+    t.fs.release(fh);
+    assert!(!t.fs.results_done(), "its CLOSE_WRITE is still to come");
+    let due = t.fs.take_due(true);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].size, 0);
+}
+
+#[test]
 fn an_unlinked_written_file_leaves_the_dirty_set() {
     let t = setup();
     listed(&t, &[]);

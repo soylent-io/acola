@@ -873,8 +873,9 @@ Scheduling:
   (before 6.6), and before 6.6 a reader that cached the file's last page can go on reading it
   stale. Only a direct I/O handle appends at the end of the staged file; every other handle
   writes at the kernel's offset. Not covered: `O_APPEND` set later with `fcntl`, `pwritev2`
-  with `RWF_APPEND` on a handle without it, and `pwritev2` with `RWF_NOAPPEND` on a direct I/O
-  append handle, which still writes at the end. A DATA reply to a chunk READ can come after a
+  with `RWF_APPEND` on a handle without it, `pwritev2` with `RWF_NOAPPEND` on a direct I/O
+  append handle, which still writes at the end, and the file offset after an append on such a
+  handle, which follows the kernel's size, not the file's end. A DATA reply to a chunk READ can come after a
   copy-up of the file, as the client answers READs on several threads: it changes neither the
   size nor the version of a file staged or being copied up. At most 256 staged files stay
   open; the others reopen by name.

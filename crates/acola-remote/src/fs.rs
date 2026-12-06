@@ -575,6 +575,8 @@ impl Fs {
     /// A copy ended: its waiters run, and may leave copies to start.
     fn copy_done(&self, w: Work, r: io::Result<()>) {
         let ino = w.ino();
+        let (Work::Store { to, .. } | Work::Thaw { to, .. }) = &w;
+        let to = to.clone();
         let (work, dropped) = {
             let mut s = self.lock();
             let ended = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -585,13 +587,18 @@ impl Fs {
                 s.copy_done(&*self.up, w, r);
             }));
             // A panic part way: the copy is forgotten, so a later open copies again, and the
-            // waiters not run yet are dropped, which answers their FUSE requests with EIO.
+            // waiters not run yet are dropped, which answers their FUSE requests with EIO. A
+            // copy a retry started meanwhile, and its waiters, stay.
+            let ours = s
+                .copies
+                .get(&ino)
+                .is_some_and(|c| Arc::ptr_eq(&c.blob, &to));
             let dropped = match ended {
-                Ok(()) => None,
-                Err(_) => {
+                Err(_) if ours => {
                     s.copies.remove(&ino);
                     s.copy_wait.remove(&ino)
                 }
+                _ => None,
             };
             (std::mem::take(&mut s.work), dropped)
         };
@@ -1888,6 +1895,8 @@ impl State {
                 State::new_node(r, Kind::File, mode & 0o7777),
             );
             s.stage(ino, blob);
+            // Journaled even if never written: the kernel sends no WRITE for an empty file.
+            s.mark_dirty(ino);
             s.nodes
                 .get_mut(&ino)
                 .unwrap()

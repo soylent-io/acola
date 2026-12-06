@@ -321,8 +321,9 @@ impl Filesystem for Fuse {
             // Direct I/O only for an append at a size the kernel may have wrong
             // (`State::open`); without KEEP_CACHE the open also drops the pages it cached
             // at that size. Not covered: `O_APPEND` set later with `fcntl`, `pwritev2` with
-            // `RWF_APPEND` on a handle without it, and `pwritev2` with `RWF_NOAPPEND` on a
-            // direct I/O append handle.
+            // `RWF_APPEND` on a handle without it, `pwritev2` with `RWF_NOAPPEND` on a
+            // direct I/O append handle, and the file offset after an append on one, which
+            // follows the kernel's size.
             Box::new(move |r| match r {
                 Ok(o) if o.direct_io => {
                     reply.opened(FileHandle(o.fh), FopenFlags::FOPEN_DIRECT_IO);
