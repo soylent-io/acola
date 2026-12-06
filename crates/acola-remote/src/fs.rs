@@ -574,6 +574,8 @@ impl Fs {
     fn with<R>(&self, f: impl FnOnce(&mut State, &dyn Upstream) -> R) -> R {
         let (r, work) = {
             let mut s = self.lock();
+            // Set only while a message is handled; a panic there leaves it set.
+            s.answering = false;
             let r = f(&mut s, &*self.up);
             (r, std::mem::take(&mut s.work))
         };

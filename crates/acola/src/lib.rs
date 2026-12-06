@@ -409,13 +409,12 @@ fn run_build(
         .unwrap_or_default();
     let host_config = settings::Config::load(&settings::config_path(home))?.host(host);
     let breadth = breadth_threads(tree_config.breadth, &host_config)?;
-    // The agent reports an invalid `push_files`; here it only means none.
-    let (output_dirs, push_files) = match breadth {
-        0 => (Vec::new(), None),
-        _ => (
-            tree_output_dirs(&root, &tree_config).unwrap_or_default(),
-            tree_config.push_files().ok().flatten(),
-        ),
+    // The agent reports an invalid `push_files`; here it only means none. The hints leave out
+    // what it names even with the walk off.
+    let push_files = tree_config.push_files().ok().flatten();
+    let output_dirs = match breadth {
+        0 => Vec::new(),
+        _ => tree_output_dirs(&root, &tree_config).unwrap_or_default(),
     };
     let env = std::env::vars_os()
         .filter(|(k, _)| {
@@ -448,9 +447,10 @@ fn run_build(
         read_only,
         keep_setid,
         breadth,
-        output_dirs,
+        output_dirs: output_dirs.clone(),
         push_files: push_files
             .clone()
+            .filter(|_| breadth > 0)
             .map(|m| -> acola_local::breadth::Matcher { Arc::new(move |p: &Path| m.matches(p)) }),
         log_waits,
     };
@@ -483,16 +483,15 @@ fn run_build(
         let _ = writeln!(err, "acola: connection lost: {why}");
     }
     let hints = if log_waits {
-        push_hints(&outcome, &tree, push_files.as_ref())
+        push_hints(&outcome, &tree, push_files.as_ref(), &output_dirs)
     } else {
         None
     };
-    if let (Some(f), Some((waits, r))) = (trace_end, &hints) {
-        let mut f = std::io::BufWriter::new(f);
+    // A session given up on may still write the trace: no hints then.
+    if let (Some(mut f), Some((waits, r)), false) = (trace_end, &hints, outcome.gave_up) {
         for l in r.trace_lines(waits) {
-            let _ = writeln!(f, "{l}");
+            let _ = f.write_all(format!("{l}\n").as_bytes());
         }
-        let _ = f.flush();
     }
     if stats {
         let mut lines = stats_lines(&outcome, &launcher);
@@ -502,6 +501,9 @@ fn run_build(
                 dir_requests: outcome.stat("dir_requests"),
                 walk: breadth > 0,
             })),
+            None if matches!(outcome.end, session::End::Lost(_)) => {
+                lines.push("chained reads: - (the connection ended before EXIT)".into());
+            }
             None => lines.push(hints::NO_WAITS.into()),
         }
         let mut e = std::io::stderr().lock();
@@ -545,6 +547,7 @@ fn push_hints(
     o: &session::Outcome,
     tree: &Tree,
     pushed: Option<&acola_tools::PushFiles>,
+    output_dirs: &[PathBuf],
 ) -> Option<(Vec<hints::Wait>, hints::Report)> {
     // A file read in pieces waits once per piece: each node is resolved once.
     let mut paths: HashMap<NodeRef, Option<PathBuf>> = HashMap::new();
@@ -562,7 +565,9 @@ fn push_hints(
             wait_us: w.wait_us,
         })
         .collect();
-    let files = tree.files();
+    // The walk never enters output directories.
+    let mut files = tree.files();
+    files.retain(|(p, _)| !output_dirs.iter().any(|d| p.starts_with(d)));
     let report = hints::analyse(&hints::Input {
         waits: &waits,
         files: &files,

@@ -3,7 +3,7 @@
 //!
 //! Pure: fed with the agent's wait log, its paths resolved, and the tree's files.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Sub;
 use std::path::{Path, PathBuf};
 
@@ -139,7 +139,12 @@ fn shares(waits: &[Wait]) -> Vec<f64> {
         .iter()
         .enumerate()
         .filter(|(_, w)| w.wait_us > 0)
-        .flat_map(|(i, w)| [(w.start_us, 1, i), (w.start_us + w.wait_us, -1, i)])
+        .flat_map(|(i, w)| {
+            [
+                (w.start_us, 1, i),
+                (w.start_us.saturating_add(w.wait_us), -1, i),
+            ]
+        })
         .collect();
     events.sort_unstable();
     // F(t), the integral of 1/k: a wait's share is F(end) - F(start).
@@ -343,25 +348,41 @@ impl<'a> Costs<'a> {
     }
 }
 
-/// What `pattern` would push, with the walk's rules: a matching directory names every file
-/// below it.
+/// A candidate counted as the walk would push it.
+struct Counted<'a> {
+    cost: Cost,
+    /// The files it pushes, and the reads it covers.
+    pushes: Vec<&'a str>,
+    covers: Vec<usize>,
+}
+
+/// What `pattern` would push with the walk's rules (a matching directory names every file below
+/// it), leaving out files pushed already, and the reads it covers; none for a pattern globset
+/// refuses.
 fn exact<'a>(
     pattern: &str,
     files: &[(&'a str, u64)],
+    reads: &[(&'a str, Read)],
     file_max: u64,
-    named: &mut Named<'a>,
-) -> Cost {
-    let Ok(p) = PushFiles::of(pattern) else {
-        return Cost::default();
-    };
+    pushed: &mut Named<'a>,
+    chosen: &HashSet<&'a str>,
+) -> Option<Counted<'a>> {
+    let p = PushFiles::of(pattern).ok()?;
     let mut by = Named::new(Some(&p));
-    let mut cost = Cost::default();
+    let mut c = Counted {
+        cost: Cost::default(),
+        pushes: Vec::new(),
+        covers: Vec::new(),
+    };
     for &(path, size) in files {
-        if pushable(size, file_max) && by.path(path) && !named.path(path) {
-            cost.add(size);
+        if pushable(size, file_max) && by.path(path) && !pushed.path(path) && !chosen.contains(path)
+        {
+            c.cost.add(size);
+            c.pushes.push(path);
         }
     }
-    cost
+    c.covers = (0..reads.len()).filter(|&i| by.path(reads[i].0)).collect();
+    Some(c)
 }
 
 /// A file the build waited on: the serial wait a push would remove, and its waits.
@@ -405,6 +426,21 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
             by_candidate.entry(c).or_default().push(i);
         }
     }
+    // A stem names every read whose name starts with it, not only those of that stem.
+    let mut names: Vec<(&str, usize)> = reads
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| (dir_name(p).1, i))
+        .collect();
+    names.sort_unstable();
+    for (c, covers) in &mut by_candidate {
+        if let Candidate::Stem(st) = *c {
+            let lo = names.partition_point(|(n, _)| *n < st);
+            let hi = names.partition_point(|(n, _)| *n < st || n.starts_with(st));
+            *covers = names[lo..hi].iter().map(|&(_, i)| i).collect();
+            covers.sort_unstable();
+        }
+    }
     let costs = Costs::new(&tree_files, input.file_max, &mut named);
     let rate = input.rate.filter(|r| *r > 0.0).unwrap_or(DEFAULT_RATE);
     let cost_us = |bytes: u64| bytes as f64 / rate * 1e6;
@@ -416,14 +452,27 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
             .sum()
     };
     let mut taken = vec![false; reads.len()];
-    // Room left under the walk's cap.
+    // Room left under the walk's cap, and the files the hints ranked so far push.
     let mut room = input.push_cap.saturating_sub(costs.named_bytes);
+    let mut chosen: HashSet<&str> = HashSet::new();
     // Savings only fall as reads are taken: a candidate under the floor now never pays.
-    let mut priced: Vec<(Candidate<'_>, Vec<usize>, Cost, bool)> = by_candidate
+    struct Priced<'a> {
+        c: Candidate<'a>,
+        /// The reads it covers: those naming it, until it is counted.
+        covers: Vec<usize>,
+        cost: Cost,
+        counted: Option<Vec<&'a str>>,
+    }
+    let mut priced: Vec<Priced<'_>> = by_candidate
         .into_iter()
-        .map(|(c, files)| (c, files, costs.of(c), false))
-        .filter(|(_, files, cost, _)| {
-            cost.bytes <= room && saved(files, &taken) as f64 - cost_us(cost.bytes) >= floor
+        .map(|(c, covers)| Priced {
+            c,
+            covers,
+            cost: costs.of(c),
+            counted: None,
+        })
+        .filter(|p| {
+            p.cost.bytes <= room && saved(&p.covers, &taken) as f64 - cost_us(p.cost.bytes) >= floor
         })
         .collect();
     let mut out = Vec::new();
@@ -431,35 +480,58 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
         // Highest net; on a tie, the first candidate in order.
         let best = priced
             .iter()
-            .map(|(_, files, cost, _)| saved(files, &taken) as f64 - cost_us(cost.bytes))
+            .map(|p| saved(&p.covers, &taken) as f64 - cost_us(p.cost.bytes))
             .enumerate()
-            .filter(|&(i, net)| net >= floor && priced[i].2.bytes <= room)
+            .filter(|&(i, net)| net >= floor && priced[i].cost.bytes <= room)
             .reduce(|a, b| if b.1 > a.1 { b } else { a });
         let Some((best, _)) = best else {
             break;
         };
-        let (c, files, cost, checked) = &mut priced[best];
-        if !*checked {
+        let p = &mut priced[best];
+        let Some(pushes) = p.counted.take() else {
             // Count it as the walk would, then rank again.
-            *cost = exact(&c.pattern(), &tree_files, input.file_max, &mut named);
-            *checked = true;
+            let pattern = p.c.pattern();
+            match exact(
+                &pattern,
+                &tree_files,
+                &reads,
+                input.file_max,
+                &mut named,
+                &chosen,
+            ) {
+                Some(c) => (p.cost, p.covers, p.counted) = (c.cost, c.covers, Some(c.pushes)),
+                None => p.cost.bytes = u64::MAX,
+            }
             continue;
-        }
-        let fresh: Vec<usize> = files.iter().copied().filter(|&i| !taken[i]).collect();
+        };
+        let fresh: Vec<usize> = p.covers.iter().copied().filter(|&i| !taken[i]).collect();
         out.push(Hint {
-            pattern: c.pattern(),
+            pattern: p.c.pattern(),
             saved_us: fresh.iter().map(|&i| reads[i].1.saved_us).sum(),
-            files: cost.files,
-            bytes: cost.bytes,
+            files: p.cost.files,
+            bytes: p.cost.bytes,
             waits: fresh.iter().map(|&i| reads[i].1.waits).sum(),
             files_read: fresh.len() as u64,
         });
-        room -= cost.bytes;
+        room -= p.cost.bytes;
+        chosen.extend(pushes);
         for i in fresh {
             taken[i] = true;
         }
+        // The others' counts may overlap what this one pushes: count them again.
+        for q in &mut priced {
+            q.counted = None;
+        }
     }
     out
+}
+
+/// A path as a trace line's last field: may hold spaces, not line breaks; `.` for the root.
+fn last_field(p: &Path) -> String {
+    match p.to_string_lossy() {
+        t if t.is_empty() => ".".into(),
+        t => t.replace('\n', "\\n"),
+    }
 }
 
 fn secs(us: u64) -> f64 {
@@ -531,18 +603,18 @@ impl Report {
                 if w.data { "data" } else { "listing" },
                 w.wait_us as f64 / 1e3,
                 *s as f64 / 1e3,
-                w.path.as_deref().unwrap_or(Path::new("?")).display()
+                w.path.as_deref().map_or("?".into(), last_field)
             )
         });
         let hints = self.hints.iter().map(|h| {
             format!(
-                "0 H {} {:.3} {} {} {} {}",
-                h.pattern,
+                "0 H {:.3} {} {} {} {} {}",
                 secs(h.saved_us),
                 h.bytes,
                 h.files,
                 h.waits,
-                h.files_read
+                h.files_read,
+                last_field(Path::new(&h.pattern))
             )
         });
         // A block of its own: W times are the build host's, H lines have none.

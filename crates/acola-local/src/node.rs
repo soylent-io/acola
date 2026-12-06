@@ -380,7 +380,7 @@ impl Tree {
         let nodes = self.nodes.read().unwrap();
         // Each directory's path, resolved once.
         let mut dirs: HashMap<NodeRef, Option<PathBuf>> = HashMap::new();
-        nodes
+        let mut files = nodes
             .map
             .values()
             .filter_map(|n| {
@@ -397,7 +397,11 @@ impl Tree {
                 });
                 Some((dir.as_ref()?.join(OsStr::from_bytes(&link.name)), size))
             })
-            .collect()
+            .collect::<Vec<_>>();
+        // A stale node may still hold a name a newer one took: one file per path.
+        files.sort_unstable();
+        files.dedup_by(|a, b| a.0 == b.0);
+        files
     }
 
     /// A real object's names and birth time.

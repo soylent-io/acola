@@ -861,7 +861,7 @@ mod hints {
         assert_eq!(trace[1], "0.000000 W data 113.000 113.000 arch/d0/Kconfig");
         assert_eq!(
             trace[1 + waits.len()],
-            "0 H **/Kconfig* 11.300 402000 101 100 100"
+            "0 H 11.300 402000 101 100 100 **/Kconfig*"
         );
     }
 
@@ -945,6 +945,22 @@ mod hints {
         assert_eq!(analyse(&i).hints[0].pattern, "**/Kconfig*");
         i.push_cap = 60_300_000;
         assert!(analyse(&i).hints.is_empty());
+    }
+
+    #[test]
+    fn a_hint_covers_every_read_its_pattern_matches() {
+        // `config.h` gives `**/config*`, which also names `configure`: one hint, not two.
+        let reads: Vec<String> = (0..30)
+            .flat_map(|i| [format!("d{i}/config.h"), format!("d{i}/configure")])
+            .collect();
+        let tree = files(&reads.iter().map(|p| (p.clone(), 1_000)).collect::<Vec<_>>());
+        let waits = chain(&reads, 0);
+        let i = input(&waits, &tree);
+        let r = analyse(&i);
+        let p: Vec<&str> = r.hints.iter().map(|h| h.pattern.as_str()).collect();
+        assert_eq!(p, ["**/config*"]);
+        assert_eq!((r.hints[0].waits, r.hints[0].files), (60, 60));
+        counts_match(&i, &r);
     }
 
     #[test]

@@ -35,7 +35,9 @@ patterns that would remove most of that wait, with what each costs.
 - The agent logs only when RUN asks for it (H2); the client asks only with `--stats` or
   `--trace-out`, so other builds pay nothing.
 - Logged: LOOKUP and OPENDIR, as a wait for a listing on the directory; OPEN and READ, as a wait
-  for data on the file. Writes are not logged: `push_files` cannot help them.
+  for data on the file. An OPEN for write that copies the file up from the local side is logged
+  too: a pushed file would serve the copy. Other writes are not logged: `push_files` cannot help
+  them.
 - A record: the node's NodeRef as the client knows it, the kind, the start and the wait, in
   microseconds since the file system started.
 - At most 262,144 records (8 MiB in memory, about 4 MB in EXIT at about 15 bytes each, under the
@@ -60,7 +62,8 @@ patterns that would remove most of that wait, with what each costs.
   those; `make -j32` reading headers makes few.
 - `--stats` reports, for data and for listings, the waits, the chained ones, their summed wait
   and their serial share (serial against overlapped), with the agent's directory requests beside
-  the listings; and the serial share's part of the build's time (RUN to EXIT, on the client).
+  the listings; and the serial share's part of the build's time (RUN to EXIT, on the client; it
+  includes sending EXIT's log, a few MB at most).
 - Listing waits are removed by the breadth walk, not by `push_files`. When their serial share is
   at least the data waits' and passes the floor of H4, the hint says so instead of naming
   patterns: turn breadth on, or, with the walk on, that it reached those directories after the
@@ -69,7 +72,8 @@ patterns that would remove most of that wait, with what each costs.
 ### H4. Candidates and their ranking
 
 - Only data waits on files of the local tree count (a node the agent created has no local path),
-  and not those on files that `push_files` already names: pushing them again changes nothing.
+  and not those on files that `push_files` already names, with the walk on or off: pushing them
+  again changes nothing.
 - Candidates, from the path of each such read:
   - name stem: the name up to its first `.`, as `**/STEM*` (`Kconfig.debug` → `**/Kconfig*`,
     `Makefile.inc` → `**/Makefile*`); not for a name starting with `.`;
@@ -79,13 +83,15 @@ patterns that would remove most of that wait, with what each costs.
 - A candidate's saving is the sum of the serial shares of the reads it names, for files that a
   push would carry: 256 KiB or smaller (F2 of file push).
 - Its cost is the bytes it would push: every file of the tree it matches, from the client's node
-  table, that is not empty, at most 256 KiB, and not named by `push_files` already. Over the time
+  table, outside the output directories, that is not empty, at most 256 KiB, and not pushed
+  already by `push_files` or by a hint ranked above it. Over the time
   the link takes to send them, at its measured rate to the agent (1 MB/s when it has none): the
   push shares the link with the build's own reads, below them.
 - A candidate whose bytes exceed the room under the push cap (64 MiB less what `push_files` and
   the hints ranked above it push) is skipped: the walk would stop part way.
-- Ranking is greedy: the candidate with the highest saving minus cost wins; its reads leave the
-  others' savings; repeat. It stops after 10 or when the best nets under 1 s or under 1% of the
+- Ranking is greedy: the candidate with the highest saving minus cost wins; the reads its
+  compiled pattern matches leave the others' savings, and the others are counted again without
+  the files it pushes; repeat. It stops after 10 or when the best nets under 1 s or under 1% of the
   build's time. `**/Kconfig*` and `arch/**` overlap; the second is shown only if it still pays
   after the first.
 - Counting the tree's files per candidate scans sorted lists: the names (a stem is a prefix
@@ -107,7 +113,8 @@ patterns that would remove most of that wait, with what each costs.
   `chained reads: - (no waits from the agent)`.
 - `--trace-out`, appended once the build ends as a block after a `# push hints` header, in the
   trace's line format with `W` and `H` in the direction column: `T W data|listing WAIT_MS SERIAL_MS PATH` per wait (T is the agent's start
-  time of the wait in seconds), then `0 H PATTERN SAVED_S BYTES FILES WAITS FILES_READ` per ranked candidate. The trace's
+  time of the wait in seconds), then `0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN` per ranked candidate (path and pattern
+  last, line breaks escaped, `.` for the root). The trace's
   file handle is kept from the session, so the lines go to the same file.
 
 ### H6. Where the code is
