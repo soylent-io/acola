@@ -12,6 +12,10 @@ round trip), split into the config step and `make` (seconds):
 
 `defconfig` over the WAN: 398 + 232 = 630 s, against 8 + 110 over the LAN.
 
+Native acola since then (sections below, commit 5c98cb0): `defconfig` over the WAN takes
+218.9 + 252.1 = 472 s with every directory listing pushed, and 11.2 + 233.8 = 245 s with the
+Kconfig files pushed as well; `allmodconfig`'s config step takes 214 s and 12 s.
+
 ## More jobs than CPUs
 
 `make -j64` takes as long as `make -j32` over the WAN (1635 s against 1637 s). The compile is
@@ -33,8 +37,8 @@ dependent reads like the config step. That is an inference; it is not measured.
 
 ## The config step
 
-`conf --allmodconfig` (and `defconfig`) parses `Kconfig`, which pulls in about 1,800 more files
-through `source "…/Kconfig"` lines. Each file's name is known only after the file that sources
+Before the pushes below, `conf --allmodconfig` (and `defconfig`) parses `Kconfig`, which pulls
+in about 1,800 more files through `source "…/Kconfig"` lines. Each file's name is known only after the file that sources
 it has been parsed, so the reads form one chain, and each waits a full round trip:
 
 - 400 s ÷ 113 ms is about 3,500 round trips, about 2 per Kconfig file: a listing of its new
@@ -114,7 +118,8 @@ for the pushed ones. The data stall is summed over the build's parallel reads.
 
 These are in native-protocol's design and tasks, and none needs a kernel change:
 
-1. Done for the config step by file push above, with the files named in `.acola`. A reference
+1. Done for the config step by file push above (12 s against 214 s), with the files named in
+   `.acola`. A reference
    scanner for Kconfig (task 7.6, predictive push) would need no `.acola`: when the client sends a Kconfig
    file, it parses its `source` lines and pushes the files they name, recursively. The whole
    Kconfig tree crosses the link in a few round trips and the bandwidth it needs, instead of
@@ -122,11 +127,13 @@ These are in native-protocol's design and tasks, and none needs a kernel change:
    lists.
 2. Trace replay (task 7.3): a repeated build pushes what the previous run read, in its order;
    the same gain without a scanner.
-3. File contents with a new directory's listing: a small file in a directory that was just
-   listed would cost no extra round trip, about halving the step without prediction. Whether D1
-   already sends small files with the listing, or only on a read, is to be checked.
+3. File contents with a new directory's listing: the walk now sends every listing ahead (7.8),
+   which halved the step; file push (7.9) sends the contents. What is left of this item is
+   sending small files with a listing without naming them in `.acola`.
 4. The metadata cache (M2): directory listings kept on the builder between runs remove the
    listing round trip from later runs.
 
-A run of `make allmodconfig` alone through acola with `--stats --trace-out` (about 7 minutes)
-would confirm the round trips per Kconfig file and show which of 1 and 3 to do first.
+The `--stats` of the runs above confirm the round trips: with listings pushed, each Kconfig
+file cost one round trip (1,756 reads, 207 s of stall); with their contents pushed too, 42 reads
+are left (4.8 s). The next gain for Linux is in make (234 s over the WAN against 110 s over the
+LAN for `defconfig`), for items 2 and 4.
