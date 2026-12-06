@@ -187,7 +187,7 @@ directory listings, with how much of each was serial, and how much of the build'
 waiting on the link. `push_files hints` names up to three patterns for `.acola`'s `push_files`
 that would remove most of that wait, with the seconds saved and the MB the push would send,
 counting every file of the tree each pattern names that `push_files` and the hints before it do
-not push already. When serial listing waits weigh more than data waits and pass 1 s and 1% of
+not push already. When serial listing waits weigh at least as much as data waits and pass 1 s and 1% of
 the build's time, it says instead to turn the breadth walk on, or, with it on, that the walk came
 too late. With the walk off it adds that `push_files` needs it on and that files not listed
 during the build are not counted. The shape of the lines:

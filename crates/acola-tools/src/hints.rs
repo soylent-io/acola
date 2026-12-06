@@ -294,6 +294,11 @@ struct Costs<'a> {
     subtrees: HashMap<&'a str, Cost>,
     /// The bytes `push_files` pushes already.
     named_bytes: u64,
+    /// The files counted, in byte order, and their components and components' extensions, so
+    /// that [`exact`] scans only the files a pattern can name.
+    files: Vec<(&'a str, u64)>,
+    components: Vec<(&'a str, u32)>,
+    by_extension: HashMap<&'a str, Vec<u32>>,
 }
 
 impl<'a> Costs<'a> {
@@ -302,6 +307,7 @@ impl<'a> Costs<'a> {
         let mut extensions: HashMap<&str, Cost> = HashMap::new();
         let mut subtrees: HashMap<&str, Cost> = HashMap::new();
         let mut named_bytes = 0;
+        let mut counted = Vec::new();
         for &(path, size) in files {
             if !pushable(size, file_max) {
                 continue;
@@ -310,6 +316,7 @@ impl<'a> Costs<'a> {
                 named_bytes += size;
                 continue;
             }
+            counted.push((path, size));
             let (dir, name) = dir_name(path);
             names.push((name, size));
             if let Some(e) = extension(name) {
@@ -320,6 +327,22 @@ impl<'a> Costs<'a> {
             }
         }
         names.sort_unstable();
+        counted.sort_unstable();
+        let mut components = Vec::new();
+        let mut by_extension: HashMap<&str, Vec<u32>> = HashMap::new();
+        for (i, &(path, _)) in counted.iter().enumerate() {
+            let i = i as u32;
+            for n in path.split('/') {
+                components.push((n, i));
+                if let Some(e) = extension(n) {
+                    let ids = by_extension.entry(e).or_default();
+                    if ids.last() != Some(&i) {
+                        ids.push(i);
+                    }
+                }
+            }
+        }
+        components.sort_unstable();
         let mut sums = vec![Cost::default()];
         let mut total = Cost::default();
         for &(_, size) in &names {
@@ -332,6 +355,33 @@ impl<'a> Costs<'a> {
             extensions,
             subtrees,
             named_bytes,
+            files: counted,
+            components,
+            by_extension,
+        }
+    }
+
+    /// The counted files a candidate's pattern can name, directory rule included: a file whose
+    /// component starts with the stem or has the extension, or that lies below the subtree.
+    fn scan(&self, c: Candidate<'_>) -> Vec<u32> {
+        match c {
+            Candidate::Stem(s) => {
+                let lo = self.components.partition_point(|(n, _)| *n < s);
+                let hi = self
+                    .components
+                    .partition_point(|(n, _)| *n < s || n.starts_with(s));
+                let mut ids: Vec<u32> = self.components[lo..hi].iter().map(|&(_, i)| i).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            }
+            Candidate::Extension(e) => self.by_extension.get(e).cloned().unwrap_or_default(),
+            Candidate::Subtree(d) => {
+                let d = format!("{d}/");
+                let lo = self.files.partition_point(|&(p, _)| p < d.as_str());
+                let n = self.files[lo..].partition_point(|&(p, _)| p.starts_with(&d));
+                (lo as u32..(lo + n) as u32).collect()
+            }
         }
     }
 
@@ -349,41 +399,30 @@ impl<'a> Costs<'a> {
     }
 }
 
-/// A candidate counted as the walk would push it.
-struct Counted<'a> {
-    cost: Cost,
-    /// The files it pushes, and the reads it covers.
-    pushes: Vec<&'a str>,
-    covers: Vec<usize>,
-}
-
-/// What `pattern` would push with the walk's rules (a matching directory names every file below
-/// it), leaving out files pushed already, and the reads it covers; none for a pattern globset
-/// refuses.
+/// What a candidate would push with the walk's rules (a matching directory names every file
+/// below it), leaving out files pushed already, and the files; none for a pattern globset
+/// refuses. Stops once over `room`: the cost then still is no more than the whole.
 fn exact<'a>(
-    pattern: &str,
-    files: &[(&'a str, u64)],
-    reads: &[(&'a str, Read)],
-    file_max: u64,
-    pushed: &mut Named<'a>,
+    c: Candidate<'_>,
+    costs: &Costs<'a>,
     chosen: &HashSet<&'a str>,
-) -> Option<Counted<'a>> {
-    let p = PushFiles::of(pattern).ok()?;
+    room: u64,
+) -> Option<(Cost, Vec<&'a str>)> {
+    let p = PushFiles::of(&c.pattern()).ok()?;
     let mut by = Named::new(Some(&p));
-    let mut c = Counted {
-        cost: Cost::default(),
-        pushes: Vec::new(),
-        covers: Vec::new(),
-    };
-    for &(path, size) in files {
-        if pushable(size, file_max) && by.path(path) && !pushed.path(path) && !chosen.contains(path)
-        {
-            c.cost.add(size);
-            c.pushes.push(path);
+    let mut cost = Cost::default();
+    let mut pushes = Vec::new();
+    for i in costs.scan(c) {
+        let (path, size) = costs.files[i as usize];
+        if by.path(path) && !chosen.contains(path) {
+            cost.add(size);
+            pushes.push(path);
+            if cost.bytes > room {
+                break;
+            }
         }
     }
-    c.covers = (0..reads.len()).filter(|&i| by.path(reads[i].0)).collect();
-    Some(c)
+    Some((cost, pushes))
 }
 
 /// A file the build waited on: the serial wait a push would remove, and its waits.
@@ -460,7 +499,7 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
     let costs = Costs::new(&tree_files, input.file_max, &mut named);
     let rate = input.rate.filter(|r| *r > 0.0).unwrap_or(DEFAULT_RATE);
     let cost_us = |bytes: u64| bytes as f64 / rate * 1e6;
-    let saved = |files: &[usize], taken: &[bool]| -> u64 {
+    let saved_of = |files: &[usize], taken: &[bool]| -> u64 {
         files
             .iter()
             .filter(|&&i| !taken[i])
@@ -476,6 +515,8 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
         c: Candidate<'a>,
         /// The reads its pattern names (directory rule); exact once counted.
         covers: Vec<usize>,
+        /// What its covers not taken yet save.
+        saved: u64,
         cost: Cost,
         /// `chosen_bytes` when `cost` was taken: since then up to the difference may have gone.
         at: u64,
@@ -487,6 +528,7 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
         .into_iter()
         .map(|(c, covers)| Priced {
             c,
+            saved: saved_of(&covers, &taken),
             covers,
             cost: costs.of(c),
             at: 0,
@@ -502,7 +544,7 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
             .iter()
             .map(|p| {
                 let bytes = p.cost.bytes.saturating_sub(chosen_bytes - p.at);
-                (saved(&p.covers, &taken) as f64 - cost_us(bytes), bytes)
+                (p.saved as f64 - cost_us(bytes), bytes)
             })
             .enumerate()
             .filter(|&(_, (net, bytes))| net >= floor && bytes <= room)
@@ -513,16 +555,8 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
         let p = &mut priced[best];
         let Some(pushes) = p.counted.take() else {
             // Count it as the walk would, then rank again.
-            let pattern = p.c.pattern();
-            match exact(
-                &pattern,
-                &tree_files,
-                &reads,
-                input.file_max,
-                &mut named,
-                &chosen,
-            ) {
-                Some(c) => (p.cost, p.covers, p.counted) = (c.cost, c.covers, Some(c.pushes)),
+            match exact(p.c, &costs, &chosen, room) {
+                Some((cost, pushes)) => (p.cost, p.counted) = (cost, Some(pushes)),
                 None => p.cost.bytes = u64::MAX,
             }
             p.at = chosen_bytes;
@@ -547,6 +581,7 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
         // The others' counts may overlap what this one pushes: count them again.
         for q in &mut priced {
             q.counted = None;
+            q.saved = saved_of(&q.covers, &taken);
         }
     }
     out

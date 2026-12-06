@@ -80,7 +80,7 @@ patterns that would remove most of that wait, with what each costs.
     `Makefile.inc` → `**/Makefile*`); not for a name starting with `.`;
   - extension: the part after the last `.`, as `**/*.EXT` (`bsd.prog.mk` → `**/*.mk`);
   - subtree: each directory above the file, as `DIR/**`;
-  - a name with glob syntax in it (`*?[]{}\`) gives none.
+  - a path with glob syntax (`*?[]{}\`), a `"` or a control character in it gives none.
 - A candidate's saving is the sum of the serial shares of the reads it names, for files that a
   push would carry: 256 KiB or smaller (F2 of file push).
 - Its cost is the bytes it would push: every file of the tree it matches, from the client's node
@@ -95,13 +95,16 @@ patterns that would remove most of that wait, with what each costs.
   the files it pushes; repeat. Until a candidate is counted again its cost may have fallen by up
   to the bytes ranked since, so it is ranked with that lowest cost and counted before it is
   rejected. A hint's waits and files read are those of files a push would carry. It stops after
-  10 or when the best nets under 1 s or under 1% of the build's time. `**/Kconfig*` and `arch/**` overlap; the second is shown only if it still pays
-  after the first.
+  10 or when the best nets under 1 s or under 1% of the build's time. `**/Kconfig*` and
+  `arch/**` overlap; the second is shown only if it still pays after the first.
 - Counting the tree's files per candidate scans sorted lists: the names (a stem is a prefix
   range), the extensions, and each directory's subtree totals, computed once. That estimate
   misses files below a directory the pattern names (F1 of file push), so a candidate about to
   be ranked first is counted again with the compiled pattern and the directory rule, and ranked
-  again with that cost; a test checks each hint against the matcher. Paths that are not UTF-8
+  again with that cost; a test checks each hint against the matcher. That count matches only
+  the files the pattern can name, found through indexes built once (each path component, each
+  component's extension, the paths in byte order for a subtree), and stops once over the room.
+  A candidate's saving is summed again only after a hint is ranked. Paths that are not UTF-8
   are left out of both.
 - With the breadth walk off the node table holds only the directories the build listed: costs are
   then a lower bound, and the hints say so, and that `push_files` needs the walk on.

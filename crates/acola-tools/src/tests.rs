@@ -966,6 +966,29 @@ mod hints {
     }
 
     #[test]
+    fn the_indexes_find_what_the_pattern_names() {
+        // A subtree's siblings by prefix (`sub.x/`, `sub-y/`) are not below it; a file with two
+        // components the stem names (`Kconfig.d/Kconfig.x`) is counted once.
+        let mut all: Vec<(String, u64)> = Vec::new();
+        for d in ["sub", "sub.x", "sub-y", "subz"] {
+            all.extend((0..20).map(|i| (format!("{d}/f{i}.c"), 1_000)));
+        }
+        all.extend((0..20).map(|i| (format!("k/Kconfig.d/Kconfig.{i}"), 1_000)));
+        let tree = files(&all);
+        let mut reads: Vec<String> = (0..20).map(|i| format!("sub/f{i}.c")).collect();
+        reads.extend((0..20).map(|i| format!("k/Kconfig.d/Kconfig.{i}")));
+        let waits = chain(&reads, 0);
+        let i = input(&waits, &tree);
+        let r = analyse(&i);
+        let p: Vec<&str> = r.hints.iter().map(|h| h.pattern.as_str()).collect();
+        assert!(p.contains(&"sub/**") && p.contains(&"**/Kconfig*"), "{p:?}");
+        for h in &r.hints {
+            assert_eq!((h.files, h.bytes), (20, 20_000), "{}", h.pattern);
+        }
+        counts_match(&i, &r);
+    }
+
+    #[test]
     fn a_hint_fits_in_the_room_push_files_leaves() {
         let (mut all, kconfig) = linux(50);
         all.extend((0..300).map(|i| (format!("blobs/b{i}"), 200_000)));
