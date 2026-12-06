@@ -88,26 +88,27 @@ switch it with `breadth` in `.acola` and `config.toml` and leave the walk as it 
 The walk also pushes the contents of the files `push_files` in `.acola` names, after their
 listing (the file-push change, archived as `2026-12-06-file-push`); the corpus names
 `**/Kconfig*`. Cold start as above, push on, commit 5c98cb0 (built as c80b7c7, before its rebase
-onto main), in seconds, against the walk alone:
+onto main), in seconds, with and without `push_files` (the walk on in both):
 
-| | config | make | total |
-|---|---:|---:|---:|
-| `defconfig`, walk only (29051a0) | 209.0 | 234.0 | 443.0 |
-| `defconfig`, walk and push | 11.2 | 233.8 | 245.0 |
-| `allmodconfig`, config step only, walk only (29051a0) | 212.0 | — | — |
-| `allmodconfig`, config step only, walk and push | 12.0 | — | — |
+| | config | make | total | reads | data stall |
+|---|---:|---:|---:|---:|---:|
+| `defconfig`, push off | 218.9 | 252.1 | 472.0 | 9,979 | 1,230 |
+| `defconfig`, push on | 11.2 | 233.8 | 245.0 | 8,265 | 998 |
+| `allmodconfig`, config step only, push off | 214.0 | — | — | 1,756 | 207 |
+| `allmodconfig`, config step only, push on | 12.0 | — | — | 42 | 4.8 |
+
+The push-off rows match the walk-only rows of 29051a0 above (209 + 234 and 212). Make's 252 s
+against 234 s is the link's variance: that run was 4 hours later, and it read the same files but
+for the pushed ones. The data stall is summed over the build's parallel reads.
 
 - The walk pushed all 1,945 Kconfig files (7.2 MB, in C4) after their listings; the agent stored
   every one and dropped none. In the `defconfig` row the build read 1,715 of them from the
   agent's memory and never read 230.
-- In the `allmodconfig` row the network stall fell from 205 s to 4.8 s, and 42 reads still went
-  to the client: files that are not Kconfig files, such as the config step's scripts.
+- In the `allmodconfig` row 42 reads still went to the client: files that are not Kconfig
+  files, such as the config step's scripts.
 - What is left of `defconfig` is make (234 s), which the push does not touch. Its remaining waits
-  are data reads (998 s of stall summed over make's parallel jobs, 8,265 reads); those are for
-  trace replay (item 2 below) and the C include scanner (task 7.6).
-- The push-off rows and the smoke suite with the push on are being run again (an
-  earlier push-off run kept the previous row's `.acola`); the FreeBSD rows come later. Until then
-  the walk-only rows above, from 29051a0, are the comparison.
+  are data reads; those are for trace replay (item 2 below) and the C include scanner (task 7.6).
+- The smoke suite passes with this client and agent (23 checks). The FreeBSD rows come later.
 
 ## What would shorten it
 
