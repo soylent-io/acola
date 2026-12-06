@@ -16,8 +16,8 @@ wait and serial share, and the share of the build's time spent waiting on the li
 ### Requirement: Push hints
 After a build run with `--stats`, acola SHALL suggest at most three `push_files` patterns, ranked
 by the wait each would remove against the time its push would take, counting every file of the
-tree the pattern matches that `push_files` and the patterns before it do not push already. It SHALL suggest none whose push would take longer than the wait it
-removes.
+tree the pattern matches that `push_files` and the patterns before it do not push already. It
+SHALL suggest none whose push would take longer than the wait it removes.
 
 #### Scenario: A chain of build-description files
 - **WHEN** Linux `defconfig` runs cold over a WAN link with `--stats` and without `push_files`

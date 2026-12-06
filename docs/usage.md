@@ -187,8 +187,10 @@ directory listings, with how much of each was serial, and how much of the build'
 waiting on the link. `push_files hints` names up to three patterns for `.acola`'s `push_files`
 that would remove most of that wait, with the seconds saved and the MB the push would send,
 counting every file of the tree each pattern names that `push_files` and the hints before it do
-not push already. When listing waits weigh more, it says to
-turn the breadth walk on, or, with it on, that the walk came too late, instead. The shape of the lines:
+not push already. When serial listing waits weigh more than data waits and pass 1 s and 1% of
+the build's time, it says instead to turn the breadth walk on, or, with it on, that the walk came
+too late. With the walk off it adds that `push_files` needs it on and that files not listed
+during the build are not counted. The shape of the lines:
 
 ```
 chained reads: data N of N waits (S s, S s serial), listings N of N (S s, S s serial; N directory requests); serial wait S s, P% of S s
@@ -202,8 +204,9 @@ reads `chained reads: - (no waits from the agent)` with an agent from before thi
 The estimate assumes each pushed file arrives before the build reads it.
 
 `--trace-out FILE` writes a line per message: time, direction, type, name and body length. At
-the end it adds a block after a `# push hints` line: a line per wait (`T W data|listing WAIT_MS SERIAL_MS PATH`, T the wait's start
-in seconds on the build host) and one per hint (`0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN`).
+the end it adds a block after a `# push hints` line: a line per wait
+(`T W data|listing WAIT_MS SERIAL_MS PATH`, T the wait's start in seconds on the build host) and
+one per hint (`0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN`).
 
 ## Limits
 

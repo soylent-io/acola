@@ -806,8 +806,8 @@ mod hints {
 
     #[test]
     fn a_hint_that_fits_once_another_pushes_its_overlap_is_found() {
-        // lib/** (50 MB) goes first; `**/*.mk` (40 MB, 30 MB of it under lib/) no longer fits
-        // the 17 MB left by its estimate, but adds only mk/'s 10 MB once counted again.
+        // lib/** (50 MB) goes first; `**/*.mk` (40.2 MB, 30 MB of it under lib/) no longer fits
+        // the 17 MB left by its estimate, but adds only 10.2 MB (mk/ and z.mk) once counted again.
         let mut all: Vec<(String, u64)> = Vec::new();
         all.extend((0..150).map(|i| (format!("lib/m{i}.mk"), 200_000)));
         all.extend((0..50).map(|i| (format!("mk/m{i}.mk"), 200_000)));

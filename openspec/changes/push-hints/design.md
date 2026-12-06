@@ -94,8 +94,8 @@ patterns that would remove most of that wait, with what each costs.
   compiled pattern matches leave the others' savings, and the others are counted again without
   the files it pushes; repeat. Until a candidate is counted again its cost may have fallen by up
   to the bytes ranked since, so it is ranked with that lowest cost and counted before it is
-  rejected. A hint's waits and files read are those of files a push would carry. It stops after 10 or when the best nets under 1 s or under 1% of the
-  build's time. `**/Kconfig*` and `arch/**` overlap; the second is shown only if it still pays
+  rejected. A hint's waits and files read are those of files a push would carry. It stops after
+  10 or when the best nets under 1 s or under 1% of the build's time. `**/Kconfig*` and `arch/**` overlap; the second is shown only if it still pays
   after the first.
 - Counting the tree's files per candidate scans sorted lists: the names (a stem is a prefix
   range), the extensions, and each directory's subtree totals, computed once. That estimate
@@ -117,10 +117,11 @@ patterns that would remove most of that wait, with what each costs.
   waits from the agent)`; when the connection ended before EXIT, `chained reads: - (the
   connection ended before EXIT)`.
 - `--trace-out`, appended once the build ends as a block after a `# push hints` header, in the
-  trace's line format with `W` and `H` in the direction column: `T W data|listing WAIT_MS SERIAL_MS PATH` per wait (T is the agent's start
-  time of the wait in seconds), then `0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN` per ranked candidate (path and pattern
-  last, line breaks escaped, `.` for the root). The trace's
-  file handle is kept from the session, so the lines go to the same file.
+  trace's line format with `W` and `H` in the direction column:
+  `T W data|listing WAIT_MS SERIAL_MS PATH` per wait (T is the agent's start time of the wait in
+  seconds), then `0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN` per ranked candidate (path
+  and pattern last, line breaks escaped, `.` for the root). The trace's file handle is kept from
+  the session, so the lines go to the same file.
 
 ### H6. Where the code is
 
@@ -150,6 +151,8 @@ patterns that would remove most of that wait, with what each costs.
 - [v] A functional run from the client over a WAN link (a loop reading this repository's
   sources one after another) reported 57 chained reads, 92% of the run, and suggested
   `crates/**` (2026-12-06).
+- [v] The smoke suite against a Linux build host passes with this change's client and agent
+  (2026-12-06).
 - [v] RUN's and EXIT's new fields round-trip and an older decoder skips them: the proto property
   tests (2026-12-06).
 - [?] Linux `defconfig` over a WAN link without `push_files` suggests `**/Kconfig*` saving about

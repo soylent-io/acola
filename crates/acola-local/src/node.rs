@@ -375,7 +375,7 @@ impl Tree {
     }
 
     /// Every regular file shown to the remote or applied, with its size as then: the tree as far
-    /// as listings showed it.
+    /// as listings showed it. A hard-linked file is listed once, under its most recent name.
     pub fn files(&self) -> Vec<(PathBuf, u64)> {
         let nodes = self.nodes.read().unwrap();
         // Each directory's path, resolved once.

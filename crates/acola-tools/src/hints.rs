@@ -214,7 +214,8 @@ impl Candidate<'_> {
 
 /// The candidates naming a path read; none for a path with glob syntax in it.
 fn candidates(path: &str) -> Vec<Candidate<'_>> {
-    if path.contains(['*', '?', '[', ']', '{', '}', '\\']) {
+    // Glob characters, and what would break the quoted pattern in `--stats` or `.acola`.
+    if path.contains(['*', '?', '[', ']', '{', '}', '\\', '"']) || path.contains(char::is_control) {
         return Vec::new();
     }
     let (dir, name) = dir_name(path);
@@ -473,7 +474,7 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
     let mut chosen_bytes = 0u64;
     struct Priced<'a> {
         c: Candidate<'a>,
-        /// The reads it covers: those naming it, until it is counted.
+        /// The reads its pattern names (directory rule); exact once counted.
         covers: Vec<usize>,
         cost: Cost,
         /// `chosen_bytes` when `cost` was taken: since then up to the difference may have gone.
