@@ -13,27 +13,30 @@ files.
 ## crates.io: first publish, by hand
 
 crates.io sets up trusted publishing only for a crate that exists, so the first version of each
-crate is published from the maintainer's machine. Once:
+crate is published from the maintainer's machine, with `scripts/publish-crate.sh` (needs `jq`,
+`curl` and `gh`). Once:
 
-1. Sign in at <https://crates.io> with GitHub, verify the account's e-mail address, and create
-   an API token (Account Settings → API Tokens) with the `publish-new` and `publish-update`
-   scopes and a short expiry.
-2. `cargo login` and paste the token.
-3. From a clean checkout of the release tag: `cargo publish --workspace --dry-run`, then
-   `cargo publish --workspace`. Cargo publishes the crates in dependency order (`acola-proto`,
-   `acola-link`, `acola-local`, `acola-tools`, `acola-remote`, `acola`, `cargo-acola`) and waits
-   for each to be in the index. If it stops partway, rerun it with `--exclude` for the crates
-   already published.
-4. For each of the seven crates, on crates.io: Settings → Trusted Publishing → Add, with
-   publisher GitHub, owner `soylent-io`, repository `acola`, workflow `release.yml`, no
-   environment.
-5. Add a second owner to each crate, so that losing one account does not orphan them:
-   `cargo owner --add <github-user> <crate>` for a person, or `github:soylent-io:<team>` for a
-   team (the team's organisation must grant crates.io access).
-6. Revoke the API token (`cargo logout`, and delete it on crates.io).
-7. In the repository's Settings → Secrets and variables → Actions → Variables, set
-   `CRATES_IO_PUBLISH` to `true`. From the next tag on, the release workflow's `crates-io` job
-   publishes with a short-lived token from trusted publishing.
+1. Publish the GitHub release of the tag (above).
+2. Sign in at <https://crates.io> with GitHub, verify the account's e-mail address, and create
+   an API token (Account Settings → API Tokens) with the `publish-new`, `publish-update`,
+   `change-owners` and `trusted-publishing` scopes and a short expiry.
+3. `cargo login` and paste the token.
+4. From a clean checkout of the release tag:
+
+       scripts/publish-crate.sh <owner> -a
+
+   `<owner>` is a second owner for every crate, so that losing one account does not orphan them:
+   a GitHub user, or `github:soylent-io:<team>` for a team (the team's organisation must grant
+   crates.io access). `-a` takes every publishable workspace crate not yet on crates.io, in
+   dependency order (`acola-proto`, `acola-link`, `acola-local`, `acola-tools`, `acola-remote`,
+   `acola`, `cargo-acola`); naming crates instead takes those. For each crate the script runs
+   `cargo publish --dry-run`, asks before publishing, adds the owner and enables trusted
+   publishing from `release.yml` (owner `soylent-io`, repository `acola`, no environment). It
+   refuses a dirty tree, a HEAD other than the tag and a draft or missing release, and skips
+   each step already done, so a rerun after a failure resumes where it stopped.
+5. Revoke the API token: `cargo logout`, and delete it on crates.io.
+6. `gh variable set CRATES_IO_PUBLISH --body true`. From the next tag on, the release
+   workflow's `crates-io` job publishes with a short-lived token from trusted publishing.
 
 A version on crates.io can be yanked (`cargo yank --version <version> <crate>`) but never
 replaced: a broken release needs a new version.
