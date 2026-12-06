@@ -111,15 +111,15 @@ build over a WAN link waits on the network as little as possible.
   rate, so it fills the link without queueing ahead of demand.
 - ✅ **Compression only where it pays** (D6): per frame, zstd on slow links and LZ4 on fast
   ones, only when it shortens delivery.
+- ✅ **Metadata breadth** (D12, 7.8): from the build's start, every directory listing is pushed
+  in the background, the working directory's first, so a first build waits for no listing. Over
+  a WAN link Linux's config step takes half as long (209 s against 440 s); `breadth = false` in
+  `.acola` or per host turns it off.
 - ⏳ **Incremental builds**: a tree keeps its mount path and persistent output directories (done),
   an encrypted metadata cache and its kept outputs (M2) on the host between sessions, identified
   by a local id, not its path.
 - 🗓️ **Direct sockets** (M5): TLS sockets without ssh (keys added once on both sides), an
   explicit trusted mode, a LAN profile, and direct sessions through forwarded ports.
-- ✅ **Metadata breadth** (D12, 7.8): from the build's start, every directory listing is pushed
-  in the background, the working directory's first, so a first build waits for no listing. Over
-  a WAN link Linux's config step takes half as long (209 s against 440 s); `breadth = false` in
-  `.acola` or per host turns it off.
 - 🗓️ **Predictive push** (D12, M3–M4): changed files first, then previous runs' access traces,
   references in the sources and directory structure, filling bandwidth the build does not use.
 
@@ -139,9 +139,10 @@ build over a WAN link waits on the network as little as possible.
 
 🗓️ **Build environments** ([build-environments](openspec/changes/build-environments/proposal.md))
 
-- A project declares its base image, OS packages, toolchains and cross targets in `.acola`;
-  acola installs them on the host without root, as the agent's user, and reuses them.
-- Cross builds for Rust, Go, C/C++, the kernel and FreeBSD, with examples.
+- 🗓️ **Declared environments**: a project declares its base image, OS packages, toolchains and
+  cross targets in `.acola`; acola installs them on the host without root, as the agent's user,
+  and reuses them.
+- 🗓️ **Cross builds** for Rust, Go, C/C++, the kernel and FreeBSD, with examples.
 
 🗓️ **Persistent mode** ([persistent-mode](openspec/changes/persistent-mode/proposal.md))
 
