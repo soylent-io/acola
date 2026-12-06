@@ -253,6 +253,16 @@ fn remove_below(dir: &Path, dev: u64, keep: Option<&Path>) -> io::Result<bool> {
 mod tests {
     use super::*;
 
+    /// Waits up to 10 s until no lock of the tree `dir` is held: a child another test forks
+    /// holds a copy of a dropped lock's descriptor until its exec.
+    fn free(dir: &Path) {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while open_lock(dir).unwrap().try_lock().is_err() || staging_in_use(dir) {
+            assert!(std::time::Instant::now() < end, "the tree stays locked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn trees_expire_and_are_forgotten() {
         let home = tempfile::tempdir().unwrap();
@@ -281,6 +291,7 @@ mod tests {
             .unwrap()
             .set_modified(now - MAX_AGE - Duration::from_secs(60))
             .unwrap();
+        free(&old_dir);
         assert_eq!(expire(&root, now, MAX_AGE).unwrap(), ["01".repeat(16)]);
         assert!(!old_dir.exists() && new_dir.exists() && root.join("not-a-tree").exists());
         // A symlink inside is removed, not followed.
@@ -294,6 +305,7 @@ mod tests {
                 .is_empty()
         );
 
+        free(&new_dir);
         assert!(forget(&root, &new).unwrap());
         assert!(!forget(&root, &new).unwrap());
         assert!(!new_dir.exists());
@@ -324,6 +336,7 @@ mod tests {
         assert!(e.to_string().contains("in use by a session"), "{e}");
         assert!(dir.join("staging/s1").exists());
         drop(lock);
+        free(&dir);
         assert_eq!(expire(&root, now, MAX_AGE).unwrap(), ["03".repeat(16)]);
         assert!(!dir.exists());
     }
@@ -345,6 +358,7 @@ mod tests {
         );
         assert!(staging.dir().exists());
         drop(staging);
+        free(&dir);
         assert!(forget(&root, &id).unwrap());
     }
 
