@@ -115,6 +115,10 @@ build over a WAN link waits on the network as little as possible.
   in the background, the working directory's first, so a first build waits for no listing. Over
   a WAN link Linux's config step takes half as long (209 s against 440 s); `breadth = false` in
   `.acola` or per host turns it off.
+- ✅ **Pattern push** (D12, 7.9): `push_files` in `.acola` names files a build reads one after
+  another, such as `**/Kconfig*`; the walk pushes their contents after their listings, and the
+  build reads them from the build host's memory. Over a WAN link Linux's config step takes 11 s
+  against 209 s with listings alone.
 - ⏳ **Incremental builds**: a tree keeps its mount path and persistent output directories (done),
   an encrypted metadata cache and its kept outputs (M2) on the host between sessions, identified
   by a local id, not its path.

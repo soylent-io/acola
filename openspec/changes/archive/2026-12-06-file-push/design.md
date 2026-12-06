@@ -158,5 +158,8 @@ inode), which it must do anyway for pages kept with `FOPEN_KEEP_CACHE`.
 - [v] The agent stores a pushed file and answers its read without a request, wakes a waiting
   reader, drops a push of another version, size or a partial piece, and keeps the store bound:
   agent unit tests with a fake upstream (2026-12-06).
-- [?] Linux `defconfig` and `allmodconfig`'s config step, FreeBSD kernel-toolchain and buildkernel,
-  cold over a WAN link with and without `push_files` (task 2.1).
+- [v] Linux `defconfig` and `allmodconfig`'s config step, cold over a WAN link with `push_files`:
+  config step 209 s to 11.2 s and 212 s to 12.0 s against the walk alone; 1,945 files pushed,
+  none dropped, 1,715 read (tests/bench/linux-wan.md, 2026-12-06).
+- [?] FreeBSD kernel-toolchain and buildkernel with and without `push_files`, and the Linux rows
+  without it at the same commit (native-protocol task 7.10).

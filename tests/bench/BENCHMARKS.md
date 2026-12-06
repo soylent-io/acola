@@ -26,9 +26,10 @@ The VMs run on OpenShift Virtualization 4.22, with C6 off on their NUMA node's C
 
 ## Conclusions
 
-- Over the WAN, Linux's config step (`make defconfig` or `allmodconfig`) takes ~400 s against
+- Over the WAN, Linux's config step (`make defconfig` or `allmodconfig`) took ~400 s against
   7–9 s over the LAN: `conf` reads ~1,800 Kconfig files one after another, each a round trip.
-  Predictive push (a Kconfig reference scanner or trace replay) would take it to seconds.
+  Pushing every directory listing halved it (209 s), and pushing the Kconfig files named in
+  `.acola` as well takes it to 11–12 s.
 - More jobs than CPUs do not help: `make -j64` takes as long as `-j32` over the WAN, because the
   compile is bound by the builder's CPUs, not by the link.
 
@@ -87,6 +88,17 @@ The splits come from file times in each run's output directory on the builder: t
 ends at `include/config/auto.conf`'s mtime, and the run starts when the clean step moved the
 previous output directory aside (to the second). Local's output directories were not kept, so
 its split is not known without a new run.
+
+Over the WAN, two pushes ahead of the build shorten the config step, measured cold after
+`acola --forget` (config + make in seconds; details in [linux-wan.md](linux-wan.md)):
+
+| Linux (v7.3.7), WAN | Commit | `defconfig` | `allmodconfig`, config step only |
+|---|---|---|---|
+| Neither push | 29051a0 | 440 + 234 | — |
+| Directory listings (metadata breadth) | 29051a0 | 209 + 234 | 212 |
+| Listings and `push_files = ["**/Kconfig*"]` (file push) | c80b7c7 | 11 + 234 | 12 |
+
+The push-off rows at c80b7c7 and the FreeBSD rows with `push_files` are still to run.
 
 More jobs than CPUs do not hide the WAN's waits: `allmodconfig` over the WAN with `make -j64`
 and acola PoC @ cab9733 took 402 + 1635 = 2037.0 s, against 416 + 1637 at

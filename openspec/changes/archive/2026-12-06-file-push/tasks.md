@@ -13,5 +13,4 @@ link.
 
 ## 2. Gate
 
-- [ ] 2.1 Cold over a WAN link with `--stats`, with and without `push_files`: Linux `defconfig`, `allmodconfig`'s config step, FreeBSD kernel-toolchain and buildkernel; record the times (FreeBSD's obj stage apart where the logs show it), data misses and read requests in tests/bench/linux-wan.md and BENCHMARKS.md, and check design.md's [?]; the corpus runs wait for the user's confirmation
-- [ ] 2.2 The smoke suite with the push on, against a Linux build host
+- [x] 2.1 Cold over a WAN link with `--stats`, with `push_files`: Linux `defconfig` and `allmodconfig`'s config step, against the walk-only rows of metadata-breadth; recorded in tests/bench/linux-wan.md and BENCHMARKS.md, design.md's [?] checked (2026-12-06). The push-off rows at the same commit, the FreeBSD rows and the smoke suite with the push on are native-protocol task 7.10

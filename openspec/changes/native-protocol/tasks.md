@@ -82,6 +82,7 @@ When this change is archived, its open group-11 tasks move to
 - [ ] 7.7 Precision per source, demotion to C5, waste cap, stop while the content store is full; verify that a diverging build keeps unused pushed bytes within 30%
 - [x] 7.8 Metadata breadth (design.md D12, source 5): the tasks of the metadata-breadth change, archived as `2026-12-06-metadata-breadth` (2026-12-06)
 - [x] 7.9 Pattern push (design.md D12, source 6): the tasks of the file-push change, archived as `2026-12-06-file-push` (2026-12-06)
+- [ ] 7.10 Pattern push, the rest of its gate: the smoke suite with `push_files` on, against a Linux build host; Linux `defconfig` and `allmodconfig`'s config step without `push_files` at the commit of the push-on rows; FreeBSD kernel-toolchain and buildkernel cold over a WAN link with and without `push_files` (the obj stage apart where the logs show it); record in tests/bench/linux-wan.md and BENCHMARKS.md
 
 ## 8. Socket transports, trusted mode and LAN profile (M5)
 

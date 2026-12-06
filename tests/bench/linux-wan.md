@@ -83,11 +83,37 @@ switch it with `breadth` in `.acola` and `config.toml` and leave the walk as it 
 - The config step's remaining wait is file reads: in the `allmodconfig` row, 1,756 reads stalled
   205 s of the 212 s, about one round trip each. Item 1 below is what remains for it.
 
+## File push (native-protocol 7.9)
+
+The walk also pushes the contents of the files `push_files` in `.acola` names, after their
+listing (the file-push change, archived as `2026-12-06-file-push`); the corpus names
+`**/Kconfig*`. Cold start as above, push on, commit c80b7c7 (seconds), against the walk alone:
+
+| | config | make | total |
+|---|---:|---:|---:|
+| `defconfig`, walk only (29051a0) | 209.0 | 234.0 | 443.0 |
+| `defconfig`, walk and push | 11.2 | 233.8 | 245.0 |
+| `allmodconfig`, config step only, walk only (29051a0) | 212.0 | — | — |
+| `allmodconfig`, config step only, walk and push | 12.0 | — | — |
+
+- The walk pushed all 1,945 Kconfig files (7.2 MB, in C4) after their listings; the agent stored
+  every one and dropped none. In the `defconfig` row the build read 1,715 of them from the
+  agent's memory and never read 230.
+- In the `allmodconfig` row the network stall fell from 205 s to 4.8 s, and 42 reads still went
+  to the client: files that are not Kconfig files, such as the config step's scripts.
+- What is left of `defconfig` is make (234 s), which the push does not touch. Its remaining waits
+  are data reads (998 s of stall summed over make's parallel jobs, 8,265 reads); those are for
+  trace replay (item 2 below) and the C include scanner (task 7.6).
+- The push-off rows at c80b7c7 and the smoke suite with the push on are being run again (an
+  earlier push-off run kept the previous row's `.acola`); the FreeBSD rows come later. Until then
+  the walk-only rows above, from 29051a0, are the comparison.
+
 ## What would shorten it
 
 These are in native-protocol's design and tasks, and none needs a kernel change:
 
-1. A reference scanner for Kconfig (task 7.6, predictive push): when the client sends a Kconfig
+1. Done for the config step by file push above, with the files named in `.acola`. A reference
+   scanner for Kconfig (task 7.6, predictive push) would need no `.acola`: when the client sends a Kconfig
    file, it parses its `source` lines and pushes the files they name, recursively. The whole
    Kconfig tree crosses the link in a few round trips and the bandwidth it needs, instead of
    ~3,500 round trips: the step would take seconds. Kconfig joins the languages task 7.6 already
