@@ -1,0 +1,127 @@
+# Design: Push hints
+
+Marks: **[v]** checked, with how and when; **[?]** still to check, with the task that checks it.
+
+## Context
+
+native-protocol D12 source 6, pattern push (archived change `2026-12-06-file-push`), pushes the
+contents of the files `.acola`'s `push_files` names. With `**/Kconfig*`, Linux `defconfig`'s
+config step over a 113 ms WAN link went from 219 s to 11 s [v] (tests/bench/linux-wan.md,
+2026-12-06). The pattern was found by reading Kconfig's `source` lines; the evidence in
+`--stats` was only `stall_data_ns`, a sum over every read, parallel or not (1,230 s in a 472 s
+build).
+
+What the agent and the client know today [v] (code, 2026-12-06):
+
+- The agent times every FUSE operation that may wait (`fs.rs`, `timed`) and adds the time to
+  `stall_meta_ns` or `stall_data_ns`; it keeps no record of which operation or node waited.
+- EXIT carries named counters (`stats`); `--trace-out` logs one line per message, with no paths.
+- The client's node table (`acola-local`, `node.rs`) keeps every name a listing showed, with the
+  size of each regular file as shown. With the breadth walk on, that is the whole tree.
+
+**Goals:** after a build, name the reads it waited on one after another, and the `push_files`
+patterns that would remove most of that wait, with what each costs.
+
+**Non-Goals:** applying the patterns (the user adds them to `.acola`); predicting from content
+(task 7.6, reference scanners); trace replay (task 7.3).
+
+## Decisions
+
+### H1. The wait log, on the agent
+
+- An operation waited on the link when its answer came in a later turn of the file system's lock
+  than the one that started it: the lock's turn counter moved between the two. An answer from the
+  store or the node table comes in the same turn. The other way to wait, a copy-up of a file being
+  written, does not occur for the reads logged.
+- Logged: LOOKUP and OPENDIR, as a wait for a listing on the directory; OPEN and READ, as a wait
+  for data on the file. Writes are not logged: `push_files` cannot help them.
+- A record: the node's NodeRef as the client knows it, the kind, the start and the wait, in
+  microseconds since the file system started.
+- At most 262,144 records (8 MiB in memory, about 4 MB in EXIT at about 15 bytes each, under the
+  16 MiB frame limit); later waits are counted in `waits_dropped` and not logged. A Linux
+  `defconfig` makes about 10,000 data waits [v] (`data_misses`, linux-wan.md, 2026-12-06).
+
+### H2. On the wire
+
+- EXIT gets tagged field 1, `waits: Vec<Wait>`, with `Wait { node, kind: ItemKind, start_us,
+  wait_us }`. EXIT is sent once, so a tagged field fits (protocol.md, Compatibility). An older
+  client skips it; an older agent sends none, and the client prints no hints. No capability is
+  needed: the field is safe to ignore.
+
+### H3. Serial share
+
+- The client sweeps the waits in start order. Over each stretch of time where k waits are in
+  flight, each gets 1/k of it as its serial share. The shares sum to the time at least one wait
+  was in flight: how long the build sat on the link.
+- A chained read is a wait whose serial share is at least half its length: it was mostly alone on
+  the link, so the build was serialized on it. A config step reading Kconfig files makes only
+  those; `make -j32` reading headers makes few.
+- `--stats` reports chained reads (data and listing), their summed wait, and the serial share's
+  part of the build's time (RUN to EXIT, on the client).
+
+### H4. Candidates and their ranking
+
+- Only data waits on files of the local tree count (a node the agent created has no local path),
+  and not those on files that `push_files` already names: pushing them again changes nothing.
+- Candidates, from the path of each such read:
+  - name stem: the name up to its first `.`, as `**/STEM*` (`Kconfig.debug` → `**/Kconfig*`,
+    `Makefile.inc` → `**/Makefile*`); not for a name starting with `.`;
+  - extension: the part after the last `.`, as `**/*.EXT` (`bsd.prog.mk` → `**/*.mk`);
+  - subtree: each directory above the file, as `DIR/**`;
+  - a name with glob syntax in it (`*?[]{}\`) gives none.
+- A candidate's saving is the sum of the serial shares of the reads it names, for files that a
+  push would carry: 256 KiB or smaller (F2 of file push).
+- Its cost is the bytes it would push: every file of the tree it matches, from the client's node
+  table, that is not empty, at most 256 KiB, and not named by `push_files` already. Over the time
+  the link takes to send them, at its measured rate to the agent (1 MB/s when it has none): the
+  push shares the link with the build's own reads, below them.
+- A candidate whose bytes exceed the push cap (64 MiB) is skipped: the walk would stop part way.
+- Ranking is greedy: the candidate with the highest saving minus cost wins; its reads leave the
+  others' savings; repeat. It stops after 10 or when the best nets under 1 s or under 1% of the
+  build's time. `**/Kconfig*` and `arch/**` overlap; the second is shown only if it still pays
+  after the first.
+- Counting the tree's files per candidate scans sorted lists: the names (a stem is a prefix
+  range), the extensions, and each directory's subtree totals, computed once. These follow the
+  glob semantics of `push_files` (F1 of file push); a test checks each against the matcher.
+- With the breadth walk off the node table holds only the directories the build listed: costs are
+  then a lower bound, and the hints say so. Pattern push needs the walk anyway.
+
+### H5. Output
+
+- `--stats`, two lines:
+  `chained reads: N data (S s), N listings (S s); serial wait S s, P% of S s`
+  `push_files hints: "**/Kconfig*" saves ~S s for M MB; "…" …` (at most three; `none` when
+  none pays; `no waits from the agent` with an older agent).
+- `--trace-out`, appended once the build ends, in the trace's line format with `W` and `H` in
+  the direction column: `T W data|listing WAIT_MS SERIAL_MS PATH` per wait (T is the agent's start
+  time of the wait in seconds), then `0 H PATTERN SAVED_S BYTES FILES READS` per ranked candidate.
+
+### H6. Where the code is
+
+- `acola-remote`: the log, in `fs.rs` beside the stall counters.
+- `acola-local`: `Tree::path_of` and `Tree::files`, the regular files of the node table with
+  their sizes.
+- `acola-tools`: `hints.rs`, pure: serial shares, candidates and ranking, fed by records and a
+  file list; unit-tested with a fake log.
+- `acola`: the session keeps EXIT's waits and the build's time; `lib.rs` prints them.
+
+## Risks / Trade-offs
+
+- [The estimate is optimistic: a pushed file may arrive after the build reads it] → the walk
+  pushes in breadth order below demand; the measured rows (task 2.1) compare the estimate with the
+  real gain.
+- [A subtree pattern pushes files the build never reads] → its cost counts every file it
+  matches; the `never read` count in `--stats` shows it afterwards.
+- [The log grows with a long build] → the record cap; a dropped count in `--stats`.
+
+## Verification
+
+- [v] Serial shares, chained reads, candidates, ranking and the glob semantics of the counts:
+  acola-tools unit tests with a fake log and file list (2026-12-06).
+- [v] The agent logs a wait for a read on the link and none for a store hit: agent unit test with
+  a fake upstream (2026-12-06).
+- [v] EXIT's waits round-trip and an older decoder skips them: proto tests (2026-12-06).
+- [?] Linux `defconfig` over a WAN link without `push_files` suggests `**/Kconfig*` saving about
+  200 s (219 s → 11 s measured); with it, no large suggestion remains for the config step
+  (task 2.1).
+- [?] FreeBSD kernel-toolchain and buildkernel without `push_files`: what they suggest (task 2.2).

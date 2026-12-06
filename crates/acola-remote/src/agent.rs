@@ -404,6 +404,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
             }))
             .collect(),
         cache: None,
+        waits: Some(fs.take_waits()),
     })));
     s.wait(h, Duration::from_secs(600), || s.bye.load(Ordering::SeqCst));
     Ok(())

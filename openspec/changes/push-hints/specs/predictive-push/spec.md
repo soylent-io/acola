@@ -1,0 +1,20 @@
+## ADDED Requirements
+
+### Requirement: Push hints
+After a build run with `--stats`, acola SHALL report the reads the build waited on while mostly
+alone on the link (chained reads), their wait, and the share of the build's time the build spent
+waiting on the link. It SHALL suggest at most three `push_files` patterns, ranked by the wait
+each would remove against the time its push would take, counting every file of the tree the
+pattern matches, and SHALL suggest none whose push would take longer than the wait it removes.
+
+#### Scenario: A chain of build-description files
+- **WHEN** Linux `defconfig` runs cold over a WAN link with `--stats` and without `push_files`
+- **THEN** the first suggested pattern is `**/Kconfig*`, with its seconds saved and bytes pushed
+
+#### Scenario: Parallel reads
+- **WHEN** a build's waits on the link all overlap with many others
+- **THEN** they are not reported as chained reads and give no suggestion
+
+#### Scenario: An older agent
+- **WHEN** the agent sends no wait log
+- **THEN** `--stats` says so and suggests nothing

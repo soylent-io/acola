@@ -6,9 +6,11 @@
 //! (file id, birth time). Mount points get ids of their own and show as empty directories.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use acola_proto::{Kind, NodeRef};
@@ -346,7 +348,10 @@ impl Tree {
     }
 
     fn path(&self, node: NodeRef) -> io::Result<Vec<Box<[u8]>>> {
-        let nodes = self.nodes.read().unwrap();
+        self.path_in(&self.nodes.read().unwrap(), node)
+    }
+
+    fn path_in(&self, nodes: &Nodes, node: NodeRef) -> io::Result<Vec<Box<[u8]>>> {
         let mut path = Vec::new();
         let mut cur = node;
         while cur != self.root() {
@@ -361,6 +366,27 @@ impl Tree {
         }
         path.reverse();
         Ok(path)
+    }
+
+    /// The path of `node` relative to the root, through each object's most recent name; none for
+    /// one not reachable.
+    pub fn path_of(&self, node: NodeRef) -> Option<PathBuf> {
+        self.path(node).ok().map(|p| joined(&p))
+    }
+
+    /// Every regular file shown to the remote or applied, with its size as then: the tree as far
+    /// as listings showed it.
+    pub fn files(&self) -> Vec<(PathBuf, u64)> {
+        let nodes = self.nodes.read().unwrap();
+        nodes
+            .map
+            .iter()
+            .filter_map(|(&node, n)| {
+                let size = n.seen?.size;
+                let path = self.path_in(&nodes, node).ok()?;
+                Some((joined(&path), size))
+            })
+            .collect()
     }
 
     /// A real object's names and birth time.
@@ -482,6 +508,11 @@ impl Tree {
         }
         self.locate(node).map(Resolved::Object)
     }
+}
+
+/// Names joined into a relative path.
+fn joined(names: &[Box<[u8]>]) -> PathBuf {
+    PathBuf::from(OsStr::from_bytes(&names.join(&b'/')))
 }
 
 /// A mount point shows as an empty, read-only directory.

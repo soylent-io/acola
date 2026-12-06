@@ -3,6 +3,7 @@
 //! Not yet wired into the binary, except for the agent's `--output-dirs`.
 
 pub mod config;
+pub mod hints;
 pub mod plan;
 pub mod preset;
 

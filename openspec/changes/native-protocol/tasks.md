@@ -84,6 +84,7 @@ When this change is archived, its open group-11 tasks move to
 - [x] 7.9 Pattern push (design.md D12, source 6): the tasks of the file-push change, archived as `2026-12-06-file-push` (2026-12-06)
 - [x] 7.10 Pattern push, the rest of its Linux gate: the smoke suite with `push_files` on, against a Linux build host; Linux `defconfig` and `allmodconfig`'s config step without `push_files` at the commit of the push-on rows; recorded in tests/bench/linux-wan.md and BENCHMARKS.md (2026-12-06: smoke 23 ok; config step 219 s to 11 s and 214 s to 12 s)
 - [ ] 7.11 Pattern push on FreeBSD: kernel-toolchain and buildkernel cold over a WAN link with and without `push_files` (the obj stage apart where the logs show it); record in tests/bench/linux-wan.md and BENCHMARKS.md
+- [ ] 7.12 Push hints: chained reads and suggested `push_files` patterns in `--stats`; the tasks of the push-hints change
 
 ## 8. Socket transports, trusted mode and LAN profile (M5)
 

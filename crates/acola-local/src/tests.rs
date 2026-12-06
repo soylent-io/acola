@@ -3314,3 +3314,25 @@ fn an_earlier_mtime_keeps_a_placed_file_known() {
     assert_eq!(fs::read(t.path().join("lock")).unwrap(), b"2");
     assert_eq!(names(t.path()), ["git", "git-add", "lock"]);
 }
+
+/// The node table's files are those listings showed, with their sizes and paths.
+#[test]
+fn the_node_table_lists_the_files_shown() {
+    let t = TempDir::new();
+    let p = t.path();
+    fs::create_dir_all(p.join("d/e")).unwrap();
+    write(&p.join("top"), "1");
+    write(&p.join("d/e/f"), "four");
+    write(&p.join("d/g"), "x");
+    let tree = Tree::open(p).unwrap();
+    let d = node(&tree, tree.root(), "d");
+    let e = node(&tree, d, "e");
+    let f = node(&tree, e, "f");
+    let mut files = tree.files();
+    files.sort();
+    let want = [("d/e/f", 4), ("d/g", 1), ("top", 1)].map(|(p, n)| (PathBuf::from(p), n));
+    assert_eq!(files, want);
+    assert_eq!(tree.path_of(f), Some(PathBuf::from("d/e/f")));
+    assert_eq!(tree.path_of(tree.root()), Some(PathBuf::new()));
+    assert_eq!(tree.path_of(NodeRef::remote(1)), None);
+}

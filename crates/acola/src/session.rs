@@ -21,7 +21,7 @@ use acola_proto::Secret;
 use acola_proto::hello::OFFER;
 use acola_proto::{
     Bye, Class, Data, EnvVar, HelloHead, LocalHello, LocalMsg, Message, RemoteMsg, Run, SigNum,
-    Signal, Stream,
+    Signal, Stream, Wait,
 };
 
 use crate::queue::Bounded;
@@ -94,6 +94,10 @@ pub struct Outcome {
     pub output_error: Option<String>,
     /// The breadth walk's counters, when it ran.
     pub breadth: Option<breadth::Stats>,
+    /// The build's waits on the link (push-hints H1); none from an agent that sends none.
+    pub waits: Option<Vec<Wait>>,
+    /// From RUN to EXIT, or to the end of the session without one.
+    pub elapsed: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,8 +260,16 @@ impl Transport for Out {
     }
 }
 
+/// What EXIT brought.
+struct Exited {
+    end: End,
+    stats: Vec<(String, u64)>,
+    waits: Option<Vec<Wait>>,
+    at: Instant,
+}
+
 struct State {
-    exit: Option<(End, Vec<(String, u64)>)>,
+    exit: Option<Exited>,
     /// Why the agent's frames were refused: the session ends as lost, even after EXIT.
     refused: Option<String>,
 }
@@ -558,6 +570,7 @@ fn run_with(
             value: v.as_bytes(),
         })
         .collect();
+    let started = Instant::now();
     out.send(&LocalMsg::Run(Run {
         argv,
         cwd,
@@ -589,12 +602,21 @@ fn run_with(
             .0;
     }
     // A second signal makes it "interrupted twice", below.
-    let (mut end, stats) = g.exit.take().unwrap_or_else(|| {
-        let why = link
-            .error()
-            .unwrap_or_else(|| "the connection ended".into());
-        (End::Lost(why), Vec::new())
+    let Exited {
+        mut end,
+        stats,
+        waits,
+        at,
+    } = g.exit.take().unwrap_or_else(|| Exited {
+        end: End::Lost(
+            link.error()
+                .unwrap_or_else(|| "the connection ended".into()),
+        ),
+        stats: Vec::new(),
+        waits: None,
+        at: Instant::now(),
     });
+    let elapsed = at.saturating_duration_since(started);
     drop(g);
     // Every listing the build could use has been asked for.
     let breadth = walk.as_mut().map(Breadth::stop);
@@ -694,6 +716,8 @@ fn run_with(
         gave_up,
         output_error,
         breadth,
+        waits,
+        elapsed,
     })
 }
 
@@ -748,13 +772,15 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
                 .iter()
                 .map(|s| (String::from_utf8_lossy(s.name).into_owned(), s.value))
                 .collect();
-            g.exit = Some((
-                End::Exit {
+            g.exit = Some(Exited {
+                end: End::Exit {
                     code: e.code,
                     signal: e.signal,
                 },
                 stats,
-            ));
+                waits: e.waits.clone(),
+                at: Instant::now(),
+            });
             s.cv.notify_all();
         }
         _ => {}
@@ -963,12 +989,23 @@ mod tests {
         /// As the agent does: EXIT once everything before it has left.
         /// The wait ends early when the lane stops, as it does when the client refuses a frame.
         fn exit(&self, code: Option<i32>, signal: Option<u32>, stats: Vec<acola_proto::Stat<'_>>) {
+            self.exit_waits(code, signal, stats, None);
+        }
+
+        fn exit_waits(
+            &self,
+            code: Option<i32>,
+            signal: Option<u32>,
+            stats: Vec<acola_proto::Stat<'_>>,
+            waits: Option<Vec<Wait>>,
+        ) {
             self.drained();
             self.send(RemoteMsg::Exit(Exit {
                 code,
                 signal,
                 stats,
                 cache: None,
+                waits,
             }));
         }
 
@@ -1185,18 +1222,26 @@ mod tests {
             offset: 0,
             bytes: b"hello",
         }));
-        a.exit(
+        let waited = Wait {
+            node: sub,
+            kind: acola_proto::ItemKind::Data,
+            start_us: 5,
+            wait_us: 113_000,
+        };
+        a.exit_waits(
             Some(3),
             None,
             vec![acola_proto::Stat {
                 name: b"uploads",
                 value: 1,
             }],
+            Some(vec![waited.clone()]),
         );
         next(rx, "BYE");
         let outcome = a.end();
         assert_eq!(outcome.code(), 3);
         assert_eq!(outcome.stats, [("uploads".to_string(), 1)]);
+        assert_eq!(outcome.waits, Some(vec![waited]));
         assert_eq!(*stdout.0.lock().unwrap(), b"out\n");
         assert_eq!(*stderr.0.lock().unwrap(), b"err\n");
         assert_eq!(std::fs::read(t.path().join("sub/new")).unwrap(), b"hello");
@@ -1801,6 +1846,8 @@ mod tests {
             gave_up: false,
             output_error: None,
             breadth: None,
+            waits: None,
+            elapsed: Duration::ZERO,
         };
         let exit = |code, signal| End::Exit { code, signal };
         assert_eq!(o(exit(Some(2), None), vec![]).code(), 2);

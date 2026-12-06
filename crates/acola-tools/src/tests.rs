@@ -715,3 +715,195 @@ fn push_files_refuses_bad_patterns() {
     let e = Config::parse(r#"push_files = ["../x"]"#).unwrap_err();
     assert!(e.0.contains("push_files"), "{e}");
 }
+
+mod hints {
+    use std::path::PathBuf;
+
+    use crate::Config;
+    use crate::hints::{Input, Report, Wait, analyse, serial_shares};
+
+    const RTT: u64 = 113_000;
+
+    fn wait(path: &str, start_us: u64, wait_us: u64) -> Wait {
+        Wait {
+            path: Some(path.into()),
+            data: true,
+            start_us,
+            wait_us,
+        }
+    }
+
+    /// Reads of `paths` one after another, a round trip each, from `start`.
+    fn chain(paths: &[String], start: u64) -> Vec<Wait> {
+        paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| wait(p, start + i as u64 * (RTT + 10), RTT))
+            .collect()
+    }
+
+    fn files(list: &[(String, u64)]) -> Vec<(PathBuf, u64)> {
+        list.iter().map(|(p, s)| (p.into(), *s)).collect()
+    }
+
+    fn input<'a>(waits: &'a [Wait], files: &'a [(PathBuf, u64)]) -> Input<'a> {
+        Input {
+            waits,
+            files,
+            pushed: None,
+            rate: Some(6e6),
+            wall_us: 60_000_000,
+            file_max: 256 << 10,
+            push_cap: 64 << 20,
+        }
+    }
+
+    /// A Linux-like tree: a Kconfig and three sources in each of `dirs` directories under
+    /// `arch/` and `drivers/`.
+    fn linux(dirs: usize) -> (Vec<(String, u64)>, Vec<String>) {
+        let mut all = Vec::new();
+        let mut kconfig = Vec::new();
+        for top in ["arch", "drivers"] {
+            for d in 0..dirs {
+                let k = format!("{top}/d{d}/Kconfig");
+                all.push((k.clone(), 4_000));
+                kconfig.push(k);
+                for f in 0..3 {
+                    all.push((format!("{top}/d{d}/f{f}.c"), 20_000));
+                }
+            }
+        }
+        all.push(("Kconfig.debug".into(), 2_000));
+        (all, kconfig)
+    }
+
+    /// Every hint's counts are those of `push_files` set to its pattern.
+    fn counts_match(input: &Input<'_>, report: &Report) {
+        for h in &report.hints {
+            let c = Config::parse(&format!("push_files = [{:?}]", h.pattern)).unwrap();
+            let m = c.push_files().unwrap().unwrap();
+            let (n, bytes) = input
+                .files
+                .iter()
+                .filter(|(p, s)| *s > 0 && *s <= input.file_max && m.matches(p))
+                .fold((0, 0), |(n, b), (_, s)| (n + 1, b + s));
+            assert_eq!((h.files, h.bytes), (n, bytes), "{}", h.pattern);
+        }
+    }
+
+    #[test]
+    fn serial_shares_split_overlaps() {
+        let w = [
+            wait("a", 0, 100),
+            wait("b", 50, 100),
+            wait("c", 1_000, 40),
+            wait("d", 2_000, 0),
+        ];
+        assert_eq!(serial_shares(&w), [75, 75, 40, 0]);
+    }
+
+    #[test]
+    fn a_chain_of_reads_suggests_its_stem() {
+        let (all, kconfig) = linux(50);
+        let tree = files(&all);
+        // The config step reads every Kconfig in a chain; make then reads the sources 32 at a
+        // time.
+        let mut waits = chain(&kconfig, 0);
+        let sources: Vec<&String> = all
+            .iter()
+            .map(|(p, _)| p)
+            .filter(|p| p.ends_with(".c"))
+            .collect();
+        for (i, p) in sources.iter().enumerate() {
+            waits.push(wait(p, 20_000_000 + (i as u64 / 32) * RTT, RTT));
+        }
+        let input = input(&waits, &tree);
+        let r = analyse(&input);
+        assert_eq!(r.data.count, 100);
+        assert_eq!(r.data.wait_us, 100 * RTT);
+        assert_eq!(r.listing.count, 0);
+        let first = &r.hints[0];
+        assert_eq!(first.pattern, "**/Kconfig*");
+        assert_eq!((first.waits, first.files_read), (100, 100));
+        assert_eq!(first.saved_us, 100 * RTT);
+        // Kconfig.debug is matched too, though never read.
+        assert_eq!((first.files, first.bytes), (101, 100 * 4_000 + 2_000));
+        // arch/** and drivers/** share the Kconfig reads: neither pays after the first.
+        assert!(
+            r.hints.iter().all(|h| !h.pattern.starts_with("arch")),
+            "{:?}",
+            r.hints
+        );
+        counts_match(&input, &r);
+    }
+
+    #[test]
+    fn parallel_reads_are_not_chained_and_suggest_nothing() {
+        let all: Vec<(String, u64)> = (0..256).map(|i| (format!("inc/h{i}.h"), 3_000)).collect();
+        let tree = files(&all);
+        let waits: Vec<Wait> = all
+            .iter()
+            .enumerate()
+            .map(|(i, (p, _))| wait(p, (i as u64 / 64) * RTT, RTT))
+            .collect();
+        let r = analyse(&input(&waits, &tree));
+        assert_eq!(r.data.count, 0);
+        assert_eq!(r.serial_total_us, 4 * RTT);
+        assert!(r.hints.is_empty(), "{:?}", r.hints);
+    }
+
+    #[test]
+    fn a_pattern_that_costs_more_than_it_saves_is_skipped() {
+        // 30 chained reads (3.4 s) of small files whose directory and extension also hold
+        // 2,000 files of 200 KB: 400 MB is over the cap, 26 s at 6 MB/s even under it.
+        let mut all: Vec<(String, u64)> = (0..30)
+            .map(|i| (format!("gen/small.{i}.dat"), 100))
+            .collect();
+        all.extend((0..2_000).map(|i| (format!("gen/big{i}.dat"), 200_000)));
+        let tree = files(&all);
+        let reads: Vec<String> = (0..30).map(|i| format!("gen/small.{i}.dat")).collect();
+        let waits = chain(&reads, 0);
+        let mut i = input(&waits, &tree);
+        i.push_cap = 1 << 40;
+        let r = analyse(&i);
+        assert_eq!(r.data.count, 30);
+        // Only the stem names the small files alone.
+        let p: Vec<&str> = r.hints.iter().map(|h| h.pattern.as_str()).collect();
+        assert_eq!(p, ["**/small*"]);
+        counts_match(&i, &r);
+    }
+
+    #[test]
+    fn files_push_files_names_are_not_suggested() {
+        let (all, kconfig) = linux(50);
+        let tree = files(&all);
+        let waits = chain(&kconfig, 0);
+        let c = Config::parse(r#"push_files = ["arch"]"#).unwrap();
+        let pushed = c.push_files().unwrap().unwrap();
+        let mut i = input(&waits, &tree);
+        i.pushed = Some(&pushed);
+        let r = analyse(&i);
+        // Only the drivers' half is left, and arch's files are not counted again.
+        let first = &r.hints[0];
+        assert_eq!(first.pattern, "**/Kconfig*");
+        assert_eq!((first.waits, first.files), (50, 51));
+    }
+
+    #[test]
+    fn listing_waits_and_unknown_nodes_give_no_hint() {
+        let mut waits = chain(&(0..50).map(|i| format!("d{i}")).collect::<Vec<_>>(), 0);
+        for w in &mut waits {
+            w.data = false;
+        }
+        waits.push(Wait {
+            path: None,
+            data: true,
+            start_us: 10_000_000,
+            wait_us: 2_000_000,
+        });
+        let r = analyse(&input(&waits, &[]));
+        assert_eq!(r.listing.count, 50);
+        assert_eq!(r.data.count, 1);
+        assert!(r.hints.is_empty());
+    }
+}

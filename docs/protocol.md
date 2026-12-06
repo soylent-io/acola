@@ -476,6 +476,12 @@ Class U0, body `Exit`.
 | `stats` | list of [`Stat`](#stat) |  |
 | `cache` | option of [`JournalToken`](#journaltoken) | The new cache token, once the cache is committed (D11). |
 
+Tagged fields:
+
+| Tag | Field | Encoding | Notes |
+|---|---|---|---|
+| 1 | `waits` | list of [`Wait`](#wait) | The build's waits on the link, in start order, for push hints. |
+
 ### 0x10 IO
 
 Build output, at most 16 KiB per frame (D21).
@@ -865,6 +871,17 @@ A named counter in EXIT's statistics (D15). `fuse_skipped OPTION`, value 1, name
 |---|---|---|
 | `name` | bytes |  |
 | `value` | u64 |  |
+
+### Wait
+
+An operation of the build that waited on the link, in EXIT (D15).
+
+| Field | Encoding | Notes |
+|---|---|---|
+| `node` | NodeRef | The directory of a listing wait, the file of a data wait. |
+| `kind` | [`ItemKind`](#itemkind) |  |
+| `start_us` | u64 | Microseconds since the agent's file system started. |
+| `wait_us` | u64 |  |
 
 ### HelloHead
 

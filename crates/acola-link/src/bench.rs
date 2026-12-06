@@ -393,6 +393,7 @@ pub fn agent<R: Read + Send + 'static, W: Write + Send + 'static>(r: R, w: W) ->
                     signal: None,
                     stats,
                     cache: None,
+                    waits: None,
                 })));
             }
             AgentEvent::Bye => break,

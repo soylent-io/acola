@@ -159,6 +159,15 @@ protocol! {
             name: &'a [u8],
             value: u64,
         }
+        /// An operation of the build that waited on the link, in EXIT (D15).
+        Wait {
+            /// The directory of a listing wait, the file of a data wait.
+            node: NodeRef,
+            kind: ItemKind,
+            /// Microseconds since the agent's file system started.
+            start_us: u64,
+            wait_us: u64,
+        }
 
         /// What a peer offers; the first field of both HELLOs. Its layout never changes, so
         /// `HelloHead::peek` reads it alone.
@@ -447,7 +456,9 @@ protocol! {
             signal: Option<u32>,
             stats: Vec<Stat<'a>>,
             /// The new cache token, once the cache is committed (D11).
-            cache: Option<JournalToken>,
+            cache: Option<JournalToken>;
+            /// The build's waits on the link, in start order, for push hints.
+            1 => waits: Vec<Wait>,
         }
     }
 

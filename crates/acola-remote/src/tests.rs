@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use acola_proto::{
-    Applied, Attr as WireAttr, Class, Data, Dir, Entry, ErrReply, HashAnswer, Kind, LocalMsg,
-    Message, NAME_MAX, NodeRef, RemoteMsg,
+    Applied, Attr as WireAttr, Class, Data, Dir, Entry, ErrReply, HashAnswer, ItemKind, Kind,
+    LocalMsg, Message, NAME_MAX, NodeRef, RemoteMsg,
 };
 
 use crate::fs::{Attr, Done, Errno, Fs, Job, ROOT, SetAttrs, Spawn, Upstream};
@@ -332,6 +332,46 @@ fn concurrent_reads_of_one_small_file_send_one_request() {
     t.fs.read(a, 1, 10, done);
     assert_eq!(now(&rx).unwrap(), b"ello");
     assert!(t.up.take().is_empty());
+}
+
+#[test]
+fn waits_on_the_link_are_logged_and_store_hits_are_not() {
+    let t = setup();
+    listed(
+        &t,
+        &[(b"a.h", 10, Kind::File, 5), (b"b.h", 11, Kind::File, 5)],
+    );
+    let read = |ino: u64| {
+        let (done, rx) = answer();
+        t.fs.read(ino, 0, 4096, done);
+        rx
+    };
+    let a = ino(&t, ROOT, "a.h");
+    let rx = read(a);
+    let req = req_of(&t.up.take(), "READ");
+    data(&t, req, 10, 0, true, b"hello");
+    assert_eq!(now(&rx).unwrap(), b"hello");
+    // From the store: answered in the same turn, not logged.
+    assert_eq!(now(&read(a)).unwrap(), b"hello");
+    let waits = t.fs.take_waits();
+    let got: Vec<(NodeRef, ItemKind)> = waits.iter().map(|w| (w.node, w.kind)).collect();
+    assert_eq!(
+        got,
+        [
+            (NodeRef(2), ItemKind::Listing),
+            (NodeRef(10), ItemKind::Data)
+        ]
+    );
+    assert!(waits[0].start_us <= waits[1].start_us);
+    // A full log counts the waits it drops.
+    t.fs.set_wait_cap(0);
+    let b = ino(&t, ROOT, "b.h");
+    let rx = read(b);
+    let req = req_of(&t.up.take(), "READ");
+    data(&t, req, 11, 0, true, b"world");
+    now(&rx).unwrap();
+    assert!(t.fs.take_waits().is_empty());
+    assert_eq!(t.fs.stats().waits_dropped, 1);
 }
 
 #[test]
