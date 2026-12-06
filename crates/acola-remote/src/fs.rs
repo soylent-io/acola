@@ -346,7 +346,6 @@ enum Work {
     Store {
         ino: Ino,
         to: Arc<Blob>,
-        file: Arc<File>,
         chunks: Vec<Arc<[u8]>>,
         size: u64,
     },
@@ -355,7 +354,6 @@ enum Work {
         ino: Ino,
         from: Arc<Blob>,
         to: Arc<Blob>,
-        file: Arc<File>,
         size: u64,
     },
 }
@@ -381,15 +379,14 @@ impl Work {
     /// Makes the copy; the store's chunks are let go here, not when the copy ends.
     fn run(&mut self) -> io::Result<()> {
         match self {
-            Work::Store { file, chunks, .. } => {
+            Work::Store { to, chunks, .. } => {
+                let file = to.file()?;
                 for (c, bytes) in std::mem::take(chunks).iter().enumerate() {
                     file.write_all_at(bytes, c as u64 * CHUNK)?;
                 }
                 Ok(())
             }
-            Work::Thaw {
-                from, file, size, ..
-            } => copy_file(&*from.file()?, file, *size),
+            Work::Thaw { from, to, size, .. } => copy_file(&*from.file()?, &*to.file()?, *size),
         }
     }
 }
@@ -1381,13 +1378,12 @@ impl State {
             }
             // The copy for a rewrite, off the lock.
             let (from, size) = (st.blob.clone(), n.size);
-            let (to, file) = self.staging_file()?;
+            let (to, _) = self.staging_file()?;
             self.copies.insert(ino, Copy::new(to.clone()));
             self.work.push(Work::Thaw {
                 ino,
                 from,
                 to,
-                file,
                 size,
             });
             return Ok(Writable::Wait);
@@ -1416,7 +1412,6 @@ impl State {
             self.work.push(Work::Store {
                 ino,
                 to: blob,
-                file,
                 chunks,
                 size,
             });
