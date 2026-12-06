@@ -61,11 +61,12 @@ build = "go build ./..."
 repo = "https://github.com/apache/maven"
 tag = "maven-3.10.2"
 commit = "61b8bc355f4c4325463c22aa9afe4e7811a290f8"
-warm = "mvn -q -T 1C -DskipTests package"
+# apache-rat must not count acola's .acola (written for output_dirs) as an unapproved file.
+warm = "echo .acola >$c/rat-excludes && mvn -Drat.InputExcludeFile=$c/rat-excludes -q -T 1C -DskipTests package"
 # Each module's target/ (not a rule: test resources hold hundreds of pom.xml files).
 clean = "s='target apache-maven/target maven-artifact/target maven-builder-support/target maven-compat/target maven-core/target maven-embedder/target maven-jline/target maven-model-builder/target maven-model/target maven-plugin-api/target maven-repository-metadata/target maven-resolver-provider/target maven-settings-builder/target maven-settings/target maven-slf4j-provider/target' && git clean -fdxq $(printf -- '-e /%s ' $s) && for d in $s; do [ ! -d $d ] || find $d -mindepth 1 -delete; done"
 output_dirs = "target apache-maven/target maven-artifact/target maven-builder-support/target maven-compat/target maven-core/target maven-embedder/target maven-jline/target maven-model-builder/target maven-model/target maven-plugin-api/target maven-repository-metadata/target maven-resolver-provider/target maven-settings-builder/target maven-settings/target maven-slf4j-provider/target"
-build = "mvn -T 1C -DskipTests package"
+build = "echo .acola >$c/rat-excludes && mvn -Drat.InputExcludeFile=$c/rat-excludes -T 1C -DskipTests package"
 
 [junit5]
 repo = "https://github.com/junit-team/junit-framework"
