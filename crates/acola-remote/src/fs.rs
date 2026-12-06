@@ -443,12 +443,13 @@ pub struct State {
     journaling: usize,
     read_only: bool,
     pub stats: Counters,
-    /// Turns of the lock taken by [`Fs::with`]: an answer in a later turn than its operation's
-    /// waited (push-hints H1).
-    turn: u64,
+    /// A message from the local side is being handled: an answer now waited on the link
+    /// (push-hints H1).
+    answering: bool,
     /// When the file system started, for the wait log's times.
     born: Instant,
-    /// The build's waits on the link, as they ended, at most `wait_cap`.
+    /// The build's waits on the link, as they ended, at most `wait_cap`: 0 until the client asks
+    /// for them.
     waits: Vec<acola_proto::Wait>,
     wait_cap: usize,
 }
@@ -479,35 +480,17 @@ fn io_errno(e: io::Error) -> Errno {
     e.raw_os_error().unwrap_or(libc::EIO)
 }
 
-/// What a timed operation waits for: which stall it counts, and what the wait log names.
-#[derive(Debug, Clone, Copy)]
-enum Waits {
-    Meta,
-    Data,
-    /// A listing of the directory, logged.
-    Listing(Ino),
-    /// The file's content, logged.
-    Content(Ino),
-}
-
-/// Answers with the time it waited counted as a stall of metadata or data; an answer in a later
-/// turn than `turn`, the operation's, waited on the link, and a listing or content wait is
-/// logged.
-fn timed<T: 'static>(turn: u64, waits: Waits, done: Done<T>) -> Then<T> {
+/// Answers with the time it waited counted as a stall of metadata (a listing) or data; an
+/// answer to a message from the local side waited on the link, and is logged for `log`.
+fn timed<T: 'static>(kind: ItemKind, log: Option<Ino>, done: Done<T>) -> Then<T> {
     let start = Instant::now();
     Box::new(move |s: &mut State, r| {
         let ns = start.elapsed().as_nanos() as u64;
-        let (logged, kind) = match waits {
-            Waits::Meta => (None, ItemKind::Listing),
-            Waits::Data => (None, ItemKind::Data),
-            Waits::Listing(ino) => (Some(ino), ItemKind::Listing),
-            Waits::Content(ino) => (Some(ino), ItemKind::Data),
-        };
         match kind {
             ItemKind::Data => s.stats.stall_data_ns += ns,
             ItemKind::Listing => s.stats.stall_meta_ns += ns,
         }
-        if let Some(ino) = logged.filter(|_| s.turn != turn) {
+        if let Some(ino) = log.filter(|_| s.answering) {
             s.log_wait(ino, kind, start, ns);
         }
         done(r)
@@ -565,10 +548,10 @@ impl Fs {
             journaling: 0,
             read_only,
             stats: Counters::default(),
-            turn: 0,
+            answering: false,
             born: Instant::now(),
             waits: Vec::new(),
-            wait_cap: WAIT_LOG_MAX,
+            wait_cap: 0,
         };
         let ino = s.learn(root, attr);
         debug_assert_eq!(ino, ROOT);
@@ -592,7 +575,6 @@ impl Fs {
         let (r, work) = {
             let mut s = self.lock();
             let r = f(&mut s, &*self.up);
-            s.turn += 1;
             (r, std::mem::take(&mut s.work))
         };
         self.start(work);
@@ -673,7 +655,11 @@ impl Fs {
 
     /// A message from the local side for the file system: listings, data, errors, APPLIED.
     pub fn on_msg(&self, msg: &LocalMsg<'_>) {
-        self.with(|s, up| s.on_msg(up, msg));
+        self.with(|s, up| {
+            s.answering = true;
+            s.on_msg(up, msg);
+            s.answering = false;
+        });
     }
 
     pub fn lookup(&self, parent: Ino, name: &[u8], done: Done<Option<Attr>>) {
@@ -683,7 +669,7 @@ impl Fs {
                 up,
                 parent,
                 name,
-                timed(s.turn, Waits::Listing(parent), done),
+                timed(ItemKind::Listing, Some(parent), done),
             )
         });
     }
@@ -703,7 +689,7 @@ impl Fs {
 
     /// Opens a directory once its listing is whole; the handle reads a snapshot of it.
     pub fn opendir(&self, ino: Ino, done: Done<u64>) {
-        self.with(|s, up| s.opendir(up, ino, timed(s.turn, Waits::Listing(ino), done)));
+        self.with(|s, up| s.opendir(up, ino, timed(ItemKind::Listing, Some(ino), done)));
     }
 
     pub fn readdir(&self, fh: u64) -> Option<Arc<Vec<DirItem>>> {
@@ -736,7 +722,7 @@ impl Fs {
                 write,
                 truncate,
                 append,
-                timed(s.turn, Waits::Content(ino), done),
+                timed(ItemKind::Data, Some(ino), done),
             )
         });
     }
@@ -753,7 +739,7 @@ impl Fs {
                 offset,
                 size as u64,
                 true,
-                timed(s.turn, Waits::Content(ino), done),
+                timed(ItemKind::Data, Some(ino), done),
             )
         });
     }
@@ -772,27 +758,35 @@ impl Fs {
 
     pub fn create(&self, parent: Ino, name: &[u8], mode: u32, done: Done<(Attr, u64)>) {
         let name: Box<[u8]> = name.into();
-        self.with(|s, up| s.create(up, parent, name, mode, timed(s.turn, Waits::Meta, done)));
+        self.with(|s, up| s.create(up, parent, name, mode, timed(ItemKind::Listing, None, done)));
     }
 
     pub fn mkdir(&self, parent: Ino, name: &[u8], mode: u32, done: Done<Attr>) {
         let name: Box<[u8]> = name.into();
-        self.with(|s, up| s.mkdir(up, parent, name, mode, timed(s.turn, Waits::Meta, done)));
+        self.with(|s, up| s.mkdir(up, parent, name, mode, timed(ItemKind::Listing, None, done)));
     }
 
     pub fn symlink(&self, parent: Ino, name: &[u8], target: &[u8], done: Done<Attr>) {
         let (name, target): (Box<[u8]>, Box<[u8]>) = (name.into(), target.into());
-        self.with(|s, up| s.symlink(up, parent, name, target, timed(s.turn, Waits::Meta, done)));
+        self.with(|s, up| {
+            s.symlink(
+                up,
+                parent,
+                name,
+                target,
+                timed(ItemKind::Listing, None, done),
+            )
+        });
     }
 
     pub fn link(&self, ino: Ino, parent: Ino, name: &[u8], done: Done<Attr>) {
         let name: Box<[u8]> = name.into();
-        self.with(|s, up| s.link(up, ino, parent, name, timed(s.turn, Waits::Meta, done)));
+        self.with(|s, up| s.link(up, ino, parent, name, timed(ItemKind::Listing, None, done)));
     }
 
     pub fn unlink(&self, parent: Ino, name: &[u8], dir: bool, done: Done<()>) {
         let name: Box<[u8]> = name.into();
-        self.with(|s, up| s.unlink(up, parent, name, dir, timed(s.turn, Waits::Meta, done)));
+        self.with(|s, up| s.unlink(up, parent, name, dir, timed(ItemKind::Listing, None, done)));
     }
 
     pub fn rename(
@@ -813,13 +807,13 @@ impl Fs {
                 new_parent,
                 new_name,
                 flags,
-                timed(s.turn, Waits::Meta, done),
+                timed(ItemKind::Listing, None, done),
             )
         });
     }
 
     pub fn setattr(&self, ino: Ino, set: SetAttrs, done: Done<Attr>) {
-        self.with(|s, up| s.setattr(up, ino, set, timed(s.turn, Waits::Data, done)));
+        self.with(|s, up| s.setattr(up, ino, set, timed(ItemKind::Data, None, done)));
     }
 
     /// The resolved path of `node` below the root, once the listings on its way are known.
@@ -908,15 +902,15 @@ impl Fs {
             })
     }
 
-    #[cfg(test)]
-    pub fn set_wait_cap(&self, cap: usize) {
+    /// Logs the build's waits on the link from now on, at most `cap` (push-hints H1).
+    pub fn log_waits(&self, cap: usize) {
         self.lock().wait_cap = cap;
     }
 
-    /// The build's waits on the link, in start order (push-hints H1).
+    /// The build's waits on the link, in start order.
     pub fn take_waits(&self) -> Vec<acola_proto::Wait> {
         let mut w = std::mem::take(&mut self.lock().waits);
-        w.sort_by_key(|w| w.start_us);
+        w.sort_unstable_by_key(|w| w.start_us);
         w
     }
 
@@ -952,7 +946,7 @@ pub struct SetAttrs {
 impl State {
     /// Logs a wait of `ns` on the link for `ino`'s listing or content, which began at `start`.
     fn log_wait(&mut self, ino: Ino, kind: ItemKind, start: Instant, ns: u64) {
-        let Some(n) = self.nodes.get(&ino) else {
+        let Some(n) = self.nodes.get(&ino).filter(|_| self.wait_cap > 0) else {
             return;
         };
         if self.waits.len() >= self.wait_cap {

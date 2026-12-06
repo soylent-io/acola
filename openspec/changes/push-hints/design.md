@@ -29,10 +29,11 @@ patterns that would remove most of that wait, with what each costs.
 
 ### H1. The wait log, on the agent
 
-- An operation waited on the link when its answer came in a later turn of the file system's lock
-  than the one that started it: the lock's turn counter moved between the two. An answer from the
-  store or the node table comes in the same turn. The other way to wait, a copy-up of a file being
-  written, does not occur for the reads logged.
+- An operation waited on the link when its answer comes while the agent handles a message from
+  the client (a DIR, DATA or ERR, asked for or pushed). An answer from the store or the node table
+  comes at once, and one after a copy-up comes from the copy's thread: neither is logged.
+- The agent logs only when RUN asks for it (H2); the client asks only with `--stats` or
+  `--trace-out`, so other builds pay nothing.
 - Logged: LOOKUP and OPENDIR, as a wait for a listing on the directory; OPEN and READ, as a wait
   for data on the file. Writes are not logged: `push_files` cannot help them.
 - A record: the node's NodeRef as the client knows it, the kind, the start and the wait, in
@@ -43,10 +44,11 @@ patterns that would remove most of that wait, with what each costs.
 
 ### H2. On the wire
 
-- EXIT gets tagged field 1, `waits: Vec<Wait>`, with `Wait { node, kind: ItemKind, start_us,
-  wait_us }`. EXIT is sent once, so a tagged field fits (protocol.md, Compatibility). An older
-  client skips it; an older agent sends none, and the client prints no hints. No capability is
-  needed: the field is safe to ignore.
+- RUN gets tagged field 2, `log_waits: bool`. EXIT gets tagged field 1, `waits: Vec<Wait>`, with
+  `Wait { node, kind: ItemKind, start_us, wait_us }`, sent when RUN asked. Both are sent once, so
+  tagged fields fit (protocol.md, Compatibility), and both are safe to ignore: an older agent
+  logs nothing and sends no waits, and the client then prints no hints; an older client neither
+  asks nor reads them. No capability is needed.
 
 ### H3. Serial share
 
@@ -56,8 +58,13 @@ patterns that would remove most of that wait, with what each costs.
 - A chained read is a wait whose serial share is at least half its length: it was mostly alone on
   the link, so the build was serialized on it. A config step reading Kconfig files makes only
   those; `make -j32` reading headers makes few.
-- `--stats` reports chained reads (data and listing), their summed wait, and the serial share's
-  part of the build's time (RUN to EXIT, on the client).
+- `--stats` reports, for data and for listings, the waits, the chained ones, their summed wait
+  and their serial share (serial against overlapped), with the agent's directory requests beside
+  the listings; and the serial share's part of the build's time (RUN to EXIT, on the client).
+- Listing waits are removed by the breadth walk, not by `push_files`. When their serial share is
+  at least the data waits' and passes the floor of H4, the hint says so instead of naming
+  patterns: turn breadth on, or, with the walk on, that it reached those directories after the
+  build.
 
 ### H4. Candidates and their ranking
 
@@ -89,21 +96,25 @@ patterns that would remove most of that wait, with what each costs.
 ### H5. Output
 
 - `--stats`, two lines:
-  `chained reads: N data (S s), N listings (S s); serial wait S s, P% of S s`
+  `chained reads: data N of N waits (S s, S s serial), listings N of N (S s, S s serial; N
+  directory requests); serial wait S s, P% of S s`
   `push_files hints: "**/Kconfig*" saves ~S s for M MB; "…" …` (at most three; `none` when
-  none pays; `no waits from the agent` with an older agent).
+  none pays; the breadth advice of H3 when listings dominate). With an older agent one line:
+  `chained reads: - (no waits from the agent)`.
 - `--trace-out`, appended once the build ends, in the trace's line format with `W` and `H` in
   the direction column: `T W data|listing WAIT_MS SERIAL_MS PATH` per wait (T is the agent's start
-  time of the wait in seconds), then `0 H PATTERN SAVED_S BYTES FILES READS` per ranked candidate.
+  time of the wait in seconds), then `0 H PATTERN SAVED_S BYTES FILES WAITS FILES_READ` per ranked candidate. The trace's
+  file handle is kept from the session, so the lines go to the same file.
 
 ### H6. Where the code is
 
 - `acola-remote`: the log, in `fs.rs` beside the stall counters.
 - `acola-local`: `Tree::path_of` and `Tree::files`, the regular files of the node table with
   their sizes.
-- `acola-tools`: `hints.rs`, pure: serial shares, candidates and ranking, fed by records and a
-  file list; unit-tested with a fake log.
-- `acola`: the session keeps EXIT's waits and the build's time; `lib.rs` prints them.
+- `acola-tools`: `hints.rs`, pure: serial shares, candidates, ranking and the output lines, fed by
+  records and a file list; unit-tested with a fake log.
+- `acola`: the session asks for the waits and keeps EXIT's waits and the build's time; `lib.rs`
+  resolves the paths and writes the lines.
 
 ## Risks / Trade-offs
 
@@ -118,9 +129,13 @@ patterns that would remove most of that wait, with what each costs.
 
 - [v] Serial shares, chained reads, candidates, ranking and the glob semantics of the counts:
   acola-tools unit tests with a fake log and file list (2026-12-06).
-- [v] The agent logs a wait for a read on the link and none for a store hit: agent unit test with
-  a fake upstream (2026-12-06).
-- [v] EXIT's waits round-trip and an older decoder skips them: proto tests (2026-12-06).
+- [v] The agent logs a wait for a read on the link and none for a store hit, and counts the waits
+  past its cap: agent unit test with a fake upstream (2026-12-06).
+- [v] A functional run from the client over a WAN link (a loop reading this repository's
+  sources one after another) reported 57 chained reads, 92% of the run, and suggested
+  `crates/**` (2026-12-06).
+- [v] RUN's and EXIT's new fields round-trip and an older decoder skips them: the proto property
+  tests (2026-12-06).
 - [?] Linux `defconfig` over a WAN link without `push_files` suggests `**/Kconfig*` saving about
   200 s (219 s → 11 s measured); with it, no large suggestion remains for the config step
   (task 2.1).

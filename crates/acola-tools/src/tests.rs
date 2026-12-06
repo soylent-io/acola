@@ -720,7 +720,7 @@ mod hints {
     use std::path::PathBuf;
 
     use crate::Config;
-    use crate::hints::{Input, Report, Wait, analyse, serial_shares};
+    use crate::hints::{Context, Input, Report, Wait, analyse};
 
     const RTT: u64 = 113_000;
 
@@ -799,7 +799,9 @@ mod hints {
             wait("c", 1_000, 40),
             wait("d", 2_000, 0),
         ];
-        assert_eq!(serial_shares(&w), [75, 75, 40, 0]);
+        let r = analyse(&input(&w, &[]));
+        assert_eq!(r.serial_us, [75, 75, 40, 0]);
+        assert_eq!(r.serial_total_us, 190);
     }
 
     #[test]
@@ -819,9 +821,10 @@ mod hints {
         }
         let input = input(&waits, &tree);
         let r = analyse(&input);
-        assert_eq!(r.data.count, 100);
-        assert_eq!(r.data.wait_us, 100 * RTT);
+        assert_eq!((r.data.count, r.data.chained), (400, 100));
+        assert_eq!(r.data.chained_us, 100 * RTT);
         assert_eq!(r.listing.count, 0);
+        assert!(!r.listings_dominate);
         let first = &r.hints[0];
         assert_eq!(first.pattern, "**/Kconfig*");
         assert_eq!((first.waits, first.files_read), (100, 100));
@@ -835,6 +838,27 @@ mod hints {
             r.hints
         );
         counts_match(&input, &r);
+        let cx = Context {
+            dropped: 0,
+            dir_requests: 0,
+            walk: true,
+        };
+        let [chained, hints] = r.stats_lines(&cx);
+        assert!(
+            chained.starts_with("chained reads: data 100 of 400 waits (45.2 s, "),
+            "{chained}"
+        );
+        assert!(
+            hints.starts_with(r#"push_files hints: "**/Kconfig*" saves ~11 s for 0.4 MB"#),
+            "{hints}"
+        );
+        let trace: Vec<String> = r.trace_lines(&waits).collect();
+        assert_eq!(trace.len(), waits.len() + r.hints.len());
+        assert_eq!(trace[0], "0.000000 W data 113.000 113.000 arch/d0/Kconfig");
+        assert_eq!(
+            trace[waits.len()],
+            "0 H **/Kconfig* 11.300 402000 101 100 100"
+        );
     }
 
     #[test]
@@ -847,7 +871,7 @@ mod hints {
             .map(|(i, (p, _))| wait(p, (i as u64 / 64) * RTT, RTT))
             .collect();
         let r = analyse(&input(&waits, &tree));
-        assert_eq!(r.data.count, 0);
+        assert_eq!((r.data.count, r.data.chained), (256, 0));
         assert_eq!(r.serial_total_us, 4 * RTT);
         assert!(r.hints.is_empty(), "{:?}", r.hints);
     }
@@ -866,7 +890,7 @@ mod hints {
         let mut i = input(&waits, &tree);
         i.push_cap = 1 << 40;
         let r = analyse(&i);
-        assert_eq!(r.data.count, 30);
+        assert_eq!(r.data.chained, 30);
         // Only the stem names the small files alone.
         let p: Vec<&str> = r.hints.iter().map(|h| h.pattern.as_str()).collect();
         assert_eq!(p, ["**/small*"]);
@@ -902,8 +926,21 @@ mod hints {
             wait_us: 2_000_000,
         });
         let r = analyse(&input(&waits, &[]));
-        assert_eq!(r.listing.count, 50);
-        assert_eq!(r.data.count, 1);
+        assert_eq!((r.listing.chained, r.data.chained), (50, 1));
         assert!(r.hints.is_empty());
+        // The walk, not a pattern, removes listing waits.
+        assert!(r.listings_dominate);
+        let cx = Context {
+            dropped: 3,
+            dir_requests: 50,
+            walk: false,
+        };
+        let [chained, hints] = r.stats_lines(&cx);
+        assert!(chained.contains("50 directory requests"), "{chained}");
+        assert!(chained.ends_with("; 3 waits not logged"), "{chained}");
+        assert_eq!(
+            hints,
+            "push_files hints: listing waits dominate (5.7 s serial): turn breadth on"
+        );
     }
 }

@@ -236,6 +236,7 @@ Tagged fields:
 | Tag | Field | Encoding | Notes |
 |---|---|---|---|
 | 1 | `umask` | u32 | The client's umask, which the build runs under; absent: the agent's own. |
+| 2 | `log_waits` | bool | Log the build's waits on the link and send them in EXIT (push hints); absent: none. |
 
 ### 0x09 SIGNAL
 

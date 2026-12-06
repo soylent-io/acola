@@ -11,9 +11,9 @@ would remove that wait: today `--stats` gives only the sum of all stalls.
 
 ## What Changes
 
-- The agent logs each operation that waited on the link: its node, kind (listing or data), start
-  and wait. It sends the log at the build's end in a new tagged field of EXIT; an older client
-  skips it.
+- When RUN asks for it (with `--stats` or `--trace-out`), the agent logs each operation that
+  waited on the link: its node, kind (listing or data), start and wait. It sends the log at the
+  build's end in a new tagged field of EXIT; an older client skips it.
 - The client resolves the nodes to paths and splits each wait's time between the waits in flight
   at the same moment: a wait alone on the link is serial, one among 32 counts a 32nd. A read
   whose wait was mostly serial is a chained read.
@@ -21,9 +21,10 @@ would remove that wait: today `--stats` gives only the sum of all stalls.
   `**/Makefile*`), extensions (`**/*.mk`) and subtrees (`sys/conf/**`). It ranks them by the
   serial wait each would remove against the time its push would take on the link, counting every
   file of the tree the pattern matches, and keeps those that save more than they cost.
-- `--stats` gets two lines: the chained reads (count, wait, the serial wait's share of the
-  build's time), and up to three suggested patterns with the seconds saved and the MB pushed,
-  ready for `.acola`.
+- `--stats` gets two lines: the chained reads and listing waits (count, wait, serial against
+  overlapped, the serial wait's share of the build's time), and up to three suggested patterns
+  with the seconds saved and the MB pushed, ready for `.acola`; or, when listing waits dominate,
+  advice to keep the breadth walk on.
 - `--trace-out` gets the detail at the end: one line per wait, then the ranked candidates.
 
 ## Capabilities
@@ -41,7 +42,8 @@ None.
 - Code: `acola-proto` (EXIT's tagged field), `acola-remote` (the wait log), `acola-local` (the
   tree's paths and file index), `acola-tools` (the pure analysis: serial shares, candidates,
   ranking), `acola` (wiring, `--stats`, `--trace-out`).
-- Protocol: EXIT gains tagged field 1, `waits`; no new message, no capability. An older client
-  skips the field; an older agent sends none, and the client then prints no hints.
+- Protocol: RUN gains tagged field 2, `log_waits`, and EXIT tagged field 1, `waits`; no new
+  message, no capability. An older peer skips them; an older agent sends no waits, and the client
+  then prints no hints.
 - native-protocol D15 gets the hints line; native-protocol task 7.12 is this change's tasks.
 - Order: needs file push (native-protocol 7.9), whose patterns it suggests.

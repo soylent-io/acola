@@ -378,13 +378,24 @@ impl Tree {
     /// as listings showed it.
     pub fn files(&self) -> Vec<(PathBuf, u64)> {
         let nodes = self.nodes.read().unwrap();
+        // Each directory's path, resolved once.
+        let mut dirs: HashMap<NodeRef, Option<PathBuf>> = HashMap::new();
         nodes
             .map
-            .iter()
-            .filter_map(|(&node, n)| {
+            .values()
+            .filter_map(|n| {
                 let size = n.seen?.size;
-                let path = self.path_in(&nodes, node).ok()?;
-                Some((joined(&path), size))
+                let link = n.links.first()?;
+                let dir = dirs.entry(link.parent).or_insert_with(|| {
+                    // Nothing below a mount point has a path.
+                    let mount = nodes
+                        .map
+                        .get(&link.parent)
+                        .is_some_and(|d| d.mount.is_some());
+                    let path = self.path_in(&nodes, link.parent).ok();
+                    path.filter(|_| !mount).map(|p| joined(&p))
+                });
+                Some((dir.as_ref()?.join(OsStr::from_bytes(&link.name)), size))
             })
             .collect()
     }
@@ -404,7 +415,7 @@ impl Tree {
     pub fn display(&self, node: NodeRef) -> String {
         match self.path(node) {
             Ok(p) if p.is_empty() => ".".into(),
-            Ok(p) => String::from_utf8_lossy(&p.join(&b'/')).into_owned(),
+            Ok(p) => joined(&p).to_string_lossy().into_owned(),
             Err(_) => {
                 let nodes = self.nodes.read().unwrap();
                 let former = nodes.map.get(&node).and_then(|n| n.former.clone());

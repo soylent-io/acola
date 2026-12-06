@@ -181,22 +181,24 @@ time the build waited on the network (metadata and data), requests and misses, c
 hits, listings and files pushed ahead of the build (and how many pushed files the build read), results sent and skipped, the FUSE options the build host's kernel did not grant (a line
 only when there are some), and messages and bytes per priority class each way.
 
-Its last two lines are push hints. `chained reads` counts the reads the build waited on while
-mostly alone on the link, so that it ran them one after another, and how much of the build's time
-it spent waiting on the link. `push_files hints` names up to three patterns for `.acola`'s
-`push_files` that would remove most of that wait, with the seconds saved and the MB the push
-would send, counting every file of the tree each pattern names. For example:
+Its last two lines are push hints. `chained reads` counts the waits on the link the build made
+while mostly alone on it, so that it ran them one after another, for file contents and for
+directory listings, with how much of each was serial, and how much of the build's time it spent
+waiting on the link. `push_files hints` names up to three patterns for `.acola`'s `push_files`
+that would remove most of that wait, with the seconds saved and the MB the push would send,
+counting every file of the tree each pattern names. When listing waits weigh more, it says to
+keep the breadth walk on instead. The shape of the lines:
 
 ```
-chained reads: 1715 data (196.2 s), 0 listings (0.0 s); serial wait 205.3 s, 43% of 472.0 s
-push_files hints: "**/Kconfig*" saves ~193 s for 7.2 MB
+chained reads: data N of N waits (S s, S s serial), listings N of N (S s, S s serial; N directory requests); serial wait S s, P% of S s
+push_files hints: "**/Kconfig*" saves ~S s for M MB
 ```
 
 The estimate assumes each pushed file arrives before the build reads it.
 
 `--trace-out FILE` writes a line per message: time, direction, type, name and body length. At
 the end it adds a line per wait (`T W data|listing WAIT_MS SERIAL_MS PATH`, T the wait's start
-in seconds on the build host) and one per hint (`0 H PATTERN SAVED_S BYTES FILES WAITS`).
+in seconds on the build host) and one per hint (`0 H PATTERN SAVED_S BYTES FILES WAITS FILES_READ`).
 
 ## Limits
 

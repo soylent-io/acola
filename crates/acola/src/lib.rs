@@ -5,6 +5,7 @@ mod queue;
 mod release;
 mod session;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ use acola_link::settings;
 use acola_link::ssh::{self, Launcher};
 use acola_link::words;
 use acola_local::{Registry, Tree, tree_root};
-use acola_proto::{ItemKind, SigNum};
+use acola_proto::{ItemKind, NodeRef, SigNum};
 use acola_tools::hints;
 
 const USAGE: &str = "usage: acola [--stats] [--trace-out FILE] [-R] [--keep-setid] [--ssh CMD | --connect CMD] [--agent PATH] HOST [--] CMD [ARG...]
@@ -408,11 +409,12 @@ fn run_build(
         .unwrap_or_default();
     let host_config = settings::Config::load(&settings::config_path(home))?.host(host);
     let breadth = breadth_threads(tree_config.breadth, &host_config)?;
+    // The agent reports an invalid `push_files`; here it only means none.
     let (output_dirs, push_files) = match breadth {
         0 => (Vec::new(), None),
         _ => (
             tree_output_dirs(&root, &tree_config).unwrap_or_default(),
-            push_matcher(&tree_config),
+            tree_config.push_files().ok().flatten(),
         ),
     };
     let env = std::env::vars_os()
@@ -421,7 +423,10 @@ fn run_build(
                 .is_some_and(|k| launcher.send_env.iter().any(|p| ssh::pattern_matches(p, k)))
         })
         .collect();
-    let trace_file = trace.as_ref().map(std::fs::File::create).transpose()?;
+    let trace = trace.map(std::fs::File::create).transpose()?;
+    // The hints go to the end of the trace, after the session.
+    let trace_end = trace.as_ref().map(std::fs::File::try_clone).transpose()?;
+    let log_waits = stats || trace.is_some();
     let remote = words::command(
         reach.agent(),
         if read_only {
@@ -439,12 +444,15 @@ fn run_build(
         argv: argv.to_vec(),
         env,
         umask,
-        trace: trace_file,
+        trace,
         read_only,
         keep_setid,
         breadth,
         output_dirs,
-        push_files,
+        push_files: push_files
+            .clone()
+            .map(|m| -> acola_local::breadth::Matcher { Arc::new(move |p: &Path| m.matches(p)) }),
+        log_waits,
     };
     let outcome = session::run(
         params,
@@ -474,24 +482,28 @@ fn run_build(
     if let session::End::Lost(why) = &outcome.end {
         let _ = writeln!(err, "acola: connection lost: {why}");
     }
-    let hints = (stats || trace.is_some())
-        .then(|| {
-            let pushed = (breadth > 0)
-                .then(|| tree_config.push_files().ok().flatten())
-                .flatten();
-            push_hints(&outcome, &tree, pushed.as_ref())
-        })
-        .flatten();
-    if let (Some(path), Some(h)) = (&trace, &hints) {
-        trace_hints(path, h);
+    let hints = if log_waits {
+        push_hints(&outcome, &tree, push_files.as_ref())
+    } else {
+        None
+    };
+    if let (Some(f), Some((waits, r))) = (trace_end, &hints) {
+        let mut f = std::io::BufWriter::new(f);
+        for l in r.trace_lines(waits) {
+            let _ = writeln!(f, "{l}");
+        }
+        let _ = f.flush();
     }
     if stats {
         let mut lines = stats_lines(&outcome, &launcher);
-        lines.extend(hint_lines(
-            hints.as_ref().map(|(_, r)| r),
-            &outcome,
-            breadth == 0,
-        ));
+        match &hints {
+            Some((_, r)) => lines.extend(r.stats_lines(&hints::Context {
+                dropped: outcome.stat("waits_dropped"),
+                dir_requests: outcome.stat("dir_requests"),
+                walk: breadth > 0,
+            })),
+            None => lines.push(hints::NO_WAITS.into()),
+        }
         let mut e = std::io::stderr().lock();
         let _ = writeln!(e, "acola stats:");
         for l in lines {
@@ -499,13 +511,6 @@ fn run_build(
         }
     }
     Ok(outcome.code())
-}
-
-/// The walk's matcher for `.acola`'s `push_files`; none for an invalid one, which the agent
-/// reports.
-fn push_matcher(config: &acola_tools::Config) -> Option<acola_local::breadth::Matcher> {
-    let m = config.push_files().ok()??;
-    Some(Arc::new(move |p: &Path| m.matches(p)))
 }
 
 /// The breadth walk's threads: none when `.acola` or the host's entry says `breadth = false`,
@@ -541,12 +546,17 @@ fn push_hints(
     tree: &Tree,
     pushed: Option<&acola_tools::PushFiles>,
 ) -> Option<(Vec<hints::Wait>, hints::Report)> {
+    // A file read in pieces waits once per piece: each node is resolved once.
+    let mut paths: HashMap<NodeRef, Option<PathBuf>> = HashMap::new();
     let waits: Vec<hints::Wait> = o
         .waits
         .as_ref()?
         .iter()
         .map(|w| hints::Wait {
-            path: tree.path_of(w.node),
+            path: paths
+                .entry(w.node)
+                .or_insert_with(|| tree.path_of(w.node))
+                .clone(),
             data: w.kind == ItemKind::Data,
             start_us: w.start_us,
             wait_us: w.wait_us,
@@ -565,98 +575,9 @@ fn push_hints(
     Some((waits, report))
 }
 
-/// Hints shown in `--stats`; `--trace-out` has them all.
-const STATS_HINTS: usize = 3;
-
-/// The `--stats` lines of push hints (H5). `partial`: the walk was off, so the node table holds
-/// only what the build listed.
-fn hint_lines(r: Option<&hints::Report>, o: &session::Outcome, partial: bool) -> Vec<String> {
-    let Some(r) = r else {
-        return vec!["chained reads: - (the agent logs no waits)".into()];
-    };
-    let s = |us: u64| us as f64 / 1e6;
-    let wall = o.elapsed.as_micros().max(1) as f64 / 1e6;
-    let dropped = o
-        .stats
-        .iter()
-        .find(|(n, _)| n == "waits_dropped")
-        .map_or(0, |&(_, v)| v);
-    let mut chained = format!(
-        "chained reads: {} data ({:.1} s), {} listings ({:.1} s); serial wait {:.1} s, {:.0}% of {wall:.1} s",
-        r.data.count,
-        s(r.data.wait_us),
-        r.listing.count,
-        s(r.listing.wait_us),
-        s(r.serial_total_us),
-        100.0 * s(r.serial_total_us) / wall,
-    );
-    if dropped > 0 {
-        chained += &format!("; {dropped} waits not logged");
-    }
-    let mut hints: Vec<String> = r
-        .hints
-        .iter()
-        .take(STATS_HINTS)
-        .map(|h| {
-            format!(
-                "\"{}\" saves ~{:.0} s for {:.1} MB",
-                h.pattern,
-                s(h.saved_us),
-                h.bytes as f64 / 1e6
-            )
-        })
-        .collect();
-    if hints.is_empty() {
-        hints.push("none".into());
-    }
-    let mut line = format!("push_files hints: {}", hints.join("; "));
-    if partial && !r.hints.is_empty() {
-        line += " (walk off: sizes of unlisted files not counted)";
-    }
-    vec![chained, line]
-}
-
-/// Appends the waits and the hints to the `--trace-out` file (H5).
-fn trace_hints(path: &str, (waits, r): &(Vec<hints::Wait>, hints::Report)) {
-    let Ok(f) = std::fs::OpenOptions::new().append(true).open(path) else {
-        return;
-    };
-    let mut f = std::io::BufWriter::new(f);
-    for (w, serial) in waits.iter().zip(&r.serial_us) {
-        let _ = writeln!(
-            f,
-            "{:.6} W {} {:.3} {:.3} {}",
-            w.start_us as f64 / 1e6,
-            if w.data { "data" } else { "listing" },
-            w.wait_us as f64 / 1e3,
-            *serial as f64 / 1e3,
-            w.path
-                .as_deref()
-                .map_or("?".into(), |p| p.display().to_string()),
-        );
-    }
-    for h in &r.hints {
-        let _ = writeln!(
-            f,
-            "0 H {} {:.3} {} {} {}",
-            h.pattern,
-            h.saved_us as f64 / 1e6,
-            h.bytes,
-            h.files,
-            h.waits
-        );
-    }
-    let _ = f.flush();
-}
-
 /// `--stats` (D15), for stderr after the build's output.
 fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
-    let stat = |name: &str| {
-        o.stats
-            .iter()
-            .find(|(n, _)| n == name)
-            .map_or(0, |&(_, v)| v)
-    };
+    let stat = |name: &str| o.stat(name);
     let ms = |ns: u64| ns as f64 / 1e6;
     let transport = launcher.transport();
     let cipher = launcher.cipher().unwrap_or_else(|| "-".into());

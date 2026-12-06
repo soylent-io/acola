@@ -62,6 +62,8 @@ pub struct Params {
     pub output_dirs: Vec<PathBuf>,
     /// The files whose contents the walk pushes (D12, source 6).
     pub push_files: Option<breadth::Matcher>,
+    /// The agent logs the build's waits on the link and sends them (push hints).
+    pub log_waits: bool,
 }
 
 /// How the build ended.
@@ -118,6 +120,14 @@ struct Counts {
 }
 
 impl Outcome {
+    /// The agent's counter `name`; 0 when it sent none.
+    pub fn stat(&self, name: &str) -> u64 {
+        self.stats
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or(0, |&(_, v)| v)
+    }
+
     /// acola's exit status (D13, D21): 255 for a lost connection, 70 when results failed to
     /// apply or the build's output could not be written, else the build's status, 128 + N for
     /// signal N; 255 for a status outside 0–255 or none.
@@ -265,7 +275,6 @@ struct Exited {
     end: End,
     stats: Vec<(String, u64)>,
     waits: Option<Vec<Wait>>,
-    at: Instant,
 }
 
 struct State {
@@ -576,6 +585,7 @@ fn run_with(
         cwd,
         env,
         umask: Some(p.umask),
+        log_waits: p.log_waits.then_some(true),
     }));
     if let Some(w) = &mut walk {
         w.start(to_agent, waiting, p.breadth)?;
@@ -602,11 +612,11 @@ fn run_with(
             .0;
     }
     // A second signal makes it "interrupted twice", below.
+    let elapsed = started.elapsed();
     let Exited {
         mut end,
         stats,
         waits,
-        at,
     } = g.exit.take().unwrap_or_else(|| Exited {
         end: End::Lost(
             link.error()
@@ -614,9 +624,7 @@ fn run_with(
         ),
         stats: Vec::new(),
         waits: None,
-        at: Instant::now(),
     });
-    let elapsed = at.saturating_duration_since(started);
     drop(g);
     // Every listing the build could use has been asked for.
     let breadth = walk.as_mut().map(Breadth::stop);
@@ -778,8 +786,7 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
                     signal: e.signal,
                 },
                 stats,
-                waits: e.waits.clone(),
-                at: Instant::now(),
+                waits: e.waits,
             });
             s.cv.notify_all();
         }
@@ -1084,6 +1091,7 @@ mod tests {
             breadth: 0,
             output_dirs: Vec::new(),
             push_files: None,
+            log_waits: false,
         }
     }
 

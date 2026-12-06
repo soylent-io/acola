@@ -211,6 +211,7 @@ fn run_carries_the_umask_when_set() {
             cwd: NodeRef(1),
             env: vec![],
             umask,
+            log_waits: None,
         })
     };
     let body = |m: &LocalMsg| {

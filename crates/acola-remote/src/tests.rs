@@ -337,6 +337,7 @@ fn concurrent_reads_of_one_small_file_send_one_request() {
 #[test]
 fn waits_on_the_link_are_logged_and_store_hits_are_not() {
     let t = setup();
+    t.fs.log_waits(2);
     listed(
         &t,
         &[(b"a.h", 10, Kind::File, 5), (b"b.h", 11, Kind::File, 5)],
@@ -351,8 +352,15 @@ fn waits_on_the_link_are_logged_and_store_hits_are_not() {
     let req = req_of(&t.up.take(), "READ");
     data(&t, req, 10, 0, true, b"hello");
     assert_eq!(now(&rx).unwrap(), b"hello");
-    // From the store: answered in the same turn, not logged.
+    // From the store: answered at once, not logged.
     assert_eq!(now(&read(a)).unwrap(), b"hello");
+    // The log is full (2): the next wait is counted, not logged.
+    let b = ino(&t, ROOT, "b.h");
+    let rx = read(b);
+    let req = req_of(&t.up.take(), "READ");
+    data(&t, req, 11, 0, true, b"world");
+    now(&rx).unwrap();
+    assert_eq!(t.fs.stats().waits_dropped, 1);
     let waits = t.fs.take_waits();
     let got: Vec<(NodeRef, ItemKind)> = waits.iter().map(|w| (w.node, w.kind)).collect();
     assert_eq!(
@@ -363,15 +371,6 @@ fn waits_on_the_link_are_logged_and_store_hits_are_not() {
         ]
     );
     assert!(waits[0].start_us <= waits[1].start_us);
-    // A full log counts the waits it drops.
-    t.fs.set_wait_cap(0);
-    let b = ino(&t, ROOT, "b.h");
-    let rx = read(b);
-    let req = req_of(&t.up.take(), "READ");
-    data(&t, req, 11, 0, true, b"world");
-    now(&rx).unwrap();
-    assert!(t.fs.take_waits().is_empty());
-    assert_eq!(t.fs.stats().waits_dropped, 1);
 }
 
 #[test]

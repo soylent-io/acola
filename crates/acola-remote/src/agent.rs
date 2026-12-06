@@ -69,6 +69,7 @@ struct RunCmd {
     cwd: NodeRef,
     env: Vec<(OsString, OsString)>,
     umask: Option<u32>,
+    log_waits: bool,
 }
 
 #[derive(Default)]
@@ -216,6 +217,7 @@ fn frame(h: &Handle, s: &Shared, opts: &Options, ty: u8, body: &[u8]) -> Result<
                     })
                     .collect(),
                 umask: r.umask,
+                log_waits: r.log_waits == Some(true),
             });
         }
         LocalMsg::Signal(sig) => {
@@ -247,6 +249,10 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     }
     let fs = s.fs.get().unwrap().clone();
     let run = s.run.lock().unwrap().take().unwrap();
+    let log_waits = run.log_waits;
+    if log_waits {
+        fs.log_waits(crate::fs::WAIT_LOG_MAX);
+    }
     // The working directory, once the listings on its way have arrived (D2).
     let cwd = OnceLock::new();
     let found = s.wait(h, Duration::from_secs(60), || {
@@ -404,7 +410,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
             }))
             .collect(),
         cache: None,
-        waits: Some(fs.take_waits()),
+        waits: log_waits.then(|| fs.take_waits()),
     })));
     s.wait(h, Duration::from_secs(600), || s.bye.load(Ordering::SeqCst));
     Ok(())
