@@ -7,7 +7,8 @@
 # current directory's tree on a build host. Dependency caches live in CACHE on the build host
 # (default DIR/cache). With -n, only fetches and checks the sources.
 # Optional fields: `output_dirs` lists paths for `output_dirs` in `.acola`; `output_rules` adds
-# rules written there as they are (`{ marker = '*.csproj', dir = 'bin' }`); `src` names a checkout
+# rules written there as they are (`{ marker = '*.csproj', dir = 'bin' }`); `push_files` lists
+# patterns for `push_files` in `.acola` (`**/Kconfig*`); `src` names a checkout
 # shared by several rows (default: the row's name),
 # `shallow = "true"` fetches only the pinned commit. `tarball` and `sha256` take a release
 # tarball instead of git; each run moves the previous tree to DIR/old and extracts it afresh.
@@ -51,13 +52,17 @@ field() {
 	' "$corpus"
 }
 
-# config LIST RULES: writes the tree's .acola, which keeps LIST (paths, space-separated) and RULES
-# (TOML inline tables) on the build host; nothing when both are empty.
+# config LIST RULES PUSH: writes the tree's .acola, which keeps LIST (paths, space-separated) and
+# RULES (TOML inline tables) on the build host and pushes the contents of files matching PUSH
+# (patterns, space-separated) ahead of the build; nothing when all are empty.
 config() {
-	[ -n "$1$2" ] || return 0
+	[ -n "$1$2$3" ] || return 0
 	set -f # split, never glob
-	# shellcheck disable=SC2086 # plain relative paths
-	printf 'output_dirs = [%s%s]\n' "${1:+$(printf "'%s', " $1)}" "$2" >"$src/.acola"
+	# shellcheck disable=SC2086 # plain relative paths and patterns without spaces
+	{
+		[ -z "$1$2" ] || printf 'output_dirs = [%s%s]\n' "${1:+$(printf "'%s', " $1)}" "$2"
+		[ -z "$3" ] || printf 'push_files = [%s]\n' "$(printf "'%s', " $3)"
+	} >"$src/.acola"
 	set +f
 }
 
@@ -118,6 +123,7 @@ for n in "${names[@]}"; do
 	# .acola: a remote build keeps these paths on the build host's disk. Written before the
 	# warm-up and again after each clean, which removes it.
 	output_dirs=$(field "$n" output_dirs) output_rules=$(field "$n" output_rules)
+	push_files=$(field "$n" push_files)
 	warm=$(field "$n" warm)
 	if [ -n "$warm" ] && [ ! -e "$src.warm" ]; then
 		# Cleaned first too, so a failed earlier run leaves nothing behind for the warm-up.
@@ -125,7 +131,7 @@ for n in "${names[@]}"; do
 			echo "$n - clean"
 			continue
 		}
-		config "$output_dirs" "$output_rules"
+		config "$output_dirs" "$output_rules" "$push_files"
 		run "$warm" >"$log.warm" 2>&1 || {
 			echo "$n - warm"
 			continue
@@ -136,7 +142,7 @@ for n in "${names[@]}"; do
 		echo "$n - clean"
 		continue
 	}
-	config "$output_dirs" "$output_rules"
+	config "$output_dirs" "$output_rules" "$push_files"
 	start=$EPOCHREALTIME
 	run "$(field "$n" build)" >"$log.build" 2>&1
 	rc=$?
