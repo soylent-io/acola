@@ -87,7 +87,8 @@ switch it with `breadth` in `.acola` and `config.toml` and leave the walk as it 
 
 The walk also pushes the contents of the files `push_files` in `.acola` names, after their
 listing (the file-push change, archived as `2026-12-06-file-push`); the corpus names
-`**/Kconfig*`. Cold start as above, push on, commit c80b7c7 (seconds), against the walk alone:
+`**/Kconfig*`. Cold start as above, push on, commit 5c98cb0 (built as c80b7c7, before its rebase
+onto main), in seconds, against the walk alone:
 
 | | config | make | total |
 |---|---:|---:|---:|
@@ -104,7 +105,7 @@ listing (the file-push change, archived as `2026-12-06-file-push`); the corpus n
 - What is left of `defconfig` is make (234 s), which the push does not touch. Its remaining waits
   are data reads (998 s of stall summed over make's parallel jobs, 8,265 reads); those are for
   trace replay (item 2 below) and the C include scanner (task 7.6).
-- The push-off rows at c80b7c7 and the smoke suite with the push on are being run again (an
+- The push-off rows and the smoke suite with the push on are being run again (an
   earlier push-off run kept the previous row's `.acola`); the FreeBSD rows come later. Until then
   the walk-only rows above, from 29051a0, are the comparison.
 

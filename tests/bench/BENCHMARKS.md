@@ -96,9 +96,9 @@ Over the WAN, two pushes ahead of the build shorten the config step, measured co
 |---|---|---|---|
 | Neither push | 29051a0 | 440 + 234 | — |
 | Directory listings (metadata breadth) | 29051a0 | 209 + 234 | 212 |
-| Listings and `push_files = ["**/Kconfig*"]` (file push) | c80b7c7 | 11 + 234 | 12 |
+| Listings and `push_files = ["**/Kconfig*"]` (file push) | 5c98cb0 | 11 + 234 | 12 |
 
-The push-off rows at c80b7c7 and the FreeBSD rows with `push_files` are still to run.
+The push-off rows and the FreeBSD rows with `push_files` are still to run.
 
 More jobs than CPUs do not hide the WAN's waits: `allmodconfig` over the WAN with `make -j64`
 and acola PoC @ cab9733 took 402 + 1635 = 2037.0 s, against 416 + 1637 at
