@@ -154,27 +154,25 @@ the link back to the client. What each writes, from a Local build's tree on the 
 | Jellyfin | `bin/` and `obj/` beside each `.csproj` (41 of 43 projects build; `bin/` holds a copy of every dependency) | 82 | 5.6 GiB |
 
 1. apache-rat failed `maven-settings` with 4 unapproved files in its `target/`: `.plxarc`,
-   `checkstyle-cachefile`, `checkstyle-result.xml` and `spotless-index` (native acola; the sshfs
-   prototype's run also counted 4). A local build passes. `.git` and `.gitignore`
-   (`**/target/**`) are visible on the build host, so the cause is not yet known. Over the WAN,
-   with acola PoC @ 3bcc827, the check passes.
+   `checkstyle-cachefile`, `checkstyle-result.xml` and `spotless-index`. A local build passes.
+   `.git` and `.gitignore` (`**/target/**`) are visible on the build host, so the cause is not
+   known.
 2. clang could not open headers in the tree over sshfs ("Operation not permitted", e.g.
    `sys/vm/uma_align_mask.h`, `sys/sys/_task.h`) under the 32-job build, after 20.4 s. The first
    attempt failed earlier, in `make.py`'s bmake bootstrap, because the prototype ran builds with
    SIGINT ignored (fixed in e3f25a3).
 3. bmake stopped in the `libraries` stage of `buildworld` after 502.8 s. The next run overwrote
    the log before the error line was read, so the cause is not known.
-4. The median of 3 runs on 2026-12-05, one column after the other in each round, with acola PoC at
-   1a17134: Local 18.3–18.5 s, LAN reverse sshfs 19.6–19.9 s, LAN acola PoC 18.4–18.6 s. Single
-   runs on 2026-12-04 took 21.7 s, 19.7 s and 23.8 s.
+4. The median of 3 runs on 2026-12-05, one column after the other in each round: Local
+   18.3–18.5 s, LAN reverse sshfs 19.6–19.9 s. Single runs on 2026-12-04 took 21.7 s and 19.7 s.
 5. The clean step now stops .NET's build servers (MSBuild nodes and the compiler server), which
    earlier runs found still running from the previous build. LAN: the median of 3 runs on
    2026-12-05, one column after the other in each round: Local 28.2–31.0 s, LAN reverse sshfs
-   39.8–44.0 s, LAN acola PoC 41.6–42.7 s, of which dotnet itself reported 31.1–31.8 s. WAN: one
+   39.8–44.0 s. WAN: one
    run with acola PoC @ 3bcc827, of which dotnet reported 108.6 s; single runs with earlier
    builds took 473.0 s (Mac client @ 7cbc3a2, agent @ 1a17134; dotnet 102.9 s) and 1163.0 s
    (8f64023; dotnet 118.1 s). With warm build servers, Local took 9.1–9.8 s, LAN reverse sshfs
-   39.8 s, and acola PoC 42.1 s over the LAN and 427.0 s over the WAN.
+   39.8 s, and acola PoC 427.0 s over the WAN.
 6. The first run took 6.0 s: hereby skipped its type-check steps (`build-tsc` and the others,
    13 s in the other runs). A second run, the one shown, did not skip them.
 7. apache-rat counted the tree's `.acola` as an unapproved file; the corpus now excludes it
