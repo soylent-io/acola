@@ -79,24 +79,19 @@ why some of them are faster than Local.
 | JUnit 5 (v5.14.5) | Gradle, `--parallel` | warm download | — | 123.3 s | 141.1 s (+14%) | — | ✅ 124.7 s (+1%) | ✅ 123.9 s (+0%) | 287.0 s (+133%) | 270.0 s (+119%) |
 | Jellyfin (v12.4) | .NET SDK 11 | warm download | — | 29.0 s⁵ | 41.3 s (+42%)⁵ | — | ✅ 30.2 s (+4%) | ✅ 29.2 s (+1%) | 493.0 s (+1600%)⁵ | 60.0 s (+107%) |
 | **Kernel/world** |  |  |  |  |  |  |  |  |  |  |
-| Linux (v7.3.7) | `defconfig` | — | — | 105.2 s | 169.8 s (+61%) | — | ✅ 116.1 s (+10%) | ✅ 118.0 s (+12%) | 630.0 s (+499%) | 250.0 s (+138%) |
-| Linux (v7.3.7) | `allmodconfig` | — | — | 1299.5 s | 2094.6 s (+61%) | — | ✅ 1436.3 s (+11%) | ✅ 1452.4 s (+12%) | 2053.0 s (+58%) | 1615.0 s (+24%) |
+| Linux (v7.3.7) | `defconfig` | — | — | 105.2 s | 169.8 s (+61%)<br>9 + 161 | — | ✅ 116.1 s (+10%)<br>6 + 110 | ✅ 118.0 s (+12%)<br>7 + 111 | 630.0 s (+499%)<br>398 + 232 | 250.0 s (+138%)<br>15 + 235 |
+| Linux (v7.3.7) | `allmodconfig` | — | — | 1299.5 s | 2094.6 s (+61%)<br>8 + 2086 | — | ✅ 1436.3 s (+11%)<br>6 + 1431 | ✅ 1452.4 s (+12%)<br>7 + 1446 | 2053.0 s (+58%)<br>416 + 1637 | 1615.0 s (+24%)<br>13 + 1603 |
 | FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `kernel-toolchain` through `make.py`, objdir `obj-GENERIC` | — | — | 354.6 s | 365.6 s (+3%) | — | ✅ 357.6 s (+1%) | ✅ 358.9 s (+1%) | 545.0 s (+54%) | 454.0 s (+28%) |
 | FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildkernel` GENERIC through `make.py`, objdir `obj-GENERIC` | — | — | 96.6 s | ❌ failed² | — | ✅ 104.3 s (+8%) | ✅ 106.8 s (+11%) | 637.0 s (+559%) | 190.0 s (+97%) |
 | FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildworld` through `make.py`, objdir `obj-world` | — | — | 1419.5 s | ❌ failed³ | — | ✅ 1441.0 s (+2%) | ✅ 1447.6 s (+2%) | 2011.0 s (+42%) | 1783.0 s (+26%) |
 
-The Linux rows split into the config step (`make O=$obj defconfig` or `allmodconfig`, which
-first builds kconfig's `conf`) and `make -j32`, as config + make in seconds, each rounded:
-
-| Linux (v7.3.7) | Local | LAN reverse sshfs | WAN acola PoC |
-|---|---|---|---|
-| `defconfig` | not recorded | 9 + 161 | 398 + 232 |
-| `allmodconfig` | not recorded | 8 + 2086 | 416 + 1637 |
-
-The splits come from file times in each run's output directory on the builder: the config step
-ends at `include/config/auto.conf`'s mtime, and the run starts when the clean step moved the
-previous output directory aside (to the second). Local's output directories were not kept, so
-its split is not known without a new run.
+Under each Linux time is its split into the config step (`make O=$obj defconfig` or
+`allmodconfig`, which first builds kconfig's `conf`) and `make -j32`, as config + make in
+seconds, each rounded. The splits come from file times in each run's output directory on the
+builder: the config step ends at `include/config/auto.conf`'s mtime, and the run starts when the
+clean step moved the previous output directory aside (to the second), or its total counted back
+from the last file it wrote. Local's output directories were not kept, so its split is not known
+without a new run.
 
 Over the WAN, two pushes ahead of the build shorten the config step, measured cold after
 `acola --forget` (config + make in seconds; details in [linux-wan.md](linux-wan.md)):
