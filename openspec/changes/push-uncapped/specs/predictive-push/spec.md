@@ -20,5 +20,5 @@ build host's store bound limits what is kept.
 #### Scenario: Patterns naming more than 64 MiB
 - **WHEN** `push_files` names 72 MB of files of at most 256 KiB and half the build host's content
   store holds 72 MB
-- **THEN** the walk pushes all of them, and the build waits on the network for none it reads
-  after their push
+- **THEN** the walk pushes every one the build has not read first, and the build waits on the
+  network for none it reads after its push

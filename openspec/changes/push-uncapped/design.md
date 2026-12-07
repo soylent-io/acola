@@ -40,8 +40,8 @@ of task 7.1; telling the client the agent's store bound.
 - Alternatives: a larger cap, or one in `.acola`. Each is a number the user would tune per tree
   and host by reading `--stats`; the store bound already follows the host.
 - The flood risk of a broad pattern is accepted. Pushes run in C4, below the build's reads and
-  the listings, and wait for room in C4 before each file, so a broad pattern delays no request;
-  it costs link time and the agent's drops. `--stats` shows both: files and bytes pushed, and
+  the listings, and wait for room in C4 before each file, so a broad pattern delays a request by
+  at most the C4 bytes in flight (under 256 KiB); it costs link time and the agent's drops. `--stats` shows both: files and bytes pushed, and
   pushed files stored, dropped, read and never read (F4 of file push), so a pattern that pushes
   much it never reads shows as low precision.
 

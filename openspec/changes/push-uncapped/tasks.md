@@ -12,4 +12,4 @@ a WAN link.
 ## 2. Gate
 
 - [ ] 2.1 FreeBSD kernel-toolchain and buildkernel cold over a WAN link with `--stats` and the presets of tests/bench/linux-wan.md's whole-corpus section: waits on files a preset names fewer than 10% of the 1,947 (kernel-toolchain) and 174 (buildkernel) of fe633f9's rows, pushed files dropped counted; record total, serial wait and hints in tests/bench/linux-wan.md
-- [ ] 2.2 Linux `defconfig` cold over a WAN link with `--stats` and `push_files = ["**/Kconfig*", "include/**", "arch/x86/**"]`: total and serial wait against the `**/Kconfig*` row; record in tests/bench/linux-wan.md
+- [ ] 2.2 Linux `defconfig` cold over a WAN link with `--stats` and `push_files = ["**/Kconfig*", "include/**", "arch/x86/**"]`: serial wait below the `**/Kconfig*` row's, pushed files dropped none; record total and serial wait in tests/bench/linux-wan.md
