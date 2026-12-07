@@ -668,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn files_are_queued_past_64_mib() {
+    fn files_are_queued_with_no_byte_bound() {
         let (root, mut q) = queue();
         let n = (128 << 20) / FILE_MAX;
         let names: Vec<String> = (0..n).map(|i| format!("f{i}")).collect();
