@@ -137,6 +137,99 @@ would save and the MB it would push:
 - buildkernel reused kernel-toolchain's objdir without `--forget`. It made 241 directory
   requests (20.0 s serial): 9,731 listings pushed, 9,629 of them whole before asked.
 
+### The whole corpus, with presets
+
+All rows again at de51453, cold after `acola --forget` (buildkernel reuses kernel-toolchain's
+tree), with `push_files` presets: `**/Kconfig*` for Linux. For FreeBSD the presets are the
+patterns the hints above named: `contrib/bmake/**`, `contrib/llvm-project/llvm/include/**`,
+`…/llvm/lib/Transforms/**`, `…/llvm/lib/CodeGen/**`, `**/X86*`, `**/module*`, `sys/sys/**`,
+`**/net*` and `**/*.mk`. Totals are in BENCHMARKS.md's WAN acola push-hints column. Serial
+wait and hints in seconds:
+
+| Row | total | serial wait | chained data waits | top hints (s saved, MB pushed) |
+|---|---:|---:|---|---|
+| acola PoC | 29 | 6.6 | 52 of 52 | none over the 1 s floor |
+| curl | 75 | 53.9 | 393 of 1,334 | `docs/**` 39, 3.4; `**/*.h` 8, 1.2 |
+| git, Meson | 55 | 49.8 | 289 of 1,437 | `**/*.adoc` 18, 5.6; `**/*.h` 5, 1.5 |
+| git, tarball | 43 | 38.4 | 240 of 1,392 | `**/*.adoc` 18, 5.6; `**/*.c` 9, 10.7 |
+| Protocol Buffers | 65 | 29.7 | 157 of 768 | `src/google/protobuf/compiler/**` 15, 4.5 |
+| Nushell | 334 | 271.1 | 2,173 of 2,653 | `**/nu*` 201, 16.3; `**/test*` 26, 1.0 |
+| Prometheus | 149 | 95.7 | 818 of 818 | `**/*.go` 83, 11.6 |
+| pydantic-core | 88 | 14.8 | 130 of 130 | `**/*.rs` 14, 1.2 |
+| TypeScript, npm | 35 | 29.3 | 107 of 526 | `src/lib/**` 12, 0.6 |
+| TypeScript, Bun | 24 | 19.9 | 108 of 534 | `src/lib/**` 11, 0.6 |
+| Apache Maven | 221 | 195.8 | 1,624 of 1,768 | `**/src*` 177, 9.3 |
+| JUnit 5 | 251 | 170.8 | 1,384 of 2,192 | `**/*.java` 108, 7.3; `**/*.txt` 18, 0.1; `**/junit*` 15, 0.3 |
+| Jellyfin | 59 | 37.5 | 198 of 2,603 | `**/*.json` 19, 1.2 |
+| Linux `defconfig` | 261 | 229.3 | 989 of 8,265 | `include/**` 100, 44.3; `arch/x86/**` 31, 12.4; `**/Makefile*` 14, 3.2 |
+| Linux `allmodconfig` | 1,660 | 1,349.8 | 1,498 of 52,467 | `include/**` 191, 44.3; `**/Makefile*` 56, 3.3; `arch/x86/**` 38, 12.4 |
+| FreeBSD kernel-toolchain | 411 | 192.5 | 1,022 of 4,647 | none: see below |
+| FreeBSD buildkernel | 188 | 176.7 | 196 of 8,471 | none: see below |
+
+FreeBSD `buildworld` lost the client's connection twice and is still to run.
+
+What the diagnostics show, each with what removing it would save:
+
+1. **The FreeBSD presets name more than the push carries.**
+   - The walk pushes at most 64 MiB of files per session. The presets name about 72 MB in their
+     five subtrees alone.
+   - kernel-toolchain pushed 7,920 files (67.0 MB), of which the build read 1,881. buildkernel
+     pushed 7,963 (67.1 MB) and read 2,442.
+   - In kernel-toolchain, 1,947 waits (109.5 s serial) were on files a preset names that the cap
+     left out, such as LLVM's `include/llvm/Support` headers, one round trip each. In
+     buildkernel there were 174 such waits (4.8 s).
+   - The hints count every file `push_files` names as pushed already, and the room they rank
+     against is the cap less what the presets name, which is none. So both rows say `none`,
+     while the serial wait is 192 s and 177 s.
+   - Presets within the cap, for the files read, would save about 110 s in kernel-toolchain.
+   - `--stats` could say when `push_files` names more than the cap, and the hints could count
+     named files left unpushed.
+2. **buildkernel still asks for listings.**
+   - It made 116 directory requests, all in its first minute, 12.7 s serial and all chained.
+   - The `make.py` bootstrap asks for `tools/build`, `share/mk`, `sys/conf` and `sys/sys` before
+     the walk reaches them; 9,754 of 9,787 listings were whole before asked.
+   - A walk that starts with what the last run asked for first, or the metadata cache (M2),
+     would save the 12.7 s.
+   - buildkernel's first 30 s hold 28.4 s of serial wait: the bootstrap reads its files one
+     after another.
+3. **buildkernel pushes the same files again.**
+   - With no `--forget` the agent already holds kernel-toolchain's pushed files, but the client
+     sends all 7,963 again: 15.2 MB on the wire, about 5 s of the link.
+   - The 159 s of buildkernel's serial wait that no preset covers is spread over 8,297 waits all
+     over `sys/` (`sys/contrib/dev` 15 s, `sys/contrib/openzfs` 9 s, then 6 s and less per
+     directory). No pattern within the cap removes it; trace replay (task 7.3) or M2 would.
+4. **Linux's remaining hints just fit the cap.**
+   - `include/**` and `arch/x86/**` with the Kconfig files make 63.9 MB, against the cap of
+     67.1 MB.
+   - They would save about 130 s of `defconfig`'s 261 s and about 230 s of `allmodconfig`'s
+     1,660 s.
+   - `**/Makefile*` (14 s and 56 s) would go over the cap.
+5. **Source trees are read one file at a time.** One pattern covers most of each row's serial
+   wait, and each one fits the cap:
+   - Nushell: `**/nu*`, the crates' sources, 201 s of 271 s. Nushell gained nothing over
+     26.12.0 (334 s against 312 s).
+   - Maven: `**/src*`, 177 s of 196 s.
+   - JUnit 5: `**/*.java`, 108 s of 171 s.
+   - Prometheus: `**/*.go`, 83 s of 96 s; every data wait was chained.
+   - curl: `docs/**`, 39 s of 54 s; the man pages are generated one file at a time.
+   - Smaller gains: Jellyfin `**/*.json` 19 s, protobuf 15 s, pydantic-core `**/*.rs` 14 s,
+     TypeScript `src/lib/**` 12 s.
+   - These are per-language source sets: the case for predictive push (task 7.6) or trace
+     replay (7.3) without `.acola`.
+6. **git with Meson ran warm.**
+   - The WAN acola 26.12.0 run's `git describe --dirty` refreshed `.git/index` on the builder and
+     wrote it back to the client.
+   - With the builder's stat fields in the index, this run read 1,413 files instead of 4,946 and
+     took 55 s against 511 s.
+   - That confirms the index as the cause of git's slow setup over the WAN.
+   - It also makes the row depend on which side last wrote the index, so the corpus should
+     restore a client-written index before each run.
+7. **Smaller items.**
+   - TypeScript took 35 s with npm and 24 s with Bun, against 22 s and 19 s with 26.12.0; most of
+     the difference is serial wait. One run each, unexplained.
+   - TypeScript with Bun made 28 directory requests (0.3 s serial) and Jellyfin 5 (0.2 s),
+     despite the walk.
+
 ## What would shorten it
 
 These are in native-protocol's design and tasks, and none needs a kernel change:
