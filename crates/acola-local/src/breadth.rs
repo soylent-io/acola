@@ -36,8 +36,6 @@ const PAUSE: Duration = Duration::from_millis(5);
 const ROOM_WAIT: Duration = Duration::from_millis(50);
 /// Largest file pushed: one DATA message.
 pub const FILE_MAX: u64 = CHUNK as u64;
-/// Contents pushed before the walk pushes no more files.
-pub const FILE_CAP: u64 = 64 << 20;
 
 /// Whether a path relative to the tree root is named by the tree's `push_files`.
 pub type Matcher = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
@@ -88,7 +86,7 @@ struct Known {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Item {
     Dir(NodeRef),
-    File(NodeRef, u64),
+    File(NodeRef),
 }
 
 /// A file named by a pattern.
@@ -120,12 +118,10 @@ struct Queue {
     /// Directories being listed or files being pushed.
     active: usize,
     stats: Stats,
-    /// With patterns: the files to push, the state of each file named and the bytes queued so
-    /// far.
+    /// With patterns: the files to push and the state of each file named.
     matcher: Option<Matcher>,
-    files: VecDeque<(NodeRef, u64)>,
+    files: VecDeque<NodeRef>,
     named: HashMap<NodeRef, File>,
-    queued_bytes: u64,
 }
 
 impl Queue {
@@ -147,7 +143,6 @@ impl Queue {
             matcher,
             files: VecDeque::new(),
             named: HashMap::new(),
-            queued_bytes: 0,
         };
         q.mark(workdir).workdir = true;
         for d in output_dirs {
@@ -277,7 +272,7 @@ impl Queue {
     }
 
     /// Queues the files of `dir`'s listing that the patterns name and that are not empty, at
-    /// most [`FILE_MAX`] bytes and within [`FILE_CAP`]: each file once, none the build has read.
+    /// most [`FILE_MAX`] bytes: each file once, none the build has read.
     fn files_of(&mut self, dir: NodeRef, entries: &[Entry<'_>]) -> bool {
         let Some(m) = &self.matcher else {
             return false;
@@ -297,14 +292,12 @@ impl Queue {
                 || size == 0
                 || size > FILE_MAX
                 || self.named.contains_key(&node)
-                || self.queued_bytes + size > FILE_CAP
             {
                 continue;
             }
             if place.all || m(&path.join(OsStr::from_bytes(e.name))) {
                 self.named.insert(node, File::Queued);
-                self.files.push_back((node, size));
-                self.queued_bytes += size;
+                self.files.push_back(node);
                 queued = true;
             }
         }
@@ -314,15 +307,13 @@ impl Queue {
     /// The next item: a file queued while `files` (C4 has room), else a directory to list. It
     /// counts as done from now on.
     fn next(&mut self, files: bool) -> Option<Item> {
-        while files && let Some((node, size)) = self.files.pop_front() {
+        while files && let Some(node) = self.files.pop_front() {
             let state = self.named.get_mut(&node).expect("queued");
             if *state == File::Queued {
                 *state = File::Done;
                 self.active += 1;
-                return Some(Item::File(node, size));
+                return Some(Item::File(node));
             }
-            // Read by the build: its bytes leave the cap.
-            self.queued_bytes -= size;
         }
         loop {
             let dir = [
@@ -390,7 +381,7 @@ impl Walk {
             let pushed = match item {
                 _ if !ready => Err(io::ErrorKind::Interrupted.into()),
                 Item::Dir(dir) => push_dir(&self.tree, out, dir).map(|()| 0),
-                Item::File(file, _) => push_file(&self.tree, out, file),
+                Item::File(file) => push_file(&self.tree, out, file),
             };
             let mut q = lock(&self.q);
             q.active -= 1;
@@ -400,9 +391,7 @@ impl Walk {
                     q.stats.files += 1;
                     q.stats.file_bytes += bytes;
                 }
-                // Its bytes leave the cap.
-                (Item::File(_, size), Err(_)) => q.queued_bytes -= size,
-                (Item::Dir(_), Err(_)) => {}
+                (_, Err(_)) => {}
             }
             if q.active == 0 {
                 self.cv.notify_all();
@@ -635,7 +624,7 @@ mod tests {
 
     use super::*;
 
-    fn file(name: &'static str, node: u64, size: u64) -> Entry<'static> {
+    fn file(name: &str, node: u64, size: u64) -> Entry<'_> {
         Entry {
             name: name.as_bytes(),
             node: NodeRef(node),
@@ -659,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn files_are_queued_once_within_the_size_and_the_cap() {
+    fn files_are_queued_once_within_the_size() {
         let (root, mut q) = queue();
         let mut dir = file("d", 7, 1);
         dir.attr.kind = Kind::Dir;
@@ -674,13 +663,22 @@ mod tests {
         assert_eq!(q.next(false), None);
         // Listed again: nothing new.
         assert!(!q.files_of(root, &files));
-        assert_eq!(q.next(true), Some(Item::File(NodeRef(2), FILE_MAX)));
-        // Up to the cap, counting what was queued.
-        let half = FILE_CAP / 2;
-        q.queued_bytes = FILE_CAP - half;
-        assert!(q.files_of(root, &[file("b", 5, 1), file("c", 6, half)]));
-        assert_eq!(q.next(true), Some(Item::File(NodeRef(5), 1)));
+        assert_eq!(q.next(true), Some(Item::File(NodeRef(2))));
         assert_eq!(q.next(true), None);
+    }
+
+    #[test]
+    fn files_are_queued_past_64_mib() {
+        let (root, mut q) = queue();
+        let n = (128 << 20) / FILE_MAX;
+        let names: Vec<String> = (0..n).map(|i| format!("f{i}")).collect();
+        let files: Vec<_> = names
+            .iter()
+            .zip(2..)
+            .map(|(name, node)| file(name, node, FILE_MAX))
+            .collect();
+        assert!(q.files_of(root, &files));
+        assert_eq!(std::iter::from_fn(|| q.next(true)).count() as u64, n);
     }
 
     #[test]
@@ -689,6 +687,5 @@ mod tests {
         assert!(q.files_of(root, &[file("a", 2, 1)]));
         q.named.insert(NodeRef(2), File::Done);
         assert_eq!(q.next(true), None);
-        assert_eq!(q.queued_bytes, 0);
     }
 }

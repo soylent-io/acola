@@ -31,9 +31,8 @@ pub struct Input<'a> {
     pub rate: Option<f64>,
     /// The build's time.
     pub wall_us: u64,
-    /// Largest file the walk pushes, and the bytes it pushes in a session at most.
+    /// Largest file the walk pushes.
     pub file_max: u64,
-    pub push_cap: u64,
 }
 
 /// The waits of one kind: all, their serial share, and the chained ones.
@@ -292,8 +291,6 @@ struct Costs<'a> {
     sums: Vec<Cost>,
     extensions: HashMap<&'a str, Cost>,
     subtrees: HashMap<&'a str, Cost>,
-    /// The bytes `push_files` pushes already.
-    named_bytes: u64,
     /// The files counted, in byte order, and their components and components' extensions, so
     /// that [`exact`] scans only the files a pattern can name.
     files: Vec<(&'a str, u64)>,
@@ -306,14 +303,12 @@ impl<'a> Costs<'a> {
         let mut names = Vec::new();
         let mut extensions: HashMap<&str, Cost> = HashMap::new();
         let mut subtrees: HashMap<&str, Cost> = HashMap::new();
-        let mut named_bytes = 0;
         let mut counted = Vec::new();
         for &(path, size) in files {
             if !pushable(size, file_max) {
                 continue;
             }
             if named.path(path) {
-                named_bytes += size;
                 continue;
             }
             counted.push((path, size));
@@ -354,7 +349,6 @@ impl<'a> Costs<'a> {
             sums,
             extensions,
             subtrees,
-            named_bytes,
             files: counted,
             components,
             by_extension,
@@ -401,12 +395,11 @@ impl<'a> Costs<'a> {
 
 /// What a candidate would push with the walk's rules (a matching directory names every file
 /// below it), leaving out files pushed already, and the files; none for a pattern globset
-/// refuses. Stops once over `room`: the cost then still is no more than the whole.
+/// refuses.
 fn exact<'a>(
     c: Candidate<'_>,
     costs: &Costs<'a>,
     chosen: &HashSet<&'a str>,
-    room: u64,
 ) -> Option<(Cost, Vec<&'a str>)> {
     let p = PushFiles::of(&c.pattern()).ok()?;
     let mut by = Named::new(Some(&p));
@@ -417,9 +410,6 @@ fn exact<'a>(
         if by.path(path) && !chosen.contains(path) {
             cost.add(size);
             pushes.push(path);
-            if cost.bytes > room {
-                break;
-            }
         }
     }
     Some((cost, pushes))
@@ -507,8 +497,7 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
             .sum()
     };
     let mut taken = vec![false; reads.len()];
-    // Room left under the walk's cap, and the files and bytes the hints ranked so far push.
-    let mut room = input.push_cap.saturating_sub(costs.named_bytes);
+    // The files and bytes the hints ranked so far push.
     let mut chosen: HashSet<&str> = HashSet::new();
     let mut chosen_bytes = 0u64;
     struct Priced<'a> {
@@ -523,7 +512,6 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
         /// Counted since the last hint was ranked: the files it pushes.
         counted: Option<Vec<&'a str>>,
     }
-    // A cost never rises as hints are ranked, so one over the room now never fits.
     let mut priced: Vec<Priced<'_>> = by_candidate
         .into_iter()
         .map(|(c, covers)| Priced {
@@ -534,7 +522,6 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
             at: 0,
             counted: None,
         })
-        .filter(|p| p.cost.bytes <= room)
         .collect();
     let mut out = Vec::new();
     while out.len() < MAX_HINTS {
@@ -542,20 +529,17 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
         // tie, the first candidate in order.
         let best = priced
             .iter()
-            .map(|p| {
-                let bytes = p.cost.bytes.saturating_sub(chosen_bytes - p.at);
-                (p.saved as f64 - cost_us(bytes), bytes)
-            })
+            .map(|p| p.saved as f64 - cost_us(p.cost.bytes.saturating_sub(chosen_bytes - p.at)))
             .enumerate()
-            .filter(|&(_, (net, bytes))| net >= floor && bytes <= room)
-            .reduce(|a, b| if b.1.0 > a.1.0 { b } else { a });
+            .filter(|&(_, net)| net >= floor)
+            .reduce(|a, b| if b.1 > a.1 { b } else { a });
         let Some((best, _)) = best else {
             break;
         };
         let p = &mut priced[best];
         let Some(pushes) = p.counted.take() else {
             // Count it as the walk would, then rank again.
-            match exact(p.c, &costs, &chosen, room) {
+            match exact(p.c, &costs, &chosen) {
                 Some((cost, pushes)) => (p.cost, p.counted) = (cost, Some(pushes)),
                 None => p.cost.bytes = u64::MAX,
             }
@@ -572,7 +556,6 @@ fn hints(input: &Input<'_>, serial_us: &[u64], floor: f64) -> Vec<Hint> {
             waits: carried().map(|&i| reads[i].1.waits).sum(),
             files_read: carried().count() as u64,
         });
-        room -= p.cost.bytes;
         chosen_bytes += p.cost.bytes;
         chosen.extend(pushes);
         for &i in &fresh {

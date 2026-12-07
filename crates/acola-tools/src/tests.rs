@@ -754,7 +754,6 @@ mod hints {
             rate: Some(6e6),
             wall_us: 60_000_000,
             file_max: 256 << 10,
-            push_cap: 64 << 20,
         }
     }
 
@@ -805,9 +804,9 @@ mod hints {
     }
 
     #[test]
-    fn a_hint_that_fits_once_another_pushes_its_overlap_is_found() {
-        // lib/** (50 MB) goes first; `**/*.mk` (40.2 MB, 30 MB of it under lib/) no longer fits
-        // the 17 MB left by its estimate, but adds only 10.2 MB (mk/ and z.mk) once counted again.
+    fn a_hint_is_counted_again_without_what_another_pushes() {
+        // lib/** (50 MB) goes first; `**/*.mk` (40.2 MB by its estimate, 30 MB of it under lib/)
+        // adds only 10.2 MB (mk/ and z.mk) once counted again.
         let mut all: Vec<(String, u64)> = Vec::new();
         all.extend((0..150).map(|i| (format!("lib/m{i}.mk"), 200_000)));
         all.extend((0..50).map(|i| (format!("mk/m{i}.mk"), 200_000)));
@@ -821,7 +820,7 @@ mod hints {
         reads.push("z.mk".into());
         let waits = chain(&reads, 0);
         let mut i = input(&waits, &tree);
-        (i.rate, i.push_cap, i.wall_us) = (Some(10e6), 67_100_000, 120_000_000);
+        (i.rate, i.wall_us) = (Some(10e6), 120_000_000);
         let r = analyse(&i);
         let p: Vec<&str> = r.hints.iter().map(|h| h.pattern.as_str()).collect();
         assert_eq!(p, ["lib/**", "**/*.mk"]);
@@ -918,7 +917,7 @@ mod hints {
     #[test]
     fn a_pattern_that_costs_more_than_it_saves_is_skipped() {
         // 30 chained reads (3.4 s) of small files whose directory and extension also hold
-        // 2,000 files of 200 KB: 400 MB is over the cap, 26 s at 6 MB/s even under it.
+        // 2,000 files of 200 KB: 400 MB, 67 s at 6 MB/s.
         let mut all: Vec<(String, u64)> = (0..30)
             .map(|i| (format!("gen/small.{i}.dat"), 100))
             .collect();
@@ -926,8 +925,7 @@ mod hints {
         let tree = files(&all);
         let reads: Vec<String> = (0..30).map(|i| format!("gen/small.{i}.dat")).collect();
         let waits = chain(&reads, 0);
-        let mut i = input(&waits, &tree);
-        i.push_cap = 1 << 40;
+        let i = input(&waits, &tree);
         let r = analyse(&i);
         assert_eq!(r.data.chained, 30);
         // Only the stem names the small files alone.
@@ -989,20 +987,17 @@ mod hints {
     }
 
     #[test]
-    fn a_hint_fits_in_the_room_push_files_leaves() {
+    fn hints_follow_push_files_of_any_size() {
         let (mut all, kconfig) = linux(50);
-        all.extend((0..300).map(|i| (format!("blobs/b{i}"), 200_000)));
+        all.extend((0..400).map(|i| (format!("blobs/b{i}"), 200_000)));
         let tree = files(&all);
         let waits = chain(&kconfig, 0);
         let c = Config::parse(r#"push_files = ["blobs"]"#).unwrap();
         let pushed = c.push_files().unwrap().unwrap();
         let mut i = input(&waits, &tree);
         i.pushed = Some(&pushed);
-        // blobs/ takes 60 MB of the cap: 402 KB still fit, 4.1 MB would not.
-        i.push_cap = 60_500_000;
+        // blobs/ names 80 MB, and the Kconfig files still fit.
         assert_eq!(analyse(&i).hints[0].pattern, "**/Kconfig*");
-        i.push_cap = 60_300_000;
-        assert!(analyse(&i).hints.is_empty());
     }
 
     #[test]

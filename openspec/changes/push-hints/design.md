@@ -88,8 +88,9 @@ patterns that would remove most of that wait, with what each costs.
   already by `push_files` or by a hint ranked above it. Over the time
   the link takes to send them, at its measured rate to the agent (1 MB/s when it has none): the
   push shares the link with the build's own reads, below them.
-- A candidate whose bytes exceed the room under the push cap (64 MiB less what `push_files` and
-  the hints ranked above it push) is skipped: the walk would stop part way.
+- No candidate is skipped for its bytes alone: the client has no push cap (change
+  `push-uncapped`), and the agent's store bound is unknown to it. A costly one loses on its push
+  time, and its MB stay in the hint.
 - Ranking is greedy: the candidate with the highest saving minus cost wins; the reads its
   compiled pattern matches leave the others' savings, and the others are counted again without
   the files it pushes; repeat. Until a candidate is counted again its cost may have fallen by up
@@ -103,7 +104,7 @@ patterns that would remove most of that wait, with what each costs.
   be ranked first is counted again with the compiled pattern and the directory rule, and ranked
   again with that cost; a test checks each hint against the matcher. That count matches only
   the files the pattern can name, found through indexes built once (each path component, each
-  component's extension, the paths in byte order for a subtree), and stops once over the room.
+  component's extension, the paths in byte order for a subtree).
   A candidate's saving is summed again only after a hint is ranked. Paths that are not UTF-8
   are left out of both.
 - With the breadth walk off the node table holds only the directories the build listed: costs are

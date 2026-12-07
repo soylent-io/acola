@@ -575,7 +575,6 @@ fn push_hints(
         rate: o.rate,
         wall_us: o.elapsed.as_micros() as u64,
         file_max: acola_local::breadth::FILE_MAX,
-        push_cap: acola_local::breadth::FILE_CAP,
     });
     Some((waits, report))
 }
