@@ -124,13 +124,14 @@ for n in "${names[@]}"; do
 	# The clean step, with a fresh $obj: the previous one is moved aside, to $obj.old.<time>.
 	clean=$(field "$n" clean)
 	clean="${clean:-true}"' && { [ ! -e "$obj" ] || mv "$obj" "$obj.old.$(date +%s)"; }'
-	# .acola: a remote build keeps these paths on the build host's disk. Written before the
-	# warm-up and again after each clean, which removes it.
+	# .acola: a remote build keeps these paths on the build host's disk. Written before each clean,
+	# so a stale one the agent rejects cannot fail it, and again after, as the clean may remove it.
 	output_dirs=$(field "$n" output_dirs) output_rules=$(field "$n" output_rules)
 	push_files=$(field "$n" push_files)
 	warm=$(field "$n" warm)
 	if [ -n "$warm" ] && [ ! -e "$src.warm" ]; then
 		# Cleaned first too, so a failed earlier run leaves nothing behind for the warm-up.
+		config "$output_dirs" "$output_rules" "$push_files"
 		run "$clean" >"$log.clean" 2>&1 || {
 			echo "$n - clean"
 			continue
@@ -142,6 +143,7 @@ for n in "${names[@]}"; do
 		}
 		touch "$src.warm"
 	fi
+	config "$output_dirs" "$output_rules" "$push_files"
 	run "$clean" >"$log.clean" 2>&1 || {
 		echo "$n - clean"
 		continue
