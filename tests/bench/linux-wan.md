@@ -114,6 +114,29 @@ for the pushed ones. The data stall is summed over the build's parallel reads.
   are data reads; those are for trace replay (item 2 below) and the C include scanner (task 7.6).
 - The smoke suite passes with this client and agent (23 checks). The FreeBSD rows come later.
 
+## Push hints (native-protocol 7.12)
+
+`--stats` now names the waits the build made one after another and the `push_files` patterns
+that would remove them (the push-hints change). Cold start as above, commit de51453, `--stats`
+and `--trace-out`, in seconds; hints are the trace's `H` lines, ranked, with the seconds each
+would save and the MB it would push:
+
+| | config | make | total | serial wait | hints |
+|---|---:|---:|---:|---:|---|
+| `defconfig`, push off | 240.8 | 270.2 | 511 | 477.0 | `**/Kconfig*` 225 s, 7.2 MB; `include/**` 117 s, 44.3 MB; `arch/x86/**` 35 s, 12.4 MB; `**/Makefile*` 15 s, 3.2 MB |
+| `defconfig`, push on | 19.1 | 234.9 | 254 | 220.5 | `include/**` 98 s, 44.3 MB; `arch/x86/**` 30 s, 12.4 MB; `**/Makefile*` 14 s, 3.2 MB |
+| FreeBSD kernel-toolchain, no `push_files` | — | — | 532 | 336.7 | `contrib/bmake/**` 112 s, 3.3 MB; `contrib/llvm-project/llvm/include/**` 72 s, 22.1 MB; `…/llvm/lib/Transforms/**` 27 s, 12.3 MB; `…/llvm/lib/CodeGen/**` 21 s, 10.0 MB; `**/X86*` 12 s, 6.8 MB; `**/*.mk` 6 s, 0.7 MB |
+| FreeBSD buildkernel, no `push_files` | — | — | 218 | 207.9 | `**/module*` 21 s, 14.8 MB; `sys/sys/**` 14 s, 3.1 MB; `**/net*` 12 s, 35.2 MB; then six under 8 s |
+
+- `defconfig` push off: `**/Kconfig*` comes first, at 225 s against the 222 s the push saved
+  in the config step (240.8 → 19.1 s; 219 → 11 s in the run above). It names the 1,945 files
+  file push sends, 1,715 of them read.
+- `defconfig` push on: no Kconfig hint is left. The waits that start in the config step's
+  19.1 s hold 12.7 s of serial wait, 0.3 s of it under `include/` and 1.0 s under `arch/x86/`;
+  the hints left are make's.
+- buildkernel reused kernel-toolchain's objdir without `--forget`. It made 241 directory
+  requests (20.0 s serial): 9,731 listings pushed, 9,629 of them whole before asked.
+
 ## What would shorten it
 
 These are in native-protocol's design and tasks, and none needs a kernel change:

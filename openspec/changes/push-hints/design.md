@@ -158,7 +158,9 @@ patterns that would remove most of that wait, with what each costs.
   (2026-12-06).
 - [v] RUN's and EXIT's new fields round-trip and an older decoder skips them: the proto property
   tests (2026-12-06).
-- [?] Linux `defconfig` over a WAN link without `push_files` suggests `**/Kconfig*` saving about
-  200 s (219 s → 11 s measured); with it, no large suggestion remains for the config step
-  (task 2.1).
-- [?] FreeBSD kernel-toolchain and buildkernel without `push_files`: what they suggest (task 2.2).
+- [v] Linux `defconfig` cold over a WAN link without `push_files` suggests `**/Kconfig*` first,
+  saving 225 s against 222 s measured in the config step; with it, no Kconfig hint is left and
+  the config step holds 12.7 s of serial wait in all (tests/bench/linux-wan.md, 2026-12-07).
+- [v] FreeBSD kernel-toolchain without `push_files` suggests `contrib/bmake/**` (112 s) and
+  LLVM subtrees; buildkernel `**/module*` (21 s) and smaller ones (tests/bench/linux-wan.md,
+  2026-12-07).

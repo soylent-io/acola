@@ -12,5 +12,5 @@ link.
 
 ## 2. Gate
 
-- [ ] 2.1 Linux `defconfig` cold over a WAN link with `--stats`, without and with `push_files`: without, `**/Kconfig*` is the first hint and its estimate is within 25% of the measured gain of file push (219 s → 11 s); with, no hint saves more than 10 s of the config step; recorded in tests/bench/linux-wan.md
-- [ ] 2.2 FreeBSD kernel-toolchain and buildkernel cold over a WAN link without `push_files`: record the hints in tests/bench/linux-wan.md and in native-protocol task 7.11's notes
+- [x] 2.1 Linux `defconfig` cold over a WAN link with `--stats`, without and with `push_files`: without, `**/Kconfig*` is the first hint and its estimate is within 25% of the measured gain of file push (219 s → 11 s); with, no hint saves more than 10 s of the config step; recorded in tests/bench/linux-wan.md
+- [x] 2.2 FreeBSD kernel-toolchain and buildkernel cold over a WAN link without `push_files`: record the hints in tests/bench/linux-wan.md and in native-protocol task 7.11's notes
