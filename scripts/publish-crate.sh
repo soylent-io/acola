@@ -2,8 +2,8 @@
 # Usage: publish-crate.sh OWNER (-a | CRATE...)
 # First publish of crates to crates.io (docs/releasing.md), from a clean checkout of the release tag
 # after `cargo login` with a token that may publish and change crate settings. -a takes every
-# publishable workspace crate not yet on crates.io, in dependency order. For each crate: publishes it unless this version is
-# already up, adds OWNER (a GitHub user or github:soylent-io:<team>), and enables trusted publishing
+# publishable workspace crate, in dependency order. For each crate: publishes it unless this
+# version is already up, adds OWNER (a GitHub user or github:soylent-io:<team>), and enables trusted publishing
 # from release.yml. Each step is skipped when already done, so a rerun resumes.
 set -eu
 cd "$(dirname "$0")/.."
@@ -26,12 +26,7 @@ if [ "$1" = -a ]; then
             | if $ready == [] then error("dependency cycle") else order($done + [$ready[].name]) end
           end;
       order([])[]')
-  set --
-  for c in $all; do
-    curl -fsS -A "$ua" -o /dev/null "$api/crates/$c" 2>/dev/null || set -- "$@" "$c"
-  done
-  [ $# -gt 0 ] || { echo "every workspace crate is on crates.io"; exit 0; }
-  echo "not yet on crates.io: $*"
+  set -- $all
 fi
 
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "publish-crate.sh: the tree is not clean" >&2; exit 1; }

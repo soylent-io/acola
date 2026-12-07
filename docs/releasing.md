@@ -27,7 +27,7 @@ crate is published from the maintainer's machine, with `scripts/publish-crate.sh
 
    `<owner>` is a second owner for every crate, so that losing one account does not orphan them:
    a GitHub user, or `github:soylent-io:<team>` for a team (the team's organisation must grant
-   crates.io access). `-a` takes every publishable workspace crate not yet on crates.io, in
+   crates.io access). `-a` takes every publishable workspace crate, in
    dependency order (`acola-proto`, `acola-link`, `acola-local`, `acola-tools`, `acola-remote`,
    `acola`, `cargo-acola`); naming crates instead takes those. For each crate the script runs
    `cargo publish --dry-run`, asks before publishing, adds the owner and enables trusted
