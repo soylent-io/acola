@@ -249,12 +249,29 @@ for Linux (69.6 MB, over it). In seconds:
 - FreeBSD's narrower presets fit the old cap, so these rows show the presets' gain (kernel-toolchain
   120 s, buildkernel 39 s against no `push_files`), not the cap's removal. Waits on files a preset
   names fell to 13 in kernel-toolchain, against 1,947 under the cap with the nine patterns.
-- The 1 or 2 files dropped a row are not the store bound, which is far above 17–70 MB: the agent
-  also drops a push that arrives after the build read the file on demand, or for a file the build
-  rewrote, and these counts fit that race.
 - Hints now rank without a room: FreeBSD offers `contrib/llvm-project/llvm/**` (~183 s for
   119.7 MB) and `sys/**` (~148 s for 340.6 MB) instead of `none`; Linux has only
   `drivers/gpu/drm/i915/**` (16 s), `scripts/**` (6 s) and `tools/include/**` (3 s) left.
+- These rows dropped 2, 2 and 1 pushed files, far below the store bound. Three runs with an
+  agent that printed each drop dropped none, so the push line now names each drop's reason.
+
+Again at 3f2e4cc, whose push line names the reasons, with the FreeBSD preset plus
+`contrib/llvm-project/llvm/include/**` (39.7 MB) and the same Linux preset, cold under the
+corpus's new path, on 2026-12-08:
+
+| Row | total | serial wait | pushed | dropped | read | top hint |
+|---|---:|---:|---:|---|---:|---|
+| Linux `defconfig` | 136 (10 + 125) | 103.4 | 16,089 files, 69.7 MB | 0 | 5,466 | `drivers/gpu/drm/i915/**` 16 s, 12.2 MB |
+| FreeBSD kernel-toolchain | 386 | 158.3 | 10,814 files, 39.7 MB | 1 (read first) | 2,895 | `contrib/llvm-project/llvm/**` 126 s, 97.6 MB |
+| FreeBSD buildkernel | 164 | 154.2 | 10,808 files, 39.6 MB | 0 | 1,357 | `sys/**` 144 s, 340.6 MB |
+
+- Linux: 69.7 MB pushed, all of it stored; serial wait 103.4 s against 220.5 s with
+  `**/Kconfig*` alone, and `defconfig` 136 s against 254 s.
+- FreeBSD: LLVM's headers take kernel-toolchain from 412 to 386 s and its serial wait from 218.0
+  to 158.3 s; buildkernel 179 → 164 s. Against no `push_files` (532 s, 218 s) the presets save
+  146 s and 54 s.
+- The one drop was a file the build read on demand before its push arrived: the agent already
+  held it, so the drop cost nothing. The earlier drops' counts fit the same race.
 
 ## What would shorten it
 

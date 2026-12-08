@@ -64,6 +64,9 @@ of task 7.1; telling the client the agent's store bound.
   file; written or copied up by the build; another version or not the whole file; already in
   the store (read on demand first); no room in half the store. `--stats` names the reasons
   that occurred after `dropped`, so any run that drops a file says why.
+- With the reasons, the gate's rows at 3f2e4cc dropped one file in three runs, one the build
+  read on demand before its push arrived [v] (2026-12-08). Such a drop costs nothing: the agent
+  holds the file already. The gate counts it as a pass; any other reason is a failure.
 - Agent counters travel by name, so a client and an agent of different versions still agree:
   an older agent sends no reasons and the line shows the bare count.
 
@@ -82,8 +85,11 @@ of task 7.1; telling the client the agent's store bound.
   and the FreeBSD corpus commit's git tree, 2026-12-08):
   - FreeBSD `**/Makefile*`, `**/*.mk`, `contrib/bmake/**`, `sys/sys/**`: 8,649 files, 17.6 MB,
     under the old cap, so the FreeBSD rows cannot show its removal. The whole-corpus presets name
-    108.3 MB in 10,866 files.
+    108.3 MB in 10,866 files. With `contrib/llvm-project/llvm/include/**`, added later, the walk
+    pushed 39.7 MB in 10,814 files.
   - Linux `**/Kconfig*`, `include/**`, `**/Makefile*`, `arch/**/include/**`: 16,091 files,
     69.7 MB (66.5 MiB), 2.6 MB over the old cap.
-- [?] FreeBSD kernel-toolchain and buildkernel with their presets: the presets' gain (task 2.1).
-- [?] Linux `defconfig` with its presets pushes past 64 MiB and drops nothing (task 2.2).
+- [v] FreeBSD kernel-toolchain and buildkernel with their presets: 386 s and 164 s against 532 s
+  and 218 s without `push_files`; one drop, read first (task 2.1, 3f2e4cc, 2026-12-08).
+- [v] Linux `defconfig` with its presets pushes 69.7 MB, past 64 MiB, and drops nothing; serial
+  wait 103.4 s against 220.5 s (task 2.2, 3f2e4cc, 2026-12-08).
