@@ -159,7 +159,8 @@ build over a WAN link waits on the network as little as possible.
 - ✅ **Pattern push** (D12, 7.9): `push_files` in `.acola` names files a build reads one after
   another, such as `**/Kconfig*`; the walk pushes their contents after their listings, and the
   build reads them from the build host's memory. Over a WAN link Linux's config step takes 11 s
-  against 219 s with listings alone.
+  against 219 s with listings alone. There is no size cap: with `include/**` and
+  `arch/**/include/**` too (69.7 MB), `defconfig` takes 136 s against 254 s.
 - ⏳ **Incremental builds**: a tree keeps its mount path and persistent output directories (done),
   an encrypted metadata cache and its kept outputs (M2) on the host between sessions, identified
   by a local id, not its path.
