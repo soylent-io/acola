@@ -273,6 +273,51 @@ corpus's new path, on 2026-12-08:
 - The one drop was a file the build read on demand before its push arrived: the agent already
   held it, so the drop cost nothing. The earlier drops' counts fit the same race.
 
+## Push everything (`push_files = "**/*"`)
+
+Every corpus row over the WAN with `push_files = "**/*"`, client and agent 3f2e4cc, `--stats`
+on, each row cold (buildkernel reuses kernel-toolchain's tree). The agent's store was the
+default 4 GiB, so pushes could take up to 2 GiB. Totals are in BENCHMARKS.md's WAN acola push-all
+column. Pushed is what the client sent; read is how many pushed files the build read, and reads
+on demand are what it still asked for over the link:
+
+| Row | total | pushed | MB | dropped | read | never read | reads on demand | serial wait |
+|---|---:|---:|---:|---|---:|---:|---:|---:|
+| acola PoC | 27 | 271 | 1.3 | 1 read first | 51 | 219 | 4 | 0.3 |
+| curl | 26 | 4,640 | 19.9 | 0 | 1,326 | 3,314 | 10 | 0.6 |
+| git, Meson | 17 | 4,887 | 32.6 | 0 | 4,845 | 42 | 126 | 10.4 |
+| git, tarball | 11 | 4,787 | 32.2 | 0 | 1,257 | 3,530 | 87 | 4.8 |
+| Protocol Buffers | 59 | 3,520 | 35.7 | 0 | 732 | 2,788 | 18 | 1.0 |
+| Nushell | 132 | 2,590 | 17.8 | 1 read first | 2,572 | 17 | 84 | 6.9 |
+| Prometheus | 66 | 1,716 | 17.0 | 1 read first | 1,698 | 17 | 180 | 10.3 |
+| pydantic-core | 74 | 292 | 3.4 | 0 | 131 | 161 | 0 | 0.0 |
+| TypeScript, npm | 21 | 70,275 | 164.5 | 0 | 403 | 69,804 | 75 | 2.1 |
+| TypeScript, Bun | 19 | 47,973 | 134.8 | 1 read first | 397 | 47,406 | 86 | 2.6 |
+| Apache Maven | 27 | 2,251 | 9.5 | 0 | 1,760 | 491 | 14 | 1.2 |
+| JUnit 5 | 125 | 2,200 | 9.0 | 1 read first | 990 | 1,209 | 18 | 1.6 |
+| Jellyfin | 31 | 2,655 | 15.5 | 0 | 2,581 | 74 | 25 | 0.8 |
+| Linux `defconfig` | 256 (141 + 114) | 94,467 | 1,064.7 | 1 read first | 8,739 | 85,727 | 1,243 | 144.1 |
+| Linux `allmodconfig` | 1,532 (101 + 1,431) | 94,721 | 1,065.8 | 1 read first | 50,864 | 43,856 | 2,079 | 152.1 |
+| FreeBSD kernel-toolchain | 380 | 112,219 | 962.2 | 0 | 4,901 | 107,318 | 1,472 | 60.7 |
+| FreeBSD buildkernel | 145 | 99,594 | 881.0 | 5 read first | 7,303 | 92,150 | 3,146 | 118.7 |
+| FreeBSD buildworld | 1,515 | 111,893 | 963.1 | 2 read first | 39,228 | 72,663 | 2,720 | 137.2 |
+
+- No row ran out of store room: every drop was a file the build read before its push arrived
+  (`read first`); none was `no room`. The largest pushes, about 1.06 GB for Linux and 0.96 GB for
+  FreeBSD, stayed under the 2 GiB the store allows.
+- TypeScript with npm (68 files), with Bun (169) and FreeBSD buildkernel (136) pushed files the
+  agent neither stored nor dropped: the build ended while they were still on the way.
+- Pushing everything removes most reads on demand in the smaller rows: curl, protobuf, Maven,
+  JUnit 5 and Jellyfin wait 1.6 s or less serially and run within 1–15% of Local; Nushell waits
+  6.9 s.
+- Linux `defconfig`'s config step takes 141 s, against 10 s with the four patterns of
+  push-uncapped. Its Kconfig reads still waited one round trip each, 1,080 waits for 129 s of
+  serial wait: the push sends 1 GB in the walk's order, and the files the config step reads
+  next are not ahead of the rest. `allmodconfig`'s config step takes 101 s for the same reason.
+  make then finds what it reads pushed (114 s against 125 s).
+- FreeBSD buildkernel still waits 118.7 s serially, 7.8 s of it on 82 directory requests at
+  its start, before the walk reaches them.
+
 ## What would shorten it
 
 These are in native-protocol's design and tasks, and none needs a kernel change:
