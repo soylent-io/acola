@@ -155,14 +155,14 @@ build = "cd native && CARGO_TARGET_DIR=$c/target/acola cargo build --release --w
 
 # Kernels. Linux is the release tarball, checked against kernel.org's signed sha256sums.asc.
 [linux]
-push_files = "**/Kconfig*"
+push_files = "**/Kconfig* include/** **/Makefile* arch/**/include/**"
 tarball = "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.7.tar.xz"
 sha256 = "c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d"
 build = "make O=$obj defconfig && make O=$obj -j$jobs"
 
 # The same tarball, every module: its own tree.
 [linux-modules]
-push_files = "**/Kconfig*"
+push_files = "**/Kconfig* include/** **/Makefile* arch/**/include/**"
 tarball = "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.7.tar.xz"
 sha256 = "c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d"
 build = "make O=$obj allmodconfig && make O=$obj -j$jobs"
@@ -172,7 +172,7 @@ build = "make O=$obj allmodconfig && make O=$obj -j$jobs"
 # another, so the kernel does not need the userland. buildworld and kernel-toolchain start with an
 # empty objdir (the previous one is moved aside); buildkernel's WITH_CLEAN empties its kernel's.
 [freebsd-world]
-push_files = "**/Makefile* **/*.mk"
+push_files = "**/Makefile* **/*.mk contrib/bmake/** sys/sys/** contrib/llvm-project/llvm/include/**"
 repo = "https://github.com/freebsd/freebsd-src"
 src = "freebsd"
 commit = "b82b4c2fab4706848e07557550f89b90970274cd"
@@ -181,7 +181,7 @@ clean = "git clean -fdxq && { [ ! -e $obj-world ] || mv $obj-world $obj-world.ol
 build = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
 
 [freebsd-kernel-toolchain]
-push_files = "**/Makefile* **/*.mk"
+push_files = "**/Makefile* **/*.mk contrib/bmake/** sys/sys/** contrib/llvm-project/llvm/include/**"
 repo = "https://github.com/freebsd/freebsd-src"
 src = "freebsd"
 commit = "b82b4c2fab4706848e07557550f89b90970274cd"
@@ -190,7 +190,7 @@ clean = "git clean -fdxq && { [ ! -e $obj-GENERIC ] || mv $obj-GENERIC $obj-GENE
 build = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
 
 [freebsd-kernel]
-push_files = "**/Makefile* **/*.mk"
+push_files = "**/Makefile* **/*.mk contrib/bmake/** sys/sys/** contrib/llvm-project/llvm/include/**"
 repo = "https://github.com/freebsd/freebsd-src"
 src = "freebsd"
 commit = "b82b4c2fab4706848e07557550f89b90970274cd"
