@@ -1542,6 +1542,13 @@ fn pushes_that_do_not_fit_are_dropped() {
 }
 
 #[test]
+fn every_drop_reason_has_its_own_counter() {
+    for (i, why) in Dropped::ALL.iter().enumerate() {
+        assert_eq!(*why as usize, i, "{why:?}");
+    }
+}
+
+#[test]
 fn pushes_dropped_after_a_read_or_a_write_say_so() {
     let t = setup();
     listed(&t, &[(b"a", 28, Kind::File, 3), (b"b", 29, Kind::File, 3)]);
