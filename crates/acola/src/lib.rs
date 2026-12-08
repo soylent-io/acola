@@ -579,6 +579,29 @@ fn push_hints(
     Some((waits, report))
 }
 
+/// The agent's push drops by reason, as " (1 read first, 2 changed)"; empty when there are none.
+fn drop_reasons(stat: impl Fn(&str) -> u64) -> String {
+    let reasons = [
+        ("push_dropped_held", "read first"),
+        ("push_dropped_stale", "changed"),
+        ("push_dropped_written", "written by the build"),
+        ("push_dropped_full", "no room"),
+        ("push_dropped_unknown", "not listed"),
+    ];
+    let parts: Vec<String> = reasons
+        .iter()
+        .filter_map(|&(name, label)| match stat(name) {
+            0 => None,
+            n => Some(format!("{n} {label}")),
+        })
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
 /// `--stats` (D15), for stderr after the build's output.
 fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
     let stat = |name: &str| o.stat(name);
@@ -621,7 +644,7 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
     ));
     lines.push(match &o.breadth {
         Some(b) => format!(
-            "push: {} listings, {} entries, {} pauses, {} files ({} B); agent: {} pages received, {} listings whole before asked, {} files stored ({} B), {} dropped, {} read, {} never read",
+            "push: {} listings, {} entries, {} pauses, {} files ({} B); agent: {} pages received, {} listings whole before asked, {} files stored ({} B), {} dropped{}, {} read, {} never read",
             b.listings,
             b.entries,
             b.pauses,
@@ -632,6 +655,7 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
             stat("push_files"),
             stat("push_bytes"),
             stat("push_dropped"),
+            drop_reasons(stat),
             stat("push_read"),
             stat("push_files").saturating_sub(stat("push_read"))
         ),
@@ -936,11 +960,22 @@ pub fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, Instant, agent_candidates, breadth_threads, exit_or_kill, fuse_line,
-        install_command,
+        Duration, Instant, agent_candidates, breadth_threads, drop_reasons, exit_or_kill,
+        fuse_line, install_command,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    #[test]
+    fn drop_reasons_name_each_nonzero_count() {
+        assert_eq!(drop_reasons(|_| 0), "");
+        let stats = |name: &str| match name {
+            "push_dropped_held" => 1,
+            "push_dropped_stale" => 2,
+            _ => 0,
+        };
+        assert_eq!(drop_reasons(stats), " (1 read first, 2 changed)");
+    }
 
     #[test]
     fn install_tests_the_new_agent_before_it_replaces_the_old() {

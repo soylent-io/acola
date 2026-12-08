@@ -1521,8 +1521,9 @@ fn pushes_that_do_not_fit_are_dropped() {
     push(&t, 23, 1_000, 0, false, &vec![0; CHUNK as usize]);
     push(&t, 24, 1_000, 0, true, b"x");
     push(&t, 99, 1_000, 0, true, b"x");
-    assert_eq!(t.fs.stats().push_dropped, 5);
-    assert_eq!(t.fs.stats().push_files, 0);
+    let s = t.fs.stats();
+    assert_eq!((s.push_dropped, s.push_files), (5, 0));
+    assert_eq!((s.push_dropped_stale, s.push_dropped_unknown), (3, 2));
     // Read on demand.
     let a = ino(&t, ROOT, "a");
     let (done, rx) = answer();
@@ -1531,6 +1532,34 @@ fn pushes_that_do_not_fit_are_dropped() {
     data(&t, req, 22, 0, true, b"abc");
     assert_eq!(now(&rx).unwrap(), b"abc");
     assert_eq!(t.fs.stats().push_read, 0);
+}
+
+#[test]
+fn pushes_dropped_after_a_read_or_a_write_say_so() {
+    let t = setup();
+    listed(&t, &[(b"a", 28, Kind::File, 3), (b"b", 29, Kind::File, 3)]);
+    // `a` is read on demand before its push arrives.
+    let a = ino(&t, ROOT, "a");
+    let (done, rx) = answer();
+    t.fs.read(a, 0, 3, done);
+    let req = req_of(&t.up.take(), "READ");
+    data(&t, req, 28, 0, true, b"abc");
+    assert_eq!(now(&rx).unwrap(), b"abc");
+    push(&t, 28, 1_000, 0, true, b"abc");
+    // `b` is truncated by the build before its push arrives.
+    let b = ino(&t, ROOT, "b");
+    let set = SetAttrs {
+        size: Some(0),
+        ..SetAttrs::default()
+    };
+    op(|d| t.fs.setattr(b, set, d)).unwrap();
+    push(&t, 29, 1_000, 0, true, b"abc");
+    let s = t.fs.stats();
+    assert_eq!(
+        (s.push_dropped, s.push_dropped_held, s.push_dropped_written),
+        (2, 1, 1)
+    );
+    assert_eq!(read_all(&t, b).unwrap(), b"");
 }
 
 #[test]
@@ -1550,7 +1579,10 @@ fn pushes_fill_at_most_half_the_store() {
         push(&t, node, 1_000, 0, true, &bytes);
     }
     let s = t.fs.stats();
-    assert_eq!((s.push_files, s.push_dropped), (2, 1));
+    assert_eq!(
+        (s.push_files, s.push_dropped, s.push_dropped_full),
+        (2, 1, 1)
+    );
     // Read on demand: `c` was dropped.
     let c = ino(&t, ROOT, "c");
     let (done, rx) = answer();

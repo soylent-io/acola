@@ -143,6 +143,14 @@ pub struct Counters {
     pub push_bytes: u64,
     pub push_dropped: u64,
     pub push_read: u64,
+    /// Pushes dropped, by reason: no listing gave the node, or it is not a file; the build wrote
+    /// or copied it up; another version or not the whole file (it changed since its listing);
+    /// the store held it already (read on demand first); no room in half the store.
+    pub push_dropped_unknown: u64,
+    pub push_dropped_written: u64,
+    pub push_dropped_stale: u64,
+    pub push_dropped_held: u64,
+    pub push_dropped_full: u64,
     /// Time operations waited on the network, metadata and data (C1, C2).
     pub stall_meta_ns: u64,
     pub stall_data_ns: u64,
@@ -154,6 +162,28 @@ pub struct Counters {
     pub upload_skipped: u64,
     pub upload_cancelled: u64,
     pub errors: u64,
+}
+
+/// Why a pushed file was not kept ([`Counters`]' `push_dropped_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dropped {
+    Unknown,
+    Written,
+    Stale,
+    Held,
+    Full,
+}
+
+impl Dropped {
+    fn counter(self, c: &mut Counters) -> &mut u64 {
+        match self {
+            Dropped::Unknown => &mut c.push_dropped_unknown,
+            Dropped::Written => &mut c.push_dropped_written,
+            Dropped::Stale => &mut c.push_dropped_stale,
+            Dropped::Held => &mut c.push_dropped_held,
+            Dropped::Full => &mut c.push_dropped_full,
+        }
+    }
 }
 
 impl Counters {
@@ -174,6 +204,11 @@ impl Counters {
             ("push_bytes", self.push_bytes),
             ("push_dropped", self.push_dropped),
             ("push_read", self.push_read),
+            ("push_dropped_unknown", self.push_dropped_unknown),
+            ("push_dropped_written", self.push_dropped_written),
+            ("push_dropped_stale", self.push_dropped_stale),
+            ("push_dropped_held", self.push_dropped_held),
+            ("push_dropped_full", self.push_dropped_full),
             ("stall_meta_ns", self.stall_meta_ns),
             ("stall_data_ns", self.stall_data_ns),
             ("waits_dropped", self.waits_dropped),
@@ -1159,30 +1194,46 @@ impl State {
     }
 
     /// Pushed contents: kept when they are a whole file at the version the build sees and the
-    /// store takes them ([`Store::insert_pushed`]); otherwise dropped.
+    /// store takes them ([`Store::insert_pushed`]); otherwise dropped, counted by reason.
     fn pushed_data(&mut self, up: &dyn Upstream, d: &acola_proto::Data<'_>) {
         let len = d.bytes.len() as u64;
-        let whole = self.by_ref.get(&d.node).copied().filter(|ino| {
-            let n = &self.nodes[ino];
-            n.kind == Kind::File
-                && n.staged.is_none()
-                && !self.copies.contains_key(ino)
-                && n.version == d.version
-                && d.offset == 0
-                && d.eof
-                && len == n.size
-        });
-        let Some(ino) = whole.filter(|&ino| {
-            self.store
-                .insert_pushed((ino, 0), d.version, d.bytes.into())
-        }) else {
-            self.stats.push_dropped += 1;
-            return;
+        let ino = match self.push_target(d, len) {
+            Ok(ino) => ino,
+            Err(why) => {
+                self.stats.push_dropped += 1;
+                *why.counter(&mut self.stats) += 1;
+                return;
+            }
         };
         self.stats.push_files += 1;
         self.stats.push_bytes += len;
         // A reader waiting on a READ in flight is answered now.
         self.wake_chunk(up, (ino, 0));
+    }
+
+    /// The node a push is kept for, or why it is dropped; keeps it in the store when it may.
+    fn push_target(&mut self, d: &acola_proto::Data<'_>, len: u64) -> Result<Ino, Dropped> {
+        let ino = *self.by_ref.get(&d.node).ok_or(Dropped::Unknown)?;
+        let n = &self.nodes[&ino];
+        if n.kind != Kind::File {
+            return Err(Dropped::Unknown);
+        }
+        if n.staged.is_some() || self.copies.contains_key(&ino) {
+            return Err(Dropped::Written);
+        }
+        if n.version != d.version || d.offset != 0 || !d.eof || len != n.size {
+            return Err(Dropped::Stale);
+        }
+        if self.store.contains((ino, 0), d.version) {
+            return Err(Dropped::Held);
+        }
+        if !self
+            .store
+            .insert_pushed((ino, 0), d.version, d.bytes.into())
+        {
+            return Err(Dropped::Full);
+        }
+        Ok(ino)
     }
 
     fn data(&mut self, up: &dyn Upstream, req: u64, d: &acola_proto::Data<'_>) {

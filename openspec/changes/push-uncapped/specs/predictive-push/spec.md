@@ -22,3 +22,8 @@ build host's store bound limits what is kept.
   store holds 72 MB
 - **THEN** the walk pushes every one the build has not read first, and the build waits on the
   network for none it reads after its push
+
+#### Scenario: A dropped push says why
+- **WHEN** the build host drops a pushed file
+- **THEN** `--stats` counts it under its reason: read on demand first, changed since its
+  listing, written by the build, no room in the store, or not listed

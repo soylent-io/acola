@@ -8,6 +8,7 @@ a WAN link.
 
 - [x] 1.1 The walk queues every named file with no cap a session (design.md U1); verify with acola-local unit tests: files past 64 MiB are queued, size limit and once-only kept (2026-12-07)
 - [x] 1.2 Hints rank without a room (U2), `docs/usage.md`; verify with acola-tools unit tests: a hint after `push_files` naming over 64 MiB, a costly pattern still skipped on its push time, counts agree with the matcher; and with the smoke suite against a Linux build host (2026-12-07)
+- [x] 1.3 Drops by reason (U3): the agent counts each dropped push under its reason and `--stats` names the reasons after `dropped`; verify with acola-remote unit tests for every reason and an acola unit test for the line (2026-12-08)
 
 ## 2. Gate
 

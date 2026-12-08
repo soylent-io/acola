@@ -202,7 +202,8 @@ reads `chained reads: - (no waits from the agent)` with an agent from before thi
 `chained reads: - (the connection ended before EXIT)` when the session was lost.
 
 The estimate assumes each pushed file arrives before the build reads it and that the build host
-keeps it: pushes past half the agent's store are dropped (`--stats`' `dropped`).
+keeps it: pushes past half the agent's store are dropped (`--stats`' `dropped`, with its
+reasons).
 
 `--trace-out FILE` writes a line per message: time, direction, type, name and body length. At
 the end it adds a block after a `# push hints` line: a line per wait
@@ -224,7 +225,10 @@ one per hint (`0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN`).
   Makefiles. `**` crosses directories, `*` and `?` match within one name, and a pattern that names
   a directory names every file below it. Files over 256 KiB are skipped. The agent keeps pushed
   contents in at most half its store and drops the rest, counted as `dropped` in `--stats`; a
-  build reads a dropped file on demand. Turning the walk off
+  build reads a dropped file on demand. The push line gives the reasons for drops: `read first`
+  (the build read the file on demand before its push arrived), `changed` (the file changed
+  since its listing), `written by the build`, `no room` (half the store is full) and
+  `not listed`. Turning the walk off
   turns this off too. Content read in a run is cached in the agent's RAM for that run.
 - Standard input is `/dev/null`.
 

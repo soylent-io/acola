@@ -55,6 +55,18 @@ of task 7.1; telling the client the agent's store bound.
   `docs/usage.md` already assumes each pushed file arrives; it now also assumes the store keeps
   it, and the `dropped` count shows when it did not.
 
+### U3. Drops by reason
+
+- The gate's first WAN rows (5715331, 2026-12-08) dropped 2, 2 and 1 pushed files, while the
+  store held 17–70 MB, far below its bound. Three later runs with an agent that printed each
+  drop's file and reason dropped none [v] (2026-12-08), so the cause was not found.
+- The agent counts each drop under one reason, in the order it checks them: not listed or not
+  a file; written or copied up by the build; another version or not the whole file; already in
+  the store (read on demand first); no room in half the store. `--stats` names the reasons
+  that occurred after `dropped`, so any run that drops a file says why.
+- Agent counters travel by name, so a client and an agent of different versions still agree:
+  an older agent sends no reasons and the line shows the bare count.
+
 ## Risks / Trade-offs
 
 - [A pattern that names more than half the store pushes files the agent drops] → link time
