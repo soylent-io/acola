@@ -11,7 +11,7 @@ use acola_proto::{
     LocalMsg, Message, NAME_MAX, NodeRef, RemoteMsg,
 };
 
-use crate::fs::{Attr, Done, Errno, Fs, Job, ROOT, SetAttrs, Spawn, Upstream};
+use crate::fs::{Attr, Done, Dropped, Errno, Fs, Job, ROOT, SetAttrs, Spawn, Upstream};
 use crate::staging::Staging;
 use crate::store::CHUNK;
 
@@ -1480,7 +1480,7 @@ fn a_pushed_file_is_read_without_a_request() {
             s.push_files,
             s.push_bytes,
             s.push_read,
-            s.push_dropped,
+            s.push_dropped(),
             s.read_requests
         ),
         (1, 5, 1, 0, 0)
@@ -1522,8 +1522,15 @@ fn pushes_that_do_not_fit_are_dropped() {
     push(&t, 24, 1_000, 0, true, b"x");
     push(&t, 99, 1_000, 0, true, b"x");
     let s = t.fs.stats();
-    assert_eq!((s.push_dropped, s.push_files), (5, 0));
-    assert_eq!((s.push_dropped_stale, s.push_dropped_unknown), (3, 2));
+    assert_eq!((s.push_dropped(), s.push_files), (5, 0));
+    assert_eq!(
+        (
+            s.dropped(Dropped::Stale),
+            s.dropped(Dropped::NotFile),
+            s.dropped(Dropped::Unlisted)
+        ),
+        (3, 1, 1)
+    );
     // Read on demand.
     let a = ino(&t, ROOT, "a");
     let (done, rx) = answer();
@@ -1556,7 +1563,11 @@ fn pushes_dropped_after_a_read_or_a_write_say_so() {
     push(&t, 29, 1_000, 0, true, b"abc");
     let s = t.fs.stats();
     assert_eq!(
-        (s.push_dropped, s.push_dropped_held, s.push_dropped_written),
+        (
+            s.push_dropped(),
+            s.dropped(Dropped::Held),
+            s.dropped(Dropped::Written)
+        ),
         (2, 1, 1)
     );
     assert_eq!(read_all(&t, b).unwrap(), b"");
@@ -1580,7 +1591,7 @@ fn pushes_fill_at_most_half_the_store() {
     }
     let s = t.fs.stats();
     assert_eq!(
-        (s.push_files, s.push_dropped, s.push_dropped_full),
+        (s.push_files, s.push_dropped(), s.dropped(Dropped::Full)),
         (2, 1, 1)
     );
     // Read on demand: `c` was dropped.

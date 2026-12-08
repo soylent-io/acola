@@ -36,6 +36,15 @@ struct Chunk {
     pushed: bool,
 }
 
+/// Why [`Store::insert_pushed`] refused a push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The chunk is there already, at that version.
+    Held,
+    /// It does not fit in half the store.
+    Full,
+}
+
 pub struct Store {
     chunks: HashMap<Key, Chunk>,
     /// Use order: tick → key.
@@ -89,15 +98,17 @@ impl Store {
         self.put(key, version, bytes, false);
     }
 
-    /// Inserts pushed bytes if they fit without evicting and leave the store at most half full,
-    /// and the chunk is not there already. True when inserted.
-    pub fn insert_pushed(&mut self, key: Key, version: u64, bytes: Arc<[u8]>) -> bool {
-        let fits = self.bytes + bytes.len() as u64 <= self.cap / 2;
-        if !fits || self.contains(key, version) {
-            return false;
+    /// Inserts pushed bytes unless the chunk is there already or they do not fit without
+    /// evicting and leaving the store at most half full; copies them only once they are taken.
+    pub fn insert_pushed(&mut self, key: Key, version: u64, bytes: &[u8]) -> Result<(), Refused> {
+        if self.contains(key, version) {
+            return Err(Refused::Held);
         }
-        self.put(key, version, bytes, true);
-        true
+        if self.bytes + bytes.len() as u64 > self.cap / 2 {
+            return Err(Refused::Full);
+        }
+        self.put(key, version, bytes.into(), true);
+        Ok(())
     }
 
     fn put(&mut self, key: Key, version: u64, bytes: Arc<[u8]>, pushed: bool) {
@@ -167,9 +178,10 @@ mod tests {
     #[test]
     fn pushed_chunks_fill_half_and_count_their_first_read() {
         let mut s = Store::new(300);
-        assert!(s.insert_pushed((1, 0), 1, bytes(100)));
-        assert!(!s.insert_pushed((1, 0), 1, bytes(100)), "already there");
-        assert!(!s.insert_pushed((2, 0), 1, bytes(100)), "over half");
+        let b = bytes(100);
+        assert_eq!(s.insert_pushed((1, 0), 1, &b), Ok(()));
+        assert_eq!(s.insert_pushed((1, 0), 1, &b), Err(Refused::Held));
+        assert_eq!(s.insert_pushed((2, 0), 1, &b), Err(Refused::Full));
         s.get((1, 0), 1);
         s.get((1, 0), 1);
         assert_eq!((s.pushed_read, s.evicted), (1, 0));

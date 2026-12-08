@@ -21,7 +21,7 @@ use acola_proto::{
 };
 
 use crate::staging::{Blob, Staging};
-use crate::store::{CHUNK, Store};
+use crate::store::{CHUNK, Refused, Store};
 
 pub type Ino = u64;
 /// The root's inode.
@@ -141,16 +141,9 @@ pub struct Counters {
     /// and files the build then read from the store.
     pub push_files: u64,
     pub push_bytes: u64,
-    pub push_dropped: u64,
     pub push_read: u64,
-    /// Pushes dropped, by reason: no listing gave the node, or it is not a file; the build wrote
-    /// or copied it up; another version or not the whole file (it changed since its listing);
-    /// the store held it already (read on demand first); no room in half the store.
-    pub push_dropped_unknown: u64,
-    pub push_dropped_written: u64,
-    pub push_dropped_stale: u64,
-    pub push_dropped_held: u64,
-    pub push_dropped_full: u64,
+    /// Pushes dropped, by [`Dropped`] reason.
+    pub push_dropped_by: [u64; Dropped::ALL.len()],
     /// Time operations waited on the network, metadata and data (C1, C2).
     pub stall_meta_ns: u64,
     pub stall_data_ns: u64,
@@ -164,31 +157,49 @@ pub struct Counters {
     pub errors: u64,
 }
 
-/// Why a pushed file was not kept ([`Counters`]' `push_dropped_*`).
+/// Why a pushed file was not kept: [`Counters`]' `push_dropped_*`, in the order they are checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Dropped {
-    Unknown,
+pub enum Dropped {
+    /// No listing gave the node.
+    Unlisted,
+    /// The node is not a regular file.
+    NotFile,
+    /// The build wrote or copied it up.
     Written,
+    /// Another version, or not the whole file: it changed since its listing.
     Stale,
+    /// The store held it already: the build read it on demand first.
     Held,
+    /// No room in half the store.
     Full,
 }
 
 impl Dropped {
-    fn counter(self, c: &mut Counters) -> &mut u64 {
+    pub const ALL: [Dropped; 6] = [
+        Dropped::Unlisted,
+        Dropped::NotFile,
+        Dropped::Written,
+        Dropped::Stale,
+        Dropped::Held,
+        Dropped::Full,
+    ];
+
+    /// The counter's name in the stats list.
+    pub fn name(self) -> &'static str {
         match self {
-            Dropped::Unknown => &mut c.push_dropped_unknown,
-            Dropped::Written => &mut c.push_dropped_written,
-            Dropped::Stale => &mut c.push_dropped_stale,
-            Dropped::Held => &mut c.push_dropped_held,
-            Dropped::Full => &mut c.push_dropped_full,
+            Dropped::Unlisted => "push_dropped_unlisted",
+            Dropped::NotFile => "push_dropped_not_file",
+            Dropped::Written => "push_dropped_written",
+            Dropped::Stale => "push_dropped_stale",
+            Dropped::Held => "push_dropped_held",
+            Dropped::Full => "push_dropped_full",
         }
     }
 }
 
 impl Counters {
     pub fn list(&self) -> Vec<(&'static str, u64)> {
-        vec![
+        let mut list = vec![
             ("dir_requests", self.dir_requests),
             ("dir_pages", self.dir_pages),
             ("dir_pushed", self.dir_pushed),
@@ -202,13 +213,8 @@ impl Counters {
             ("store_hits", self.store_hits),
             ("push_files", self.push_files),
             ("push_bytes", self.push_bytes),
-            ("push_dropped", self.push_dropped),
+            ("push_dropped", self.push_dropped()),
             ("push_read", self.push_read),
-            ("push_dropped_unknown", self.push_dropped_unknown),
-            ("push_dropped_written", self.push_dropped_written),
-            ("push_dropped_stale", self.push_dropped_stale),
-            ("push_dropped_held", self.push_dropped_held),
-            ("push_dropped_full", self.push_dropped_full),
             ("stall_meta_ns", self.stall_meta_ns),
             ("stall_data_ns", self.stall_data_ns),
             ("waits_dropped", self.waits_dropped),
@@ -218,7 +224,18 @@ impl Counters {
             ("upload_skipped", self.upload_skipped),
             ("upload_cancelled", self.upload_cancelled),
             ("errors", self.errors),
-        ]
+        ];
+        list.extend(Dropped::ALL.map(|d| (d.name(), self.dropped(d))));
+        list
+    }
+
+    /// Pushes dropped for any reason.
+    pub fn push_dropped(&self) -> u64 {
+        self.push_dropped_by.iter().sum()
+    }
+
+    pub fn dropped(&self, why: Dropped) -> u64 {
+        self.push_dropped_by[why as usize]
     }
 }
 
@@ -1196,43 +1213,38 @@ impl State {
     /// Pushed contents: kept when they are a whole file at the version the build sees and the
     /// store takes them ([`Store::insert_pushed`]); otherwise dropped, counted by reason.
     fn pushed_data(&mut self, up: &dyn Upstream, d: &acola_proto::Data<'_>) {
-        let len = d.bytes.len() as u64;
-        let ino = match self.push_target(d, len) {
+        let ino = match self.push_target(d) {
             Ok(ino) => ino,
             Err(why) => {
-                self.stats.push_dropped += 1;
-                *why.counter(&mut self.stats) += 1;
+                self.stats.push_dropped_by[why as usize] += 1;
                 return;
             }
         };
         self.stats.push_files += 1;
-        self.stats.push_bytes += len;
+        self.stats.push_bytes += d.bytes.len() as u64;
         // A reader waiting on a READ in flight is answered now.
         self.wake_chunk(up, (ino, 0));
     }
 
     /// The node a push is kept for, or why it is dropped; keeps it in the store when it may.
-    fn push_target(&mut self, d: &acola_proto::Data<'_>, len: u64) -> Result<Ino, Dropped> {
-        let ino = *self.by_ref.get(&d.node).ok_or(Dropped::Unknown)?;
+    fn push_target(&mut self, d: &acola_proto::Data<'_>) -> Result<Ino, Dropped> {
+        let ino = *self.by_ref.get(&d.node).ok_or(Dropped::Unlisted)?;
         let n = &self.nodes[&ino];
         if n.kind != Kind::File {
-            return Err(Dropped::Unknown);
+            return Err(Dropped::NotFile);
         }
         if n.staged.is_some() || self.copies.contains_key(&ino) {
             return Err(Dropped::Written);
         }
-        if n.version != d.version || d.offset != 0 || !d.eof || len != n.size {
+        if n.version != d.version || d.offset != 0 || !d.eof || d.bytes.len() as u64 != n.size {
             return Err(Dropped::Stale);
         }
-        if self.store.contains((ino, 0), d.version) {
-            return Err(Dropped::Held);
-        }
-        if !self
-            .store
-            .insert_pushed((ino, 0), d.version, d.bytes.into())
-        {
-            return Err(Dropped::Full);
-        }
+        self.store
+            .insert_pushed((ino, 0), d.version, d.bytes)
+            .map_err(|r| match r {
+                Refused::Held => Dropped::Held,
+                Refused::Full => Dropped::Full,
+            })?;
         Ok(ino)
     }
 

@@ -586,7 +586,8 @@ fn drop_reasons(stat: impl Fn(&str) -> u64) -> String {
         ("push_dropped_stale", "changed"),
         ("push_dropped_written", "written by the build"),
         ("push_dropped_full", "no room"),
-        ("push_dropped_unknown", "not listed"),
+        ("push_dropped_not_file", "not a file"),
+        ("push_dropped_unlisted", "not listed"),
     ];
     let parts: Vec<String> = reasons
         .iter()

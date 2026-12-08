@@ -227,8 +227,8 @@ one per hint (`0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN`).
   contents in at most half its store and drops the rest, counted as `dropped` in `--stats`; a
   build reads a dropped file on demand. The push line gives the reasons for drops: `read first`
   (the build read the file on demand before its push arrived), `changed` (the file changed
-  since its listing), `written by the build`, `no room` (half the store is full) and
-  `not listed`. Turning the walk off
+  since its listing), `written by the build`, `no room` (half the store is full), `not a file`
+  and `not listed`. Turning the walk off
   turns this off too. Content read in a run is cached in the agent's RAM for that run.
 - Standard input is `/dev/null`.
 

@@ -26,4 +26,4 @@ build host's store bound limits what is kept.
 #### Scenario: A dropped push says why
 - **WHEN** the build host drops a pushed file
 - **THEN** `--stats` counts it under its reason: read on demand first, changed since its
-  listing, written by the build, no room in the store, or not listed
+  listing, written by the build, no room in the store, not a file, or not listed
