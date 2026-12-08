@@ -230,6 +230,32 @@ What the diagnostics show, each with what removing it would save:
    - TypeScript with Bun made 28 directory requests (0.3 s serial) and Jellyfin 5 (0.2 s),
      despite the walk.
 
+## No push cap (push-uncapped)
+
+The client no longer stops file push at 64 MiB; only the agent's store bound (half its store)
+remains. Cold after `--forget` at 5715331, with `--stats --trace-out`, on 2026-12-08; buildkernel
+reuses kernel-toolchain's tree. Presets: `**/Makefile* **/*.mk contrib/bmake/** sys/sys/**` for
+FreeBSD (17.3 MB, under the old cap) and `**/Kconfig* include/** **/Makefile* arch/**/include/**`
+for Linux (69.6 MB, over it). In seconds:
+
+| Row | total | serial wait | pushed | dropped | read | waits on named files | earlier rows |
+|---|---:|---:|---:|---:|---:|---|---|
+| FreeBSD kernel-toolchain | 412 | 218.0 | 8,642 files, 17.3 MB | 2 | 1,170 | 13 (1.9 s) | no `push_files` 532 / 336.7; nine-pattern presets 411 / 192.5 |
+| FreeBSD buildkernel | 179 | 165.8 | 8,615 files, 17.4 MB | 2 | 1,330 | 40 (6.5 s) | no `push_files` 218 / 207.9; nine-pattern presets 188 / 176.7 |
+| Linux `defconfig` | 148 (22 + 126) | 115.5 | 16,035 files, 69.6 MB | 1 | 5,411 | 87 (10.5 s) | `**/Kconfig*` only 254 (19.1 + 234.9) / 220.5 |
+
+- Linux pushed 69.6 MB, more than the old cap's 67.1 MB, and its serial wait halved (220.5 →
+  115.5 s): `defconfig` takes 148 s against 254 s, make 126 s against 235 s.
+- FreeBSD's narrower presets fit the old cap, so these rows show the presets' gain (kernel-toolchain
+  120 s, buildkernel 39 s against no `push_files`), not the cap's removal. Waits on files a preset
+  names fell to 13 in kernel-toolchain, against 1,947 under the cap with the nine patterns.
+- The 1 or 2 files dropped a row are not the store bound, which is far above 17–70 MB: the agent
+  also drops a push that arrives after the build read the file on demand, or for a file the build
+  rewrote, and these counts fit that race.
+- Hints now rank without a room: FreeBSD offers `contrib/llvm-project/llvm/**` (~183 s for
+  119.7 MB) and `sys/**` (~148 s for 340.6 MB) instead of `none`; Linux has only
+  `drivers/gpu/drm/i915/**` (16 s), `scripts/**` (6 s) and `tools/include/**` (3 s) left.
+
 ## What would shorten it
 
 These are in native-protocol's design and tasks, and none needs a kernel change:
