@@ -65,6 +65,13 @@ of task 7.1; telling the client the agent's store bound.
 
 ## Verification
 
-- [?] Over a WAN link with the presets, FreeBSD kernel-toolchain's waits on files a preset
-  names fall from 1,947 (109.5 s serial) and its hints are ranked again (task 2.1).
-- [?] Linux `defconfig` with `**/Kconfig*`, `include/**` and `arch/x86/**` (task 2.2).
+- The gate's presets, as the maintainer chose them, counted as the walk would (files of 1 B to
+  256 KiB, a matching directory names every file below it) [v] (the Linux 7.3.7 tarball's listing
+  and the FreeBSD corpus commit's git tree, 2026-12-08):
+  - FreeBSD `**/Makefile*`, `**/*.mk`, `contrib/bmake/**`, `sys/sys/**`: 8,649 files, 17.6 MB,
+    under the old cap, so the FreeBSD rows cannot show its removal. The whole-corpus presets name
+    108.3 MB in 10,866 files.
+  - Linux `**/Kconfig*`, `include/**`, `**/Makefile*`, `arch/**/include/**`: 16,091 files,
+    69.7 MB (66.5 MiB), 2.6 MB over the old cap.
+- [?] FreeBSD kernel-toolchain and buildkernel with their presets: the presets' gain (task 2.1).
+- [?] Linux `defconfig` with its presets pushes past 64 MiB and drops nothing (task 2.2).

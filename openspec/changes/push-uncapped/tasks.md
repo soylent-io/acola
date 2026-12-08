@@ -11,5 +11,5 @@ a WAN link.
 
 ## 2. Gate
 
-- [ ] 2.1 FreeBSD kernel-toolchain and buildkernel cold over a WAN link with `--stats` and the presets of tests/bench/linux-wan.md's whole-corpus section: waits on files a preset names fewer than 10% of the 1,947 (kernel-toolchain) and 174 (buildkernel) of fe633f9's rows, pushed files dropped counted; record total, serial wait and hints in tests/bench/linux-wan.md
-- [ ] 2.2 Linux `defconfig` cold over a WAN link with `--stats` and `push_files = ["**/Kconfig*", "include/**", "arch/x86/**"]`: serial wait below the `**/Kconfig*` row's; record total, serial wait and pushed files dropped in tests/bench/linux-wan.md
+- [ ] 2.1 FreeBSD kernel-toolchain and buildkernel cold over a WAN link with `--stats` and `push_files = ["**/Makefile*", "**/*.mk", "contrib/bmake/**", "sys/sys/**"]`: no pushed file dropped; record total, serial wait, the push line and hints in tests/bench/linux-wan.md against the rows without `push_files` (532 s and 218 s). The list names 17.6 MB, under the old cap (design.md, Verification), so the row records the presets' gain, not the cap's removal
+- [ ] 2.2 Linux `defconfig` cold over a WAN link with `--stats` and `push_files = ["**/Kconfig*", "include/**", "**/Makefile*", "arch/**/include/**"]` (69.7 MB, over the old cap): bytes pushed over 64 MiB unless the build read the rest first, no pushed file dropped, serial wait below the `**/Kconfig*` row's (220.5 s); record total, serial wait and the push line in tests/bench/linux-wan.md
