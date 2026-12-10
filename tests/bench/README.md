@@ -59,8 +59,8 @@ on the builder's own disk, is the baseline.
 
 - A measured cell is "N s (+P%)" against Local, using the midpoint for a Local range. Mac cells
   are seconds only.
-- ✅ marks an acola PoC time faster than reverse sshfs over the same link, or a pass where that
-  sshfs cell failed; ❓ marks a slower one. A cell is marked once both times are in.
+- ❓ marks an acola time slower than reverse sshfs over the same link. A cell is marked once both
+  times are in.
 - "❌ failed" carries a footnote with the cause; "⚠️ N s" is a pass on a second attempt, also
   with a footnote. "…" is queued and "—" is not run.
 - The Build cache column says "warm download", "cold" (Bun) or "—" (no download or build cache).
