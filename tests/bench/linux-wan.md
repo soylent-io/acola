@@ -165,8 +165,11 @@ wait and hints in seconds:
 | Linux `allmodconfig` | 1,660 | 1,349.8 | 1,498 of 52,467 | `include/**` 191, 44.3; `**/Makefile*` 56, 3.3; `arch/x86/**` 38, 12.4 |
 | FreeBSD kernel-toolchain | 411 | 192.5 | 1,022 of 4,647 | none: see below |
 | FreeBSD buildkernel | 188 | 176.7 | 196 of 8,471 | none: see below |
+| FreeBSD buildworld | 1,658 | 838.9 | 4,032 of 40,117 | none: see below |
 
-FreeBSD `buildworld` lost the client's connection twice and is still to run.
+buildworld ran on 2026-12-10, after two attempts lost the client's connection. Like the other
+FreeBSD rows it pushed up to the cap: 7,955 files (67.1 MB), 7,953 stored, 2 dropped (de51453
+names no reason), 3,859 read and 4,094 never read; its hints are `none` for the same reason.
 
 What the diagnostics show, each with what removing it would save:
 
@@ -272,6 +275,38 @@ corpus's new path, on 2026-12-08:
   146 s and 54 s.
 - The one drop was a file the build read on demand before its push arrived: the agent already
   held it, so the drop cost nothing. The earlier drops' counts fit the same race.
+
+The rest of these presets' rows over the WAN, at 3f2e4cc and cold, on 2026-12-10:
+
+| Row | total | serial wait | pushed | dropped | read | top hints |
+|---|---:|---:|---:|---|---:|---|
+| Linux `allmodconfig` | 1,592 (64 + 1,521) | 1,263.9 | 15,794 files, 68.9 MB | 4 (read first) | 10,775 | `**/dr*` 910 s, 601.1 MB; `**/*.c` 201 s, 211.4 MB |
+| FreeBSD buildworld | 1,710 | 877.1 | 10,814 files, 39.7 MB | 0 | 5,562 | `**/c*` 629 s, 692.3 MB; `**/lib*` 58 s, 39.6 MB |
+
+- `allmodconfig`'s config step takes 64 s, against 10 s for `defconfig` with the same preset:
+  the build read about 300 of the named files before the push reached them, so 15,794 of
+  16,091 were pushed.
+- buildworld with these five patterns (1,710 s) is no faster than with the nine capped ones
+  (1,658 s) or with no push at 26.12.0 (1,783 s): its waits are in the sources the build
+  compiles, which no pattern under 40 MB covers.
+
+### Over the LAN
+
+Every row from the client VM at 3f2e4cc with the corpus's presets (Linux and FreeBSD only),
+cold after `--forget`, on 2026-12-10; totals are in BENCHMARKS.md's LAN acola push-uncapped
+column. The rows without `push_files` pushed listings only.
+
+| Row | total | pushed | dropped | read | never read | serial wait |
+|---|---:|---:|---:|---:|---:|---:|
+| Linux `defconfig` | 116.6 (6 + 111) | 16,091 files, 69.7 MB | 0 | 5,468 | 10,623 | 3.3 |
+| Linux `allmodconfig` | 1,435.5 (6 + 1,429) | 16,091 files, 69.7 MB | 0 | 11,076 | 5,015 | 31.5 |
+| FreeBSD kernel-toolchain | 357.9 | 10,817 files, 39.7 MB | 0 | 2,899 | 7,918 | 3.3 |
+| FreeBSD buildkernel | 105.1 | 10,817 files, 39.7 MB | 0 | 4,004 | 6,813 | 16.1 |
+| FreeBSD buildworld | 1,447.3 | 10,817 files, 39.7 MB | 0 | 5,565 | 5,252 | 28.0 |
+
+- No LAN row dropped a pushed file, and no row ran out of store room.
+- Over the LAN the push changes little: these rows are 0–1.6% faster than LAN acola rc0, which
+  pushes nothing; the serial wait is at most 2% of the build except buildkernel's 15%.
 
 ## Push everything (`push_files = "**/*"`)
 
