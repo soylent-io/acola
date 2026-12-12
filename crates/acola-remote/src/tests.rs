@@ -1581,8 +1581,8 @@ fn pushes_dropped_after_a_read_or_a_write_say_so() {
 }
 
 #[test]
-fn pushes_fill_at_most_half_the_store() {
-    let t = setup_store(false, 4 * CHUNK);
+fn pushes_fill_the_store_and_a_read_evicts_the_oldest_unread() {
+    let t = setup_store(false, 2 * CHUNK);
     let size = CHUNK;
     listed(
         &t,
@@ -1598,13 +1598,24 @@ fn pushes_fill_at_most_half_the_store() {
     }
     let s = t.fs.stats();
     assert_eq!(
-        (s.push_files, s.push_dropped(), s.dropped(Dropped::Full)),
-        (2, 1, 1)
+        (s.push_files, s.dropped(Dropped::Full), s.store_size),
+        (2, 1, 2 * CHUNK)
     );
-    // Read on demand: `c` was dropped.
+    // `c` was dropped: read on demand, it evicts `a`, the oldest unread push, not `b`.
     let c = ino(&t, ROOT, "c");
     let (done, rx) = answer();
-    t.fs.read(c, 0, 1, done);
+    t.fs.read(c, 0, CHUNK as u32, done);
+    let req = req_of(&t.up.take(), "READ");
+    data(&t, req, 27, 0, true, &bytes);
+    assert_eq!(now(&rx).unwrap().len(), size as usize);
+    assert_eq!(
+        read_all(&t, ino(&t, ROOT, "b")).unwrap().len(),
+        size as usize
+    );
+    assert!(t.up.take().is_empty(), "b read from the store");
+    let s = t.fs.stats();
+    assert_eq!((s.push_read, s.push_evicted), (1, 1));
+    let (done, _rx) = answer();
+    t.fs.read(ino(&t, ROOT, "a"), 0, 1, done);
     req_of(&t.up.take(), "READ");
-    pending(&rx);
 }

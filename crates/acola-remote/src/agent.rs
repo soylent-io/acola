@@ -175,7 +175,7 @@ fn frame(h: &Handle, s: &Shared, opts: &Options, ty: u8, body: &[u8]) -> Result<
                 hello.root,
                 &hello.root_attr,
                 staging,
-                store::default_cap(),
+                store::cap(hello.store_size),
                 opts.read_only,
                 Arc::new(Lane(h.clone())),
                 Arc::new(CopyThread::new()?),
@@ -539,6 +539,7 @@ mod tests {
             },
             journal: None,
             decodes: Some(acola_proto::hello::Codes::of(&[0x01]).0),
+            store_size: None,
         })));
         h.close();
         let e = agent.join().unwrap().unwrap_err().to_string();

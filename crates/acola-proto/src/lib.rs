@@ -49,6 +49,9 @@ pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
 /// Files up to this size move whole; larger ones in chunks of it (D1).
 pub const CHUNK: u64 = 256 << 10;
 
+/// The smallest content store, in bytes: the agent's floor for HELLO's `store_size`.
+pub const MIN_STORE: u64 = 64 << 20;
+
 /// The longest name, in bytes, either side takes: what Linux and macOS file systems take.
 pub const NAME_MAX: usize = 255;
 

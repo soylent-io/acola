@@ -64,6 +64,8 @@ pub struct Params {
     pub push_files: Option<breadth::Matcher>,
     /// The agent logs the build's waits on the link and sends them (push hints).
     pub log_waits: bool,
+    /// The agent's content store in bytes (`store_mib`); none: the agent's default.
+    pub store_size: Option<u64>,
 }
 
 /// How the build ended.
@@ -568,6 +570,7 @@ fn run_with(
         root_attr: root_attr(&p.tree)?,
         journal: None,
         decodes: acola_proto::hello::decodes::<RemoteMsg>(),
+        store_size: p.store_size,
     }));
     let cwd = push_path(&p.tree, &*served, &p.cwd)?;
     let argv: Vec<&[u8]> = p.argv.iter().map(|a| a.as_bytes()).collect();
@@ -983,6 +986,8 @@ mod tests {
         link: Link,
         client: std::thread::JoinHandle<Outcome>,
         root: NodeRef,
+        /// HELLO's store size.
+        store_size: Option<u64>,
         /// The pushed listings: each directory and its entries' nodes.
         dirs: Vec<(NodeRef, Vec<NodeRef>)>,
         run_body: Vec<u8>,
@@ -1092,6 +1097,7 @@ mod tests {
             output_dirs: Vec::new(),
             push_files: None,
             log_waits: false,
+            store_size: None,
         }
     }
 
@@ -1155,6 +1161,7 @@ mod tests {
         }
         Harness {
             root: hello.root,
+            store_size: hello.store_size,
             h,
             rx,
             link,
@@ -1172,6 +1179,7 @@ mod tests {
         let a = start(
             Params {
                 log_waits: true,
+                store_size: Some(1 << 30),
                 ..params(t.path(), false)
             },
             Box::new(stdout.clone()),
@@ -1180,7 +1188,7 @@ mod tests {
         );
         let (rx, dirs) = (&a.rx, &a.dirs);
         let send = |m: RemoteMsg<'_>| a.send(m);
-        assert_eq!(dirs[0].0, a.root);
+        assert_eq!((dirs[0].0, a.store_size), (a.root, Some(1 << 30)));
         let sub = dirs[0].1[0];
         let LocalMsg::Run(r) = decode("RUN", &a.run_body) else {
             unreachable!()

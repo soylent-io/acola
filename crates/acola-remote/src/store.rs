@@ -7,10 +7,19 @@ use std::sync::Arc;
 /// A file up to this size moves whole; larger files move in chunks of this size (D1).
 pub use acola_proto::CHUNK;
 
-/// The default cap: min(25% of RAM, 4 GiB), at least 64 MiB.
-pub fn default_cap() -> u64 {
-    let ram = physical_ram().unwrap_or(4 << 30);
-    (ram / 4).clamp(64 << 20, 4 << 30)
+/// The smallest cap.
+pub use acola_proto::MIN_STORE as MIN_CAP;
+
+/// The cap: the client's `asked` (`store_mib`) up to half of RAM, else min(25% of RAM, 4 GiB);
+/// at least [`MIN_CAP`] either way.
+pub fn cap(asked: Option<u64>) -> u64 {
+    cap_for(asked, physical_ram().unwrap_or(4 << 30))
+}
+
+fn cap_for(asked: Option<u64>, ram: u64) -> u64 {
+    asked
+        .map_or((ram / 4).min(4 << 30), |a| a.min(ram / 2))
+        .max(MIN_CAP)
 }
 
 fn physical_ram() -> Option<u64> {
@@ -41,7 +50,7 @@ struct Chunk {
 pub enum Refused {
     /// The chunk is there already, at that version.
     Held,
-    /// It does not fit in half the store.
+    /// It does not fit without evicting.
     Full,
 }
 
@@ -49,12 +58,16 @@ pub struct Store {
     chunks: HashMap<Key, Chunk>,
     /// Use order: tick → key.
     lru: BTreeMap<u64, Key>,
+    /// Pushed chunks not read yet, by arrival: evicted before the rest.
+    unread: BTreeMap<u64, Key>,
     tick: u64,
     bytes: u64,
     cap: u64,
     pub evicted: u64,
     /// Pushed chunks read for the first time.
     pub pushed_read: u64,
+    /// Pushed chunks evicted before their first read.
+    pub pushed_evicted: u64,
 }
 
 impl Store {
@@ -62,16 +75,22 @@ impl Store {
         Store {
             chunks: HashMap::new(),
             lru: BTreeMap::new(),
+            unread: BTreeMap::new(),
             tick: 0,
             bytes: 0,
             cap,
             evicted: 0,
             pushed_read: 0,
+            pushed_evicted: 0,
         }
     }
 
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    pub fn cap(&self) -> u64 {
+        self.cap
     }
 
     /// The chunk at `version`, marked used.
@@ -82,6 +101,7 @@ impl Store {
         }
         if std::mem::take(&mut c.pushed) {
             self.pushed_read += 1;
+            self.unread.remove(&c.tick);
         }
         self.tick += 1;
         self.lru.remove(&c.tick);
@@ -99,12 +119,12 @@ impl Store {
     }
 
     /// Inserts pushed bytes unless the chunk is there already or they do not fit without
-    /// evicting and leaving the store at most half full; copies them only once they are taken.
+    /// evicting; copies them only once they are taken.
     pub fn insert_pushed(&mut self, key: Key, version: u64, bytes: &[u8]) -> Result<(), Refused> {
         if self.contains(key, version) {
             return Err(Refused::Held);
         }
-        if self.bytes + bytes.len() as u64 > self.cap / 2 {
+        if self.bytes + bytes.len() as u64 > self.cap {
             return Err(Refused::Full);
         }
         self.put(key, version, bytes.into(), true);
@@ -116,6 +136,9 @@ impl Store {
         self.tick += 1;
         self.bytes += bytes.len() as u64;
         self.lru.insert(self.tick, key);
+        if pushed {
+            self.unread.insert(self.tick, key);
+        }
         self.chunks.insert(
             key,
             Chunk {
@@ -125,20 +148,25 @@ impl Store {
                 pushed,
             },
         );
+        // Unread pushed chunks go first, oldest first; then the least recently used.
         while self.bytes > self.cap {
-            let Some((_, oldest)) = self.lru.pop_first() else {
+            let Some(&oldest) = self.unread.values().next().or(self.lru.values().next()) else {
                 break;
             };
-            if let Some(c) = self.chunks.remove(&oldest) {
-                self.bytes -= c.bytes.len() as u64;
-                self.evicted += 1;
+            if self.chunks[&oldest].pushed {
+                self.pushed_evicted += 1;
             }
+            self.remove(oldest);
+            self.evicted += 1;
         }
     }
 
     pub fn remove(&mut self, key: Key) {
         if let Some(c) = self.chunks.remove(&key) {
             self.lru.remove(&c.tick);
+            if c.pushed {
+                self.unread.remove(&c.tick);
+            }
             self.bytes -= c.bytes.len() as u64;
         }
     }
@@ -176,14 +204,58 @@ mod tests {
     }
 
     #[test]
-    fn pushed_chunks_fill_half_and_count_their_first_read() {
-        let mut s = Store::new(300);
+    fn pushed_chunks_fill_the_store_and_count_their_first_read() {
+        let mut s = Store::new(200);
         let b = bytes(100);
         assert_eq!(s.insert_pushed((1, 0), 1, &b), Ok(()));
         assert_eq!(s.insert_pushed((1, 0), 1, &b), Err(Refused::Held));
-        assert_eq!(s.insert_pushed((2, 0), 1, &b), Err(Refused::Full));
+        assert_eq!(s.insert_pushed((2, 0), 1, &b), Ok(()));
+        assert_eq!(s.insert_pushed((3, 0), 1, &b), Err(Refused::Full));
         s.get((1, 0), 1);
         s.get((1, 0), 1);
-        assert_eq!((s.pushed_read, s.evicted), (1, 0));
+        assert_eq!((s.bytes(), s.pushed_read, s.evicted), (200, 1, 0));
+    }
+
+    #[test]
+    fn a_read_evicts_unread_pushes_first_oldest_first() {
+        let mut s = Store::new(400);
+        s.insert((1, 0), 1, bytes(100)); // read, least recently used
+        s.insert_pushed((2, 0), 1, &bytes(100)).unwrap();
+        s.insert_pushed((3, 0), 1, &bytes(100)).unwrap();
+        s.insert_pushed((4, 0), 1, &bytes(100)).unwrap();
+        s.get((2, 0), 1); // read: an ordinary chunk from now on
+        s.insert((5, 0), 1, bytes(100));
+        assert!(!s.contains((3, 0), 1));
+        s.insert((6, 0), 1, bytes(100));
+        assert!(!s.contains((4, 0), 1));
+        assert_eq!((s.pushed_evicted, s.evicted), (2, 2));
+        // No unread push left: least recently used, the read 1 before the read push 2.
+        s.insert((7, 0), 1, bytes(100));
+        assert!(!s.contains((1, 0), 1) && s.contains((2, 0), 1));
+        assert_eq!((s.pushed_evicted, s.evicted, s.bytes()), (2, 3, 400));
+    }
+
+    #[test]
+    fn a_replaced_or_removed_push_leaves_the_unread_order() {
+        let mut s = Store::new(200);
+        s.insert_pushed((1, 0), 1, &bytes(100)).unwrap();
+        s.insert((1, 0), 2, bytes(100)); // a newer version read on demand
+        s.insert_pushed((2, 0), 1, &bytes(100)).unwrap();
+        s.remove((2, 0));
+        s.insert((3, 0), 1, bytes(100));
+        s.insert((4, 0), 1, bytes(100));
+        assert!(!s.contains((1, 0), 2));
+        assert_eq!((s.pushed_evicted, s.evicted), (0, 1));
+    }
+
+    #[test]
+    fn the_cap_follows_the_setting_within_its_bounds() {
+        let ram = 64 << 30;
+        assert_eq!(cap_for(None, ram), 4 << 30);
+        assert_eq!(cap_for(None, 1 << 30), 256 << 20);
+        assert_eq!(cap_for(None, 128 << 20), MIN_CAP);
+        assert_eq!(cap_for(Some(16 << 30), ram), 16 << 30);
+        assert_eq!(cap_for(Some(48 << 30), ram), 32 << 30);
+        assert_eq!(cap_for(Some(1 << 20), ram), MIN_CAP);
     }
 }

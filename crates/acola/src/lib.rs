@@ -409,6 +409,7 @@ fn run_build(
         .unwrap_or_default();
     let host_config = settings::Config::load(&settings::config_path(home))?.host(host);
     let breadth = breadth_threads(tree_config.breadth, &host_config)?;
+    let store_size = store_size(&host_config)?;
     // The agent reports an invalid `push_files`; here it only means none. The hints leave out
     // what it names even with the walk off.
     let push_files = tree_config.push_files().ok().flatten();
@@ -453,6 +454,7 @@ fn run_build(
             .filter(|_| breadth > 0)
             .map(|m| -> acola_local::breadth::Matcher { Arc::new(move |p: &Path| m.matches(p)) }),
         log_waits,
+        store_size,
     };
     let outcome = session::run(
         params,
@@ -523,6 +525,15 @@ fn breadth_threads(tree: Option<bool>, host: &settings::HostSettings) -> Result<
         Some(n) if n > max => Err(format!("breadth_threads: 0 to {max}, not {n}")),
         _ if tree == Some(false) || host.breadth == Some(false) => Ok(0),
         n => Ok(n.unwrap_or(1)),
+    }
+}
+
+/// The agent's content store from the host's `store_mib`, in bytes; none: the agent's default.
+fn store_size(host: &settings::HostSettings) -> Result<Option<u64>, String> {
+    let min = acola_proto::MIN_STORE >> 20;
+    match host.store_mib {
+        Some(n) if n < min => Err(format!("store_mib: at least {min}, not {n}")),
+        n => Ok(n.map(|n| n.saturating_mul(1 << 20))),
     }
 }
 
@@ -640,12 +651,13 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
         stat("coalesced")
     ));
     lines.push(format!(
-        "cache hits: content store {}; metadata cache - (M2)",
-        stat("store_hits")
+        "cache hits: content store {} ({} MiB); metadata cache - (M2)",
+        stat("store_hits"),
+        stat("store_size") >> 20
     ));
     lines.push(match &o.breadth {
         Some(b) => format!(
-            "push: {} listings, {} entries, {} pauses, {} files ({} B); agent: {} pages received, {} listings whole before asked, {} files stored ({} B), {} dropped{}, {} read, {} never read",
+            "push: {} listings, {} entries, {} pauses, {} files ({} B); agent: {} pages received, {} listings whole before asked, {} files stored ({} B), {} dropped{}, {} read, {} never read ({} evicted)",
             b.listings,
             b.entries,
             b.pauses,
@@ -658,7 +670,8 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
             stat("push_dropped"),
             drop_reasons(stat),
             stat("push_read"),
-            stat("push_files").saturating_sub(stat("push_read"))
+            stat("push_files").saturating_sub(stat("push_read")),
+            stat("push_evicted")
         ),
         None => "push: off".into(),
     });
@@ -962,7 +975,7 @@ pub fn main() -> ExitCode {
 mod tests {
     use super::{
         Duration, Instant, agent_candidates, breadth_threads, drop_reasons, exit_or_kill,
-        fuse_line, install_command,
+        fuse_line, install_command, store_size,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1073,6 +1086,20 @@ mod tests {
         );
         assert!(breadth_threads(None, &host(None, Some(5))).is_err());
         assert!(breadth_threads(Some(false), &host(None, Some(5))).is_err());
+    }
+
+    #[test]
+    fn store_size_from_the_setting() {
+        let host = |store_mib| acola_link::settings::HostSettings {
+            store_mib,
+            ..Default::default()
+        };
+        assert_eq!(store_size(&host(None)), Ok(None));
+        assert_eq!(store_size(&host(Some(64))), Ok(Some(64 << 20)));
+        assert_eq!(store_size(&host(Some(8192))), Ok(Some(8 << 30)));
+        assert_eq!(store_size(&host(Some(u64::MAX))), Ok(Some(u64::MAX)));
+        let e = store_size(&host(Some(10))).unwrap_err();
+        assert!(e.contains("store_mib") && e.contains("64"), "{e}");
     }
 
     #[test]

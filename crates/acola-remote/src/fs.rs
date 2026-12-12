@@ -137,11 +137,14 @@ pub struct Counters {
     /// Waits that joined a request already in flight.
     pub coalesced: u64,
     pub store_hits: u64,
+    /// The content store's cap in bytes.
+    pub store_size: u64,
     /// Pushed contents (D12, source 6): files kept in the store and their bytes, files dropped,
-    /// and files the build then read from the store.
+    /// files the build then read from the store, and files evicted before that.
     pub push_files: u64,
     pub push_bytes: u64,
     pub push_read: u64,
+    pub push_evicted: u64,
     /// Pushes dropped, by [`Dropped`] reason.
     pub push_dropped_by: [u64; Dropped::ALL.len()],
     /// Time operations waited on the network, metadata and data (C1, C2).
@@ -170,7 +173,7 @@ pub enum Dropped {
     Stale,
     /// The store held it already: the build read it on demand first.
     Held,
-    /// No room in half the store.
+    /// No room in the store without evicting.
     Full,
 }
 
@@ -211,10 +214,12 @@ impl Counters {
             ("data_misses", self.data_misses),
             ("coalesced", self.coalesced),
             ("store_hits", self.store_hits),
+            ("store_size", self.store_size),
             ("push_files", self.push_files),
             ("push_bytes", self.push_bytes),
             ("push_dropped", self.push_dropped()),
             ("push_read", self.push_read),
+            ("push_evicted", self.push_evicted),
             ("stall_meta_ns", self.stall_meta_ns),
             ("stall_data_ns", self.stall_data_ns),
             ("waits_dropped", self.waits_dropped),
@@ -971,7 +976,9 @@ impl Fs {
     pub fn stats(&self) -> Counters {
         let s = self.lock();
         Counters {
+            store_size: s.store.cap(),
             push_read: s.store.pushed_read,
+            push_evicted: s.store.pushed_evicted,
             ..s.stats.clone()
         }
     }

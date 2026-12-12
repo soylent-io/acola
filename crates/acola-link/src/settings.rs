@@ -8,6 +8,7 @@
 //! [hosts.build]
 //! ssh_command = "ssh -F ~/.ssh/build_config"   # a string is split into words
 //! breadth_threads = 2                           # listings pushed ahead (native-protocol D12)
+//! store_mib = 8192                              # the agent's content store, in MiB
 //!
 //! [hosts.slow]
 //! breadth = false                               # none pushed ahead to this host
@@ -48,6 +49,8 @@ pub struct HostSettings {
     pub breadth: Option<bool>,
     /// Threads of that walk; 0 turns it off.
     pub breadth_threads: Option<usize>,
+    /// The agent's content store, in MiB; absent: the agent's default.
+    pub store_mib: Option<u64>,
 }
 
 /// `~/.config/acola/config.toml`, the parts the link reads.
@@ -75,7 +78,8 @@ fn segment(k: &str) -> String {
 }
 
 /// The key paths of `table` other than the top-level `hosts` and, inside it, each host's
-/// `ssh_command`, `connect`, `breadth` and `breadth_threads`. An unknown table is named once, not walked.
+/// `ssh_command`, `connect`, `breadth`, `breadth_threads` and `store_mib`. An unknown table is
+/// named once, not walked.
 fn unknown_keys(table: &toml::Table) -> Vec<String> {
     let mut out = Vec::new();
     for (k, v) in table {
@@ -88,7 +92,7 @@ fn unknown_keys(table: &toml::Table) -> Vec<String> {
                     for key in host.keys().filter(|k| {
                         !matches!(
                             k.as_str(),
-                            "ssh_command" | "connect" | "breadth" | "breadth_threads"
+                            "ssh_command" | "connect" | "breadth" | "breadth_threads" | "store_mib"
                         )
                     }) {
                         out.push(format!("hosts.{}.{}", segment(name), segment(key)));
@@ -247,10 +251,14 @@ mod tests {
         assert_eq!(c.unknown, ["daemon", "hosts.h.extra", "hosts.h.ssh_comand"]);
         assert_eq!(c.host("h").ssh_command, Some(Command::Line("ssh".into())));
         assert!(Config::parse("").unwrap().unknown.is_empty());
-        let b = Config::parse("[hosts.h]\nbreadth = false\nbreadth_threads = 2\n").unwrap();
+        let b =
+            Config::parse("[hosts.h]\nbreadth = false\nbreadth_threads = 2\nstore_mib = 8192\n")
+                .unwrap();
         assert!(b.unknown.is_empty());
         assert_eq!(b.host("h").breadth, Some(false));
         assert_eq!(b.host("h").breadth_threads, Some(2));
+        assert_eq!(b.host("h").store_mib, Some(8192));
+        assert!(Config::parse("[hosts.h]\nstore_mib = -1\n").is_err());
         let odd = Config::parse("[hosts.\"my.host\"]\n\"a b\" = 1\n\"q\\\"\" = 2\n").unwrap();
         assert_eq!(
             odd.unknown,

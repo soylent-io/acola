@@ -694,9 +694,10 @@ Sources, highest confidence first:
    `predictive-push` spec.
 6. Pattern push: the walk of source 5 also pushes the contents of files that match `push_files`
    in `.acola` (build-description files such as `**/Kconfig*`), as DATA in C4 after their
-   listing, up to 256 KiB a file, as long as the agent's store keeps them (half of it). The
+   listing, up to 256 KiB a file, as long as the agent's store keeps them. The
    archived change `2026-12-06-file-push` holds its design, settings and gate; change
-   `push-uncapped` removes its cap of 64 MiB a session. The requirements are in the main
+   `push-uncapped` removed its cap of 64 MiB a session; change `store-size` lets pushes fill the
+   whole store and makes its size a host setting. The requirements are in the main
    `predictive-push` spec.
 
 Scheduling:
