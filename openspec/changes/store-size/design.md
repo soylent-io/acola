@@ -3,10 +3,11 @@
 ## Context
 
 The agent keeps file contents in a RAM store (native-protocol D10): 256 KiB chunks, one LRU
-order, a cap of min(25% of RAM, 4 GiB) and at least 64 MiB, allocated as chunks arrive. A read
-on demand is stored and evicts above the cap. A pushed file (D12 source 6) is stored only while
-the store stays at most half full, without evicting; otherwise it is dropped as `no room`. D10
-already says pushed content nobody used is evicted first; the store does not do that yet.
+order, a cap of min(25% of RAM, 4 GiB) and at least 64 MiB, allocated as chunks arrive [v]
+(`store.rs` at 4c4b0a3, read 2026-12-12). A read on demand is stored and evicts above the cap. A
+pushed file (D12 source 6) is stored only while the store stays at most half full, without
+evicting; otherwise it is dropped as `no room` [v] (same). D10 already says pushed content nobody
+used is evicted first; the store does not do that yet [v] (same).
 
 ## Decisions
 
@@ -34,7 +35,7 @@ already says pushed content nobody used is evicted first; the store does not do 
 - So pushes never cost the build a chunk it read, as the half ensured, and they use the room the
   build does not.
 - The store counts the pushed chunks evicted unread. Pushed files are at most 256 KiB, one chunk
-  each, so chunks are files.
+  each, so chunks are files [v] (the walk skips larger files, `docs/usage.md`; CHUNK is 256 KiB).
 
 ### S4. `--stats`
 
@@ -47,7 +48,7 @@ already says pushed content nobody used is evicted first; the store does not do 
   files the build was about to read] → those are read on demand, as a dropped push would be;
   `--stats` counts them.
 - [`store_mib` above what the host can spare] → bounded by half the RAM; the store allocates only
-  what it holds.
+  what it holds [v] (`Store::new` allocates no chunk; unit test of the bound, 2026-12-12).
 
 ## Verification
 

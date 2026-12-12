@@ -651,9 +651,13 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
         stat("coalesced")
     ));
     lines.push(format!(
-        "cache hits: content store {} ({} MiB); metadata cache - (M2)",
+        "cache hits: content store {} ({}); metadata cache - (M2)",
         stat("store_hits"),
-        stat("store_size") >> 20
+        // An agent from before `store_size` sends none.
+        match stat("store_size") >> 20 {
+            0 => "- MiB".to_string(),
+            m => format!("{m} MiB"),
+        }
     ));
     lines.push(match &o.breadth {
         Some(b) => format!(
