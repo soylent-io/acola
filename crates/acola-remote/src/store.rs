@@ -4,14 +4,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use acola_proto::MIN_STORE;
+
 /// A file up to this size moves whole; larger files move in chunks of this size (D1).
 pub use acola_proto::CHUNK;
 
-/// The smallest cap.
-pub use acola_proto::MIN_STORE as MIN_CAP;
-
 /// The cap: the client's `asked` (`store_mib`) up to half of RAM, else min(25% of RAM, 4 GiB);
-/// at least [`MIN_CAP`] either way.
+/// at least [`MIN_STORE`] either way.
 pub fn cap(asked: Option<u64>) -> u64 {
     cap_for(asked, physical_ram().unwrap_or(4 << 30))
 }
@@ -19,7 +18,7 @@ pub fn cap(asked: Option<u64>) -> u64 {
 fn cap_for(asked: Option<u64>, ram: u64) -> u64 {
     asked
         .map_or((ram / 4).min(4 << 30), |a| a.min(ram / 2))
-        .max(MIN_CAP)
+        .max(MIN_STORE)
 }
 
 fn physical_ram() -> Option<u64> {
@@ -40,9 +39,8 @@ struct Chunk {
     bytes: Arc<[u8]>,
     /// The file's version (D3) the bytes were read at.
     version: u64,
+    /// Its key in `unread` or `lru`.
     tick: u64,
-    /// Pushed (D12) and not read yet.
-    pushed: bool,
 }
 
 /// Why [`Store::insert_pushed`] refused a push.
@@ -56,10 +54,10 @@ pub enum Refused {
 
 pub struct Store {
     chunks: HashMap<Key, Chunk>,
-    /// Use order: tick → key.
-    lru: BTreeMap<u64, Key>,
-    /// Pushed chunks not read yet, by arrival: evicted before the rest.
+    /// Pushed chunks (D12) not read yet, by arrival: evicted before `lru`'s.
     unread: BTreeMap<u64, Key>,
+    /// The other chunks in use order: tick → key. A chunk is in one of the two.
+    lru: BTreeMap<u64, Key>,
     tick: u64,
     bytes: u64,
     cap: u64,
@@ -99,12 +97,12 @@ impl Store {
         if c.version != version {
             return None;
         }
-        if std::mem::take(&mut c.pushed) {
+        if self.unread.remove(&c.tick).is_some() {
             self.pushed_read += 1;
-            self.unread.remove(&c.tick);
+        } else {
+            self.lru.remove(&c.tick);
         }
         self.tick += 1;
-        self.lru.remove(&c.tick);
         c.tick = self.tick;
         self.lru.insert(self.tick, key);
         Some(c.bytes.clone())
@@ -135,37 +133,38 @@ impl Store {
         self.remove(key);
         self.tick += 1;
         self.bytes += bytes.len() as u64;
-        self.lru.insert(self.tick, key);
         if pushed {
-            self.unread.insert(self.tick, key);
+            &mut self.unread
+        } else {
+            &mut self.lru
         }
+        .insert(self.tick, key);
         self.chunks.insert(
             key,
             Chunk {
                 bytes,
                 version,
                 tick: self.tick,
-                pushed,
             },
         );
-        // Unread pushed chunks go first, oldest first; then the least recently used.
         while self.bytes > self.cap {
-            let Some(&oldest) = self.unread.values().next().or(self.lru.values().next()) else {
+            let Some(((_, oldest), unread)) = (self.unread.pop_first().map(|e| (e, true)))
+                .or_else(|| self.lru.pop_first().map(|e| (e, false)))
+            else {
                 break;
             };
-            if self.chunks[&oldest].pushed {
-                self.pushed_evicted += 1;
+            if let Some(c) = self.chunks.remove(&oldest) {
+                self.bytes -= c.bytes.len() as u64;
+                self.evicted += 1;
+                self.pushed_evicted += u64::from(unread);
             }
-            self.remove(oldest);
-            self.evicted += 1;
         }
     }
 
     pub fn remove(&mut self, key: Key) {
         if let Some(c) = self.chunks.remove(&key) {
-            self.lru.remove(&c.tick);
-            if c.pushed {
-                self.unread.remove(&c.tick);
+            if self.unread.remove(&c.tick).is_none() {
+                self.lru.remove(&c.tick);
             }
             self.bytes -= c.bytes.len() as u64;
         }
@@ -253,9 +252,9 @@ mod tests {
         let ram = 64 << 30;
         assert_eq!(cap_for(None, ram), 4 << 30);
         assert_eq!(cap_for(None, 1 << 30), 256 << 20);
-        assert_eq!(cap_for(None, 128 << 20), MIN_CAP);
+        assert_eq!(cap_for(None, 128 << 20), MIN_STORE);
         assert_eq!(cap_for(Some(16 << 30), ram), 16 << 30);
         assert_eq!(cap_for(Some(48 << 30), ram), 32 << 30);
-        assert_eq!(cap_for(Some(1 << 20), ram), MIN_CAP);
+        assert_eq!(cap_for(Some(1 << 20), ram), MIN_STORE);
     }
 }
