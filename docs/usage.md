@@ -179,7 +179,9 @@ acola --forget buildhost
 `--stats` prints after the build's output: transport and cipher, round-trip time and rate, the
 time the build waited on the network (metadata and data), requests and misses, content-store
 hits, listings and files pushed ahead of the build (and how many pushed files the build read), results sent and skipped, the FUSE options the build host's kernel did not grant (a line
-only when there are some), and messages and bytes per priority class each way.
+only when there are some), the FUSE requests that reached the agent per opcode with the time to
+their replies, largest first (summed over requests, so parallel requests can exceed the wall time
+printed beside it), and messages and bytes per priority class each way.
 
 Its last two lines are push hints. `chained reads` counts the waits on the link the build made
 while mostly alone on it, so that it ran them one after another, for file contents and for
@@ -236,6 +238,9 @@ one per hint (`0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN`).
   at most half the host's RAM. When the store is full, a read evicts pushed files nobody has
   read yet first, oldest first, then the least recently used content; `--stats` gives the store's size and,
   after `never read`, how many pushed files were evicted unread.
+- The agent reads FUSE requests on one thread. `fuse_queues = N` in a host's entry of
+  `~/.config/acola/config.toml` reads them on N threads, each with its own cloned `/dev/fuse`
+  descriptor (0 to 256; 0 means one per CPU of the host; at most one per CPU).
 - Standard input is `/dev/null`.
 
 ## Tests

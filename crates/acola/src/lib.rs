@@ -410,6 +410,7 @@ fn run_build(
     let host_config = settings::Config::load(&settings::config_path(home))?.host(host);
     let breadth = breadth_threads(tree_config.breadth, &host_config)?;
     let store_size = store_size(&host_config)?;
+    let fuse_queues = fuse_queues(&host_config)?;
     // The agent reports an invalid `push_files`; here it only means none. The hints leave out
     // what it names even with the walk off.
     let push_files = tree_config.push_files().ok().flatten();
@@ -455,6 +456,7 @@ fn run_build(
             .map(|m| -> acola_local::breadth::Matcher { Arc::new(move |p: &Path| m.matches(p)) }),
         log_waits,
         store_size,
+        fuse_queues,
     };
     let outcome = session::run(
         params,
@@ -525,6 +527,17 @@ fn breadth_threads(tree: Option<bool>, host: &settings::HostSettings) -> Result<
         Some(n) if n > max => Err(format!("breadth_threads: 0 to {max}, not {n}")),
         _ if tree == Some(false) || host.breadth == Some(false) => Ok(0),
         n => Ok(n.unwrap_or(1)),
+    }
+}
+
+/// The agent's readers of `/dev/fuse` from the host's `fuse_queues`; none: the agent's default.
+fn fuse_queues(host: &settings::HostSettings) -> Result<Option<u32>, String> {
+    match host.fuse_queues {
+        Some(n) if n > acola_proto::FUSE_QUEUES_MAX => Err(format!(
+            "fuse_queues: 0 to {}, not {n}",
+            acola_proto::FUSE_QUEUES_MAX
+        )),
+        n => Ok(n),
     }
 }
 
@@ -697,6 +710,7 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
         stat("errors")
     ));
     lines.extend(fuse_line(&o.stats));
+    lines.extend(fuse_requests_line(&o.stats, o.elapsed));
     for c in &o.classes {
         lines.push(format!(
             "{:?}: sent {} msgs {} B, received {} msgs {} B",
@@ -714,6 +728,38 @@ fn fuse_line(stats: &[(String, u64)]) -> Option<String> {
         .filter_map(|(n, _)| n.strip_prefix(acola_proto::FUSE_SKIPPED))
         .collect();
     (!items.is_empty()).then(|| format!("fuse options skipped: {}", items.join(", ")))
+}
+
+/// The `--stats` line for FUSE requests per opcode (fuse-dispatch F1), largest time to reply
+/// first, from the agent's `fuse_<op>` and `fuse_<op>_ns` entries; none from an agent that sends
+/// none.
+fn fuse_requests_line(stats: &[(String, u64)], wall: Duration) -> Option<String> {
+    let get = |name: &str| stats.iter().find(|(n, _)| n == name).map(|&(_, v)| v);
+    let mut ops: Vec<(&str, u64, u64)> = stats
+        .iter()
+        .filter_map(|(n, count)| {
+            let op = n.strip_prefix("fuse_")?;
+            let ns = get(&format!("{n}_ns"))?;
+            Some((op, *count, ns))
+        })
+        .collect();
+    if ops.is_empty() {
+        return None;
+    }
+    ops.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)));
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let (requests, ns) = ops.iter().fold((0, 0), |(r, t), &(_, c, n)| (r + c, t + n));
+    let queues = get("fuse_queues").map_or(String::new(), |q| format!(", queues {q}"));
+    let each: Vec<String> = ops
+        .iter()
+        .map(|(op, c, n)| format!("{op} {c} ({:.1} ms)", ms(*n)))
+        .collect();
+    Some(format!(
+        "fuse: {requests} requests, {:.1} ms to reply (wall {:.1} ms{queues}): {}",
+        ms(ns),
+        wall.as_secs_f64() * 1e3,
+        each.join(", ")
+    ))
 }
 
 /// The architecture of a Linux host from its `uname -sm`, as release binaries name it.
@@ -986,7 +1032,7 @@ pub fn main() -> ExitCode {
 mod tests {
     use super::{
         Duration, Instant, agent_candidates, breadth_threads, drop_reasons, exit_or_kill,
-        fuse_line, install_command, store_size,
+        fuse_line, fuse_queues, fuse_requests_line, install_command, store_size,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1061,6 +1107,29 @@ mod tests {
     }
 
     #[test]
+    fn fuse_requests_line_orders_opcodes_by_time() {
+        let s = |n: &str, v| (n.to_string(), v);
+        let wall = Duration::from_millis(2500);
+        assert_eq!(fuse_requests_line(&[s("reads", 3)], wall), None);
+        let stats = [
+            s("fuse_skipped FUSE_MAX_PAGES", 1),
+            s("fuse_lookup", 10),
+            s("fuse_lookup_ns", 2_000_000),
+            s("fuse_read", 4),
+            s("fuse_read_ns", 6_500_000),
+            s("fuse_forget", 3),
+            s("fuse_forget_ns", 0),
+            s("fuse_queues", 2),
+        ];
+        assert_eq!(
+            fuse_requests_line(&stats, wall).as_deref(),
+            Some(
+                "fuse: 17 requests, 8.5 ms to reply (wall 2500.0 ms, queues 2): read 4 (6.5 ms), lookup 10 (2.0 ms), forget 3 (0.0 ms)"
+            )
+        );
+    }
+
+    #[test]
     fn exit_or_kill_waits_then_kills() {
         let mut quick = Command::new("true").spawn().unwrap();
         exit_or_kill(&mut quick, Duration::from_secs(5), || false);
@@ -1110,6 +1179,19 @@ mod tests {
         assert_eq!(store_size(&host(Some(u64::MAX))), Ok(Some(u64::MAX)));
         let e = store_size(&host(Some((64 << 20) - 1))).unwrap_err();
         assert!(e.contains("store_size") && e.contains("64M"), "{e}");
+    }
+
+    #[test]
+    fn fuse_queues_from_the_setting() {
+        let host = |n| acola_link::settings::HostSettings {
+            fuse_queues: n,
+            ..Default::default()
+        };
+        assert_eq!(fuse_queues(&host(None)), Ok(None));
+        assert_eq!(fuse_queues(&host(Some(0))), Ok(Some(0)));
+        assert_eq!(fuse_queues(&host(Some(256))), Ok(Some(256)));
+        let e = fuse_queues(&host(Some(1000))).unwrap_err();
+        assert!(e.contains("fuse_queues") && e.contains("1000"), "{e}");
     }
 
     #[test]

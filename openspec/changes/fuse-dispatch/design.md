@@ -22,14 +22,17 @@ Per-CPU queues in the kernel need FUSE over io_uring (D28, task 9.2).
   including the time a deferred reply waits on the network. A guard taken when the request
   arrives and moved into the reply callback records on drop, so every path counts once,
   replied, failed or dropped.
-- Opcodes counted: lookup, getattr, setattr, readlink, mkdir, unlink, rmdir, symlink, rename,
-  link, open, read, write, flush, release, fsync, opendir, readdir, readdirplus, releasedir,
-  statfs, create, and the rest as `other`. Counters are atomics in a fixed array, so many readers
-  never share a lock for them.
+- Opcodes counted: every one the adapter implements (lookup, getattr, setattr, readlink, mknod,
+  mkdir, unlink, rmdir, symlink, rename, link, open, read, write, flush, release, fsync, opendir,
+  readdir, readdirplus, releasedir, statfs, create) and forget, which has no reply and so no
+  time; `fuser` passes a BATCH_FORGET to `forget` node by node, so forget counts nodes. The
+  others get ENOSYS from `fuser`, after which the kernel stops sending most of them (getxattr,
+  access); they are not counted. Counters are atomics in a fixed array, so many readers never
+  share a lock for them.
 - The agent sends two stats per opcode with a non-zero count in EXIT: `fuse_<op>` (requests) and
   `fuse_<op>_ns` (time to reply), and `fuse_queues`. An older client ignores unknown names.
-- `--stats` prints one line, opcodes by time, largest first: `fuse: 812,340 requests, 41.2 s to
-  reply (wall 63.0 s, 2 queues): lookup 402,113 (12.1 s), read ...`. The wall time is the client's
+- `--stats` prints one line, opcodes by time, largest first: `fuse: 812340 requests, 41200.0 ms
+  to reply (wall 63000.0 ms, queues 2): lookup 402113 (12100.0 ms), read ...`. The wall time is the client's
   from RUN to EXIT; the time to reply is summed over requests, so with parallel requests it can
   exceed it. That ratio is task 9.6's counter. Time a request waits in the kernel's queue before
   a reader takes it, and the kernel's own work, are not in it.
@@ -67,7 +70,7 @@ Per-CPU queues in the kernel need FUSE over io_uring (D28, task 9.2).
 
 ## Verification
 
-- Unit tests: the meter (counts, time, `other`), the stats list, the `--stats` line, the
+- Unit tests: the meter (counts, time, a reply never sent), the stats list, the `--stats` line, the
   setting's parse and refusal, the HELLO tag, the agent's cap.
 - The smoke suite on a Linux build host with `fuse_queues = 1` and `= 2`: same results.
 - Tasks 1.3–1.5 are measurements on the corpus, through the benchmark session.

@@ -510,6 +510,7 @@ mod tests {
             journal: None,
             decodes: None,
             store_size: Some(1 << 30),
+            fuse_queues: Some(2),
         };
         let remote = remote_hello(head(5, 3, b"y", caps::LANES));
         let mut frames = Vec::new();

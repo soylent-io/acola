@@ -81,6 +81,8 @@ struct Shared {
     run: Mutex<Option<RunCmd>>,
     /// The process group to signal, once the build runs, and the signal waiting for it.
     signal: Mutex<(Option<u32>, Option<i32>)>,
+    /// HELLO's `fuse_queues`.
+    fuse_queues: OnceLock<Option<u32>>,
     bye: AtomicBool,
     cv: Condvar,
     lock: Mutex<()>,
@@ -181,6 +183,7 @@ fn frame(h: &Handle, s: &Shared, opts: &Options, ty: u8, body: &[u8]) -> Result<
                 Arc::new(CopyThread::new()?),
             );
             let _ = s.fs.set(fs);
+            let _ = s.fuse_queues.set(hello.fuse_queues);
             let _ = s.work.set(work);
             let _ = s.tree.set(tree);
             h.send(Job::message(&RemoteMsg::Hello(RemoteHello {
@@ -280,11 +283,17 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let mut build = platform::launch(&launch)?;
     let fuse_fs = crate::fuse::Fuse::new(fs.clone());
     let fuse_skipped = fuse_fs.skipped.clone();
+    let fuse_meter = fuse_fs.meter.clone();
+    let cpus = thread::available_parallelism().map_or(1, |n| n.get());
+    let queues = fuse_queues(s.fuse_queues.get().copied().flatten(), cpus);
+    let mut config = fuser::Config::default();
+    config.n_threads = Some(queues);
+    config.clone_fd = queues > 1;
     let session = fuser::Session::from_fd(
         fuse_fs,
         build.fuse.try_clone()?,
         fuser::SessionACL::All,
-        fuser::Config::default(),
+        config,
     )?;
     let fuse = thread::Builder::new()
         .name("acola-fuse".into())
@@ -387,7 +396,9 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     stop.store(true, Ordering::SeqCst);
     let _ = uploader.join();
     let stats = fs.stats();
-    let list: Vec<(&str, u64)> = stats.list();
+    let mut list: Vec<(&str, u64)> = stats.list();
+    list.extend(fuse_meter.list());
+    list.push(("fuse_queues", queues as u64));
     // One entry per FUSE option the kernel did not grant; an older client ignores them.
     let skipped: Vec<String> = fuse_skipped
         .lock()
@@ -414,6 +425,17 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     })));
     s.wait(h, Duration::from_secs(600), || s.bye.load(Ordering::SeqCst));
     Ok(())
+}
+
+/// Readers of `/dev/fuse` (fuse-dispatch F2): HELLO's `asked`, 0 meaning one per CPU, at most
+/// `cpus`; 1 when not asked.
+fn fuse_queues(asked: Option<u32>, cpus: usize) -> usize {
+    match asked {
+        None => 1,
+        Some(0) => cpus,
+        Some(n) => (n as usize).min(cpus),
+    }
+    .max(1)
 }
 
 /// Why the FUSE session ended, if not cleanly: its error, or its panic's message.
@@ -483,6 +505,15 @@ mod tests {
     use acola_proto::{Attr, Kind, LocalHello, Secret};
 
     #[test]
+    fn fuse_queues_capped_at_the_cpus() {
+        assert_eq!(fuse_queues(None, 8), 1);
+        assert_eq!(fuse_queues(Some(0), 8), 8);
+        assert_eq!(fuse_queues(Some(2), 8), 2);
+        assert_eq!(fuse_queues(Some(256), 8), 8);
+        assert_eq!(fuse_queues(Some(1), 1), 1);
+    }
+
+    #[test]
     fn the_fuse_session_end_says_why() {
         assert_eq!(fuse_end(Ok(Ok(()))), None);
         assert_eq!(
@@ -540,6 +571,7 @@ mod tests {
             journal: None,
             decodes: Some(acola_proto::hello::Codes::of(&[0x01]).0),
             store_size: None,
+            fuse_queues: None,
         })));
         h.close();
         let e = agent.join().unwrap().unwrap_err().to_string();

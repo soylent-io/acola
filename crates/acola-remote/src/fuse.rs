@@ -15,7 +15,8 @@ use fuser::{
     ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 
-use crate::fs::{Attr, Errno, Fs, SetAttrs};
+use crate::fs::{Attr, Errno, Fs, Opened, SetAttrs};
+use crate::meter::{Meter, Op, Timed};
 
 /// Kernel timeouts of entries and attributes (D10).
 const TTL: Duration = Duration::from_secs(3600);
@@ -36,6 +37,8 @@ pub struct Fuse {
     fs: Arc<Fs>,
     /// The options the kernel did not offer, for `--stats`.
     pub skipped: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Requests per opcode, for `--stats`.
+    pub meter: Arc<Meter>,
 }
 
 impl Fuse {
@@ -43,6 +46,7 @@ impl Fuse {
         Fuse {
             fs,
             skipped: Arc::default(),
+            meter: Arc::default(),
         }
     }
 }
@@ -133,10 +137,11 @@ impl Filesystem for Fuse {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let t = self.meter.start(Op::Lookup);
         self.fs.lookup(
             parent.0,
             name.as_bytes(),
-            Box::new(move |r| match r {
+            timed(t, move |r| match r {
                 Ok(Some(a)) => reply.entry(&TTL, &file_attr(&a), Generation(0)),
                 // A negative entry, cached by the kernel (D10).
                 Ok(None) => {
@@ -157,7 +162,13 @@ impl Filesystem for Fuse {
         );
     }
 
+    /// Also called for each node of a BATCH_FORGET.
+    fn forget(&self, _req: &Request, _ino: INodeNo, _nlookup: u64) {
+        self.meter.count(Op::Forget);
+    }
+
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        let _t = self.meter.start(Op::Getattr);
         match self.fs.getattr(ino.0) {
             Ok(a) => reply.attr(&TTL, &file_attr(&a)),
             Err(e) => reply.error(errno(e)),
@@ -183,6 +194,7 @@ impl Filesystem for Fuse {
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
+        let t = self.meter.start(Op::Setattr);
         let set = SetAttrs {
             mode,
             size,
@@ -192,7 +204,7 @@ impl Filesystem for Fuse {
         self.fs.setattr(
             ino.0,
             set,
-            Box::new(move |r| match r {
+            timed(t, move |r| match r {
                 Ok(a) => reply.attr(&TTL, &file_attr(&a)),
                 Err(e) => reply.error(errno(e)),
             }),
@@ -200,6 +212,7 @@ impl Filesystem for Fuse {
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        let _t = self.meter.start(Op::Readlink);
         match self.fs.readlink(ino.0) {
             Ok(t) => reply.data(&t),
             Err(e) => reply.error(errno(e)),
@@ -217,6 +230,7 @@ impl Filesystem for Fuse {
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
+        let _t = self.meter.start(Op::Mknod);
         reply.error(FuseErrno::EPERM);
     }
 
@@ -230,22 +244,25 @@ impl Filesystem for Fuse {
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
+        let t = self.meter.start(Op::Mkdir);
         self.fs.mkdir(
             parent.0,
             name.as_bytes(),
             mode & !umask,
-            Box::new(move |r| entry(reply, r)),
+            timed(t, move |r| entry(reply, r)),
         );
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let t = self.meter.start(Op::Unlink);
         self.fs
-            .unlink(parent.0, name.as_bytes(), false, empty(reply));
+            .unlink(parent.0, name.as_bytes(), false, empty(reply, t));
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let t = self.meter.start(Op::Rmdir);
         self.fs
-            .unlink(parent.0, name.as_bytes(), true, empty(reply));
+            .unlink(parent.0, name.as_bytes(), true, empty(reply, t));
     }
 
     fn symlink(
@@ -257,11 +274,12 @@ impl Filesystem for Fuse {
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
+        let t = self.meter.start(Op::Symlink);
         self.fs.symlink(
             parent.0,
             link_name.as_bytes(),
             target.as_os_str().as_bytes(),
-            Box::new(move |r| entry(reply, r)),
+            timed(t, move |r| entry(reply, r)),
         );
     }
 
@@ -276,13 +294,14 @@ impl Filesystem for Fuse {
         _owner: Option<fuser::Owner>,
         reply: ReplyEmpty,
     ) {
+        let t = self.meter.start(Op::Rename);
         self.fs.rename(
             parent.0,
             name.as_bytes(),
             newparent.0,
             newname.as_bytes(),
             flags.bits(),
-            empty(reply),
+            empty(reply, t),
         );
     }
 
@@ -294,11 +313,12 @@ impl Filesystem for Fuse {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
+        let t = self.meter.start(Op::Link);
         self.fs.link(
             ino.0,
             newparent.0,
             newname.as_bytes(),
-            Box::new(move |r| entry(reply, r)),
+            timed(t, move |r| entry(reply, r)),
         );
     }
 
@@ -310,6 +330,7 @@ impl Filesystem for Fuse {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
+        let t = self.meter.start(Op::Open);
         let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
         let truncate = flags.0 & libc::O_TRUNC != 0;
         let append = flags.0 & libc::O_APPEND != 0;
@@ -324,7 +345,7 @@ impl Filesystem for Fuse {
             // `RWF_APPEND` on a handle without it, `pwritev2` with `RWF_NOAPPEND` on a
             // direct I/O append handle, and the file offset after an append on one, which
             // follows the kernel's size.
-            Box::new(move |r| match r {
+            timed(t, move |r: Result<Opened, Errno>| match r {
                 Ok(o) if o.direct_io => {
                     reply.opened(FileHandle(o.fh), FopenFlags::FOPEN_DIRECT_IO);
                 }
@@ -345,11 +366,12 @@ impl Filesystem for Fuse {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        let t = self.meter.start(Op::Read);
         self.fs.read(
             ino.0,
             offset,
             size,
-            Box::new(move |r| match r {
+            timed(t, move |r: Result<Vec<u8>, Errno>| match r {
                 Ok(b) => reply.data(&b),
                 Err(e) => reply.error(errno(e)),
             }),
@@ -368,6 +390,7 @@ impl Filesystem for Fuse {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        let _t = self.meter.start(Op::Write);
         // The kernel appends at the size it has, which may be stale: see `open`.
         let r = if flags.0 & libc::O_APPEND != 0 {
             self.fs.append(fh.0, offset, data)
@@ -388,6 +411,7 @@ impl Filesystem for Fuse {
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
+        let _t = self.meter.start(Op::Flush);
         reply.ok();
     }
 
@@ -401,6 +425,7 @@ impl Filesystem for Fuse {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        let _t = self.meter.start(Op::Release);
         self.fs.release(fh.0);
         reply.ok();
     }
@@ -413,13 +438,15 @@ impl Filesystem for Fuse {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
+        let _t = self.meter.start(Op::Fsync);
         reply.ok();
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        let t = self.meter.start(Op::Opendir);
         self.fs.opendir(
             ino.0,
-            Box::new(move |r| match r {
+            timed(t, move |r| match r {
                 Ok(fh) => reply.opened(
                     FileHandle(fh),
                     FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_CACHE_DIR,
@@ -437,6 +464,7 @@ impl Filesystem for Fuse {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
+        let _t = self.meter.start(Op::Readdir);
         let Some(items) = self.fs.readdir(fh.0) else {
             return reply.error(FuseErrno::EBADF);
         };
@@ -462,6 +490,7 @@ impl Filesystem for Fuse {
         offset: u64,
         mut reply: ReplyDirectoryPlus,
     ) {
+        let _t = self.meter.start(Op::Readdirplus);
         let Some(items) = self.fs.readdir(fh.0) else {
             return reply.error(FuseErrno::EBADF);
         };
@@ -492,11 +521,13 @@ impl Filesystem for Fuse {
         _flags: OpenFlags,
         reply: ReplyEmpty,
     ) {
+        let _t = self.meter.start(Op::Releasedir);
         self.fs.releasedir(fh.0);
         reply.ok();
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let _t = self.meter.start(Op::Statfs);
         // The space builds can write: staging's file system.
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         let path = std::ffi::CString::new(self.fs.staging_dir().as_os_str().as_bytes())
@@ -529,11 +560,12 @@ impl Filesystem for Fuse {
         _owner: fuser::Owner,
         reply: ReplyCreate,
     ) {
+        let t = self.meter.start(Op::Create);
         self.fs.create(
             parent.0,
             name.as_bytes(),
             mode & !umask,
-            Box::new(move |r| match r {
+            timed(t, move |r| match r {
                 Ok((a, fh)) => reply.created(
                     &TTL,
                     &file_attr(&a),
@@ -547,8 +579,16 @@ impl Filesystem for Fuse {
     }
 }
 
-fn empty(reply: ReplyEmpty) -> crate::fs::Done<()> {
-    Box::new(move |r| match r {
+/// A reply callback that records its request's time when it is done with.
+fn timed<T>(t: Timed, f: impl FnOnce(Result<T, Errno>) + Send + 'static) -> crate::fs::Done<T> {
+    Box::new(move |r| {
+        f(r);
+        drop(t);
+    })
+}
+
+fn empty(reply: ReplyEmpty, t: Timed) -> crate::fs::Done<()> {
+    timed(t, move |r| match r {
         Ok(()) => reply.ok(),
         Err(e) => reply.error(errno(e)),
     })

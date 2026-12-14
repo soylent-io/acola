@@ -687,6 +687,7 @@ pub fn drive<R: Read + Send + 'static, W: Write + Send + 'static>(
         journal: None,
         decodes: acola_proto::hello::decodes::<RemoteMsg>(),
         store_size: None,
+        fuse_queues: None,
     })));
     let mut report = Report::default();
     match wait(&rx, &link, "the agent's HELLO", 60.0)? {

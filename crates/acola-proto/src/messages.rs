@@ -227,6 +227,9 @@ protocol! {
             /// The content store's size in bytes, from the host's `store_size` setting, which the
             /// agent bounds; absent: the agent's default.
             3 => store_size: u64,
+            /// Readers of `/dev/fuse`, from the host's `fuse_queues` setting; 0: one per online
+            /// CPU; absent: the agent's default (fuse-dispatch F2).
+            4 => fuse_queues: u32,
         }
         /// First frame on a direct socket (D17).
         Connect {
