@@ -211,3 +211,39 @@ the link back to the client. What each writes, from a Local build's tree on the 
    builder and wrote it back to the client's tree. With the builder's stat fields in the index,
    `git describe` no longer reads every tracked file again: this run read 1,413 files (46.8 MB)
    against 4,946 (67.9 MB). That confirms the index as the cause of the slow setup below.
+
+## FUSE requests
+
+FUSE requests that reached the agent per corpus build over the LAN, from `--stats` (native-protocol
+task 9.6, fuse-dispatch task 1.3): commit 8b7da0d as client and agent, one `/dev/fuse` queue,
+2026-12-14. Each row ran cold after `acola --forget`, then warm straight after (`buildkernel`
+reuses `kernel-toolchain`'s objdir). Wall is the row's total; requests and the open, flush and
+release share are the warm run's (cold differs by under 1%). Time to reply is summed over requests
+from their arrival in the agent to the reply, including waits on the network; the percentage is
+of the session's wall. Lookups and READDIRPLUS are the warm run's.
+
+| Project | Wall, cold / warm | FUSE requests | open, flush, release | Time to reply, cold / warm | of it in `read` | lookups / READDIRPLUS |
+|---|---:|---:|---:|---:|---:|---:|
+| acola PoC | 26.4 / 26.4 s | 419 | 38% | 0.0 / 0.0 s (0%) | 0.0 s | 163 / 2 |
+| curl | 24.7 / 24.7 s | 149k | 97% | 1.8 / 1.6 s (7%) | 0.6 s | 752 / 31 |
+| git | 6.9 / 6.8 s | 87k | 88% | 2.3 / 1.6 s (24%) | 1.0 s | 6462 / 497 |
+| git, release tarball | 6.4 / 6.4 s | 82k | 93% | 1.7 / 1.5 s (24%) | 0.9 s | 1957 / 451 |
+| Protocol Buffers | 57.1 / 57.1 s | 215k | 98% | 1.5 / 1.4 s (2%) | 0.5 s | 2422 / 46 |
+| Nushell | 128.0 / 128.0 s | 42k | 69% | 1.3 / 0.9 s (1%) | 0.8 s | 2378 / 946 |
+| Prometheus | 51.4 / 49.2 s | 17k | 67% | 0.4 / 0.3 s (1%) | 0.2 s | 926 / 547 |
+| pydantic-core | 71.3 / 71.1 s | 1156 | 37% | 0.1 / 0.0 s (0%) | 0.0 s | 292 / 80 |
+| TypeScript, npm | 19.0 / 18.9 s | 4165 | 61% | 2.4 / 3.3 s (18%) | 3.3 s | 449 / 61 |
+| TypeScript, Bun | 16.0 / 16.3 s | 4148 | 61% | 2.6 / 4.5 s (28%) | 4.5 s | 455 / 65 |
+| Apache Maven | 25.5 / 24.9 s | 92k | 30% | 0.8 / 0.6 s (3%) | 0.5 s | 618 / 3104 |
+| JUnit 5 | 126.0 / 123.7 s | 47k | 56% | 0.6 / 0.5 s (0%) | 0.3 s | 3707 / 1548 |
+| Jellyfin | 28.8 / 30.8 s | 22k | 43% | 2.8 / 3.0 s (10%) | 2.8 s | 2577 / 980 |
+| Linux `defconfig` | 117.0 / 117.1 s | 13.5M | 100% | 39.6 / 39.9 s (34%) | 3.3 s | 12k / 3795 |
+| Linux `allmodconfig` | 1449.9 / 1459.0 s | 171.2M | 100% | 564.9 / 562.7 s (39%) | 33.4 s | 95k / 9506 |
+| FreeBSD `buildworld` | 1446.8 / 1451.5 s | 12.2M | 96% | 84.6 / 74.5 s (5%) | 27.6 s | 256k / 8481 |
+| FreeBSD `kernel-toolchain` | 358.0 / 358.7 s | 939k | 96% | 7.4 / 8.0 s (2%) | 3.3 s | 20k / 785 |
+| FreeBSD `buildkernel` | 105.6 / 105.5 s | 3.9M | 90% | 31.4 / 27.6 s (26%) | 14.4 s | 106k / 6704 |
+
+The agent answered each open, flush and release in 2–15 µs on average per row (Linux: 2.7 µs); FLUSH did nothing but
+reply. The data requests (`reads` in `requests:`) were the same cold and warm, since the agent's
+store and metadata do not outlive a session. Raw `--stats` blocks: queue log
+`q37-fuse-dispatch-9.6`.

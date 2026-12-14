@@ -423,8 +423,10 @@ impl Filesystem for Fuse {
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
+        // Writes need no flush: ENOSYS makes the kernel stop sending FLUSH for the session
+        // (`no_flush`). It still writes back dirty pages at close.
         let _t = self.meter.start(Op::Flush);
-        reply.ok();
+        reply.error(FuseErrno::ENOSYS);
     }
 
     fn release(

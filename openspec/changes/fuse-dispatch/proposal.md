@@ -16,6 +16,8 @@ requests, and the agent reads `/dev/fuse` on one thread.
 - `fuse_queues` in a host's entry of `~/.config/acola/config.toml` sets how many threads read
   `/dev/fuse`, each on its own cloned descriptor (Linux); the client sends it in its HELLO.
   Default 1 until task 9.9's measurement sets it.
+- The agent answers FLUSH with ENOSYS, so the kernel stops sending it: task 9.6 found open,
+  flush and release of present files to be nearly all requests on C, C++ and kernel builds.
 - Measurements on the corpus over a LAN link: requests per opcode, cold and warm (9.6);
   dispatch rate with one and more queues on a 2-CPU and a many-core build host (9.1, 9.9).
   Their results go to native-protocol design.md D28 and D10, and decide which of tasks 9.2,

@@ -513,10 +513,12 @@ Remote → local:
   a complete listing are answered as negative entries (node id 0) with the same timeout; the
   kernel caches them, and a plain ENOENT is not cached [v].
 - `open` never goes over the network: acola answers it locally, or the kernel does not send it
-  (`NO_OPEN_SUPPORT`, below). FOPEN_KEEP_CACHE keeps the page cache across opens; `readdir` is
-  served from the listing and cached by the kernel (FOPEN_CACHE_DIR): a 1000-name listing is 41
-  READDIRPLUS, the `stat`s after it need no lookup, and a second listing sends no request, both
-  with open replies and without them (`NO_OPEN_SUPPORT`, `NO_OPENDIR_SUPPORT`) [v].
+  (`NO_OPEN_SUPPORT`, below). FLUSH is answered ENOSYS, so the kernel sends it once per
+  session (fuse-dispatch F4); dirty pages are still written back at close. FOPEN_KEEP_CACHE
+  keeps the page cache across opens; `readdir` is served from the listing and cached by the
+  kernel (FOPEN_CACHE_DIR): a 1000-name listing is 41 READDIRPLUS, the `stat`s after it need no
+  lookup, and a second listing sends no request, both with open replies and without them
+  (`NO_OPEN_SUPPORT`, `NO_OPENDIR_SUPPORT`) [v].
 - Content lives in a RAM store, by default min(25% of RAM, 4 GiB), with LRU eviction; pushed
   content nobody used is evicted first. Pushed data for an inode the kernel already knows may go
   straight into the page cache (FUSE notify store): pushed pages are read with no READ [v].
@@ -1683,6 +1685,22 @@ In order of what they remove, all without root:
   wait on the network anyway. Task 9.6 measures how many requests and how much time per corpus
   build go to acola after a warm start; the alternatives below are prototyped only if that time
   is a real share of the build.
+- Measured (task 9.6, 2026-12-14; table in tests/bench/BENCHMARKS.md, "FUSE requests") [v]: on
+  the LAN with every option of D10 on, what reached acola was open, flush and release of files
+  already present: 97–100% of requests on curl, Protocol Buffers, Linux and FreeBSD (Linux
+  `allmodconfig`: 171M requests in 1450 s, 39% of its wall summed in replies, 2.7–3.1 µs each in
+  the agent). Lookups were 0.1–2% (READDIRPLUS fills the kernel's entries), and reads were few and
+  waited on the network. Cold and warm runs sent the same requests: the agent's store and
+  metadata live for one session.
+- So the first cut is inside FUSE: FLUSH answered ENOSYS (fuse-dispatch F4) removes a third of
+  them, without root. The open and release of read-only files stay, since `NO_OPEN_SUPPORT` is
+  per connection and opens for writing need their handle (D13). Tasks 9.8, 9.10 and 9.11 are
+  decided on what one hop costs: fuse-dispatch task 1.7 measures Linux with FLUSH off and
+  task 9.9 with more queues; only if Linux `defconfig` then stays more than 3% over Local with
+  open and release as its requests is 9.8 prototyped (no root), then 9.10, and 9.11 only if both
+  fall short. 9.7 is not prototyped: seccomp would send every `openat` and `statx` to the agent,
+  including the lookups and attributes the kernel now answers, so it adds hops where FUSE has
+  none.
 - On the data path, `splice` and `sendfile` carry only raw frames acola does not compress, hash
   or encrypt in user space (D18's zero copy; never over ssh or rustls), on Linux behind D22; task
   8.11 measures them.

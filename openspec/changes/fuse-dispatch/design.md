@@ -68,8 +68,23 @@ Per-CPU queues in the kernel need FUSE over io_uring (D28, task 9.2).
 - Task 9.1 (1.4): on a 2-CPU build host, `make -j$(nproc)` on curl (the corpus's
   C project built with make), FUSE requests per second of wall time, with 1 and 2 queues.
 - Task 9.9 (1.5): the same on the many-core build host at `-j` = cores and = threads, with 1, 2,
-  8 and one queue per CPU. Placement across NUMA nodes needs a build host whose CPUs span nodes.
+  8 and one queue per CPU, and Linux `defconfig` at `-j` = threads with the same queues, since
+  task 9.6 found it at ~116k requests/s where curl sends ~6k/s. Placement across NUMA nodes
+  needs a build host whose CPUs span nodes.
+- Task 1.7: Linux `defconfig` and `allmodconfig` over the LAN with FLUSH off (F4), against task
+  9.6's runs: what a third of the hops cost in wall time.
 - Every timed run goes through the benchmark session, which serializes runs on the builder VM.
+
+### F4. No FLUSH
+
+- Task 9.6 found open, flush and release of files already present to be 97–100% of the requests
+  on the C, C++ and kernel builds (D28) [v]. The agent's FLUSH did nothing but reply: writes go
+  to staging as they come (D13), and a close needs nothing more.
+- FLUSH is answered ENOSYS: the kernel then sets `no_flush` for the connection and sends none
+  again; it still writes back dirty pages before that check, so the writeback cache (D13) keeps
+  its close-time writeback. 200 opens of one file sent 200 FLUSH before, 1 after [v].
+- Open and release stay: `NO_OPEN_SUPPORT` holds for every file of the connection, and opens for
+  writing need their handle (staging, the direct I/O append of D10).
 
 ## Risks / Trade-offs
 
