@@ -55,6 +55,6 @@ used is evicted first; the store does not do that yet [v] (same).
 - Unit tests: store eviction order and full-store pushes; the agent's bound; the setting's parse
   and refusal; HELLO's tag round trip; the `--stats` lines.
 - Smoke suite against a Linux build host.
-- Gate: FreeBSD buildkernel cold over a WAN link with `push_files = "**/*"`, `store_mib = 1024`
-  and `--stats` (0.88 GB pushed into a 1 GiB store): pushed files evicted unread counted, the
+- Gate: FreeBSD buildkernel cold over a WAN link with `push_files = "**/*"`, `store_mib = 512`
+  and `--stats` (each run starts with an empty store, so it must be smaller than one run's pushes): pushed files evicted unread counted, the
   build passes, total recorded in tests/bench/linux-wan.md against push-all's 145 s.

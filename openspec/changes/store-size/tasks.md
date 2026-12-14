@@ -10,4 +10,4 @@ the gate from a client to a many-core Linux build host over a WAN link.
 
 ## 2. Gate
 
-- [ ] 2.1 FreeBSD buildkernel cold over a WAN link with `push_files = "**/*"`, `store_mib = 1024` and `--stats`: the build passes, pushed files evicted unread counted; record total and the push line in tests/bench/linux-wan.md against push-all's 145 s
+- [x] 2.1 FreeBSD buildkernel cold over a WAN link with `push_files = "**/*"`, `store_mib = 512` (smaller than one run's pushes: each run starts with an empty store) and `--stats`: the build passes, pushed files evicted unread counted; record total and the push line in tests/bench/linux-wan.md against push-all's 145 s (2026-12-14: 153 s, 19,291 evicted)
