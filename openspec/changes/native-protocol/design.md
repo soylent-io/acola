@@ -1703,7 +1703,14 @@ In order of what they remove, all without root:
   decided on what one hop costs: fuse-dispatch task 1.7 measures Linux with FLUSH off and
   task 9.9 with more queues; only if Linux `defconfig` then stays more than 3% over Local with
   open and release as its requests is 9.8 prototyped (no root), then 9.10, and 9.11 only if both
-  fall short. 9.7 is not prototyped: seccomp would send every `openat` and `statx` to the agent,
+  fall short. Measured (fuse-dispatch task 1.7, 2026-12-14) [v]: without FLUSH, Linux
+  `defconfig` sent 9.0M requests instead of 13.5M and took 115.4–115.7 s instead of 117.0–117.1 s
+  (−1.3%), `allmodconfig` 114M instead of 171M and 1420–1422 s instead of 1450–1459 s
+  (−2.0 to −2.5%); about 0.3–0.6 µs of wall per hop. Linux stays 9–10% over Local (105.2 s,
+  1299.5 s), and open and release are 99.5% of its requests, so 9.8 gets a prototype. By the same
+  rate, removing every open and release would save at most ~3 s (2.6%) on `defconfig` and ~65 s
+  (4.6%) on `allmodconfig`; the rest of the gap is mostly data reads (5.8 s and 68 s of stall).
+  9.7 is not prototyped: seccomp would send every `openat` and `statx` to the agent,
   including the lookups and attributes the kernel now answers, so it adds hops where FUSE has
   none.
 - On the data path, `splice` and `sendfile` carry only raw frames acola does not compress, hash

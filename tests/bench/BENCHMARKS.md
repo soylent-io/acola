@@ -261,3 +261,11 @@ agent's CPU time over the build's elapsed time, and the time to reply summed:
 | Linux, time to reply | 40.4 s | 50.0 s | 170.3 s | 314.9 s |
 
 curl's agent used 4% of a CPU in every run. Queue log `q39-fuse-dispatch-9.9`.
+
+FLUSH answered ENOSYS (fuse-dispatch task 1.7, commit 5071001), Linux as in the requests table,
+2026-12-14; the kernel then sent one FLUSH per session. Queue log `q41-fuse-dispatch-1.7`.
+
+| Build | Wall, cold / warm | FUSE requests | Time to reply, cold / warm |
+|---|---:|---:|---:|
+| Linux `defconfig` | 115.4 / 115.7 s | 9.0M | 30.4 / 30.6 s |
+| Linux `allmodconfig` | 1420.2 / 1422.0 s | 114.2M | 414.8 / 413.0 s |
