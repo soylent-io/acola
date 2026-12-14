@@ -86,7 +86,7 @@ When this change is archived, its open group-11 tasks move to
 - [ ] 7.11 Pattern push on FreeBSD: kernel-toolchain and buildkernel cold over a WAN link with and without `push_files` (the obj stage apart where the logs show it); record in tests/bench/linux-wan.md and BENCHMARKS.md. Push hints without `push_files` (push-hints 2.2): kernel-toolchain `contrib/bmake/**` 112 s, LLVM `include/**` 72 s, `**/*.mk` only 6 s; buildkernel `**/module*` 21 s, `sys/sys/**` 14 s
 - [ ] 7.12 Push hints: chained reads and suggested `push_files` patterns in `--stats`; the tasks of the push-hints change
 - [x] 7.13 Pattern push with no cap a session: the tasks of the push-uncapped change (archived as 2026-12-08-push-uncapped)
-- [ ] 7.14 Content store size and eviction order: the tasks of the store-size change
+- [x] 7.14 Content store size and eviction order: the tasks of the store-size change (archived as 2026-12-14-store-size)
 
 ## 8. Socket transports, trusted mode and LAN profile (M5)
 
