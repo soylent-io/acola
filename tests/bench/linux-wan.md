@@ -353,6 +353,52 @@ on demand are what it still asked for over the link:
 - FreeBSD buildkernel still waits 118.7 s serially, 7.8 s of it on 82 directory requests at
   its start, before the walk reaches them.
 
+## Store size (store-size)
+
+Every corpus row as in push everything, with client and agent 3845882: pushes may fill the
+whole store, and a full store evicts unread pushed files first. Each row ran next to the same
+row with 3f2e4cc, the order alternating from row to row (buildkernel stays with its
+kernel-toolchain). The store was the default 4 GiB. Totals are in BENCHMARKS.md's WAN acola
+store-size column; the 3f2e4cc column below is its pair from the same night:
+
+| Row | 3f2e4cc | total | pushed | MB | dropped | read | never read | evicted | reads on demand | serial wait |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|
+| acola PoC | 27 | 27 | 270 | 1.3 | 0 | 51 | 219 | 0 | 5 | 0.3 |
+| curl | 26 | 26 | 4,640 | 19.9 | 0 | 1,326 | 3,314 | 0 | 10 | 0.6 |
+| git, Meson | 14 | 14 | 4,878 | 32.6 | 0 | 1,295 | 3,583 | 0 | 119 | 7.3 |
+| git, tarball | 23 | 11 | 4,787 | 32.2 | 0 | 1,257 | 3,530 | 0 | 87 | 4.8 |
+| Protocol Buffers | 59 | 58 | 3,520 | 35.7 | 0 | 732 | 2,788 | 0 | 18 | 1.1 |
+| Nushell | 130 | 130 | 2,590 | 17.8 | 1 read first | 2,572 | 17 | 0 | 84 | 14.1 |
+| Prometheus | 60 | 61 | 1,711 | 16.8 | 2 read first | 759 | 950 | 0 | 197 | 10.1 |
+| pydantic-core | 73 | 73 | 292 | 3.4 | 0 | 131 | 161 | 0 | 0 | 0.0 |
+| TypeScript, npm | 24 | 21 | 38,117 | 97.3 | 0 | 403 | 37,610 | 0 | 75 | 1.4 |
+| TypeScript, Bun | 20 | 20 | 32,439 | 83.7 | 6 read first | 322 | 31,516 | 0 | 237 | 3.0 |
+| Apache Maven | 27 | 28 | 2,251 | 9.5 | 0 | 1,760 | 491 | 0 | 14 | 2.5 |
+| JUnit 5 | 125 | 129 | 2,200 | 9.0 | 1 read first | 990 | 1,209 | 0 | 18 | 2.0 |
+| Jellyfin | 32 | 31 | 2,675 | 15.5 | 0 | 2,601 | 74 | 0 | 4 | 0.6 |
+| Linux `defconfig` | 277 | 260 (143 + 116) | 94,662 | 1,067.2 | 1 read first | 8,861 | 85,800 | 0 | 1,120 | 147.7 |
+| Linux `allmodconfig` | 1,587 | 1,605 (168 + 1,436) | 94,427 | 1,070.9 | 1 read first | 50,278 | 44,148 | 0 | 2,664 | 233.5 |
+| FreeBSD kernel-toolchain | 381 | 387 | 112,116 | 961.5 | 0 | 4,798 | 107,318 | 0 | 1,581 | 66.8 |
+| FreeBSD buildkernel | 137 | 163 | 99,913 | 866.5 | 0 | 6,108 | 93,711 | 0 | 4,329 | 135.9 |
+| FreeBSD buildworld | 1,510 | 1,536 | 111,726 | 962.0 | 0 | 39,063 | 72,663 | 0 | 2,856 | 155.1 |
+
+- git's tarball row with 3f2e4cc ran at a measured link rate of 535 kB/s, against 8.7 MB/s for
+  3845882's.
+- Each session's agent starts with an empty store, so a store fills only within one run.
+
+A smaller store, set with `store_mib` in the build host's entry of `config.toml`, with 3845882,
+FreeBSD kernel-toolchain cold and then buildkernel:
+
+| `store_mib` | Row | total | pushed | stored | dropped | read | never read | evicted | serial wait |
+|---:|---|---:|---:|---:|---|---:|---:|---:|---:|
+| 1024 | kernel-toolchain | 445 | 109,662 | 109,658 (923 MB) | 4 read first | 2,340 | 107,318 | 0 | 259.1 |
+| 1024 | buildkernel | 278 | 30,828 | 30,441 (254 MB) | 5 read first | 1,223 | 29,218 | 0 | 269.4 |
+| 512 | kernel-toolchain | 405 | 110,973 | 66,238 (520 MB) | 44,735 no room | 2,196 | 64,042 | 7,506 | 203.9 |
+| 512 | buildkernel | 153 | 79,873 | 59,418 (446 MB) | 2 read first, 20,383 no room | 4,566 | 54,852 | 19,291 | 135.9 |
+
+The 1024 MiB runs were on a slower link (rates measured at start 543 and 443 kB/s, against 1.9
+and 1.6 MB/s for the 512 MiB runs).
+
 ## What would shorten it
 
 These are in native-protocol's design and tasks, and none needs a kernel change:

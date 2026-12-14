@@ -70,6 +70,10 @@ The analysis is in [linux-wan.md](linux-wan.md).
   `push_files = "**/*"` on every row: the walk pushes every file of the tree up to 256 KiB that
   the build has not read yet. The agent's store was the default 4 GiB, so pushes could take up to
   2 GiB; no row ran out of room. Push counts are in [linux-wan.md](linux-wan.md).
+- **WAN acola store-size**: as WAN acola push-all, with commit 3845882 as client and agent:
+  pushes may fill the whole store, and a full store evicts unread pushed files first. The store
+  was the default 4 GiB; no row evicted. Each row ran right after or before the same row with
+  3f2e4cc, alternating the order; push counts and those pairs are in [linux-wan.md](linux-wan.md).
 
 |  | Version |
 |---|---|
@@ -82,28 +86,28 @@ columns ran on 2026-12-06 and 2026-12-07, after the builder's toolchain environm
 (Python's `build` and `maturin` now come through uv); the Local column predates that, which is
 why some of them are faster than Local.
 
-| Project | Build | Build cache | Mac | Local | LAN reverse sshfs | WAN reverse sshfs | LAN acola rc0 | WAN acola PoC (~rc0) | LAN acola 26.12.0 | WAN acola 26.12.0 | WAN acola push-hints | LAN acola push-uncapped | WAN acola push-uncapped | WAN acola push-all |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| acola PoC (its Cargo workspace) | `cargo build --release` | warm download | 96.8 s | 33.2 s | 34.1 s (+3%) | 54.0 s (+63%) | 26.4 s (-20%) | 38.0 s (+14%) | 26.5 s (-20%) | 28.0 s (-16%) | 29.0 s (-13%) | 26.4 s (-20%) | — | 27.0 s (-19%) |
-| curl (v8.23.0) | configure, make | — | — | 23.4 s | 31.5 s (+35%) | 750.0 s (+3105%) | 24.5 s (+5%) | 76.0 s (+225%) | 24.4 s (+4%) | 74.0 s (+216%) | 75.0 s (+221%) | 24.6 s (+5%) | — | 26.0 s (+11%) |
-| git (v2.56.1) | Meson, ninja | — | — | 6.6 s | 10.5 s (+59%) | — | 8.7 s (+32%) | 627.0 s (+9400%) | 7.7 s (+17%) | 511.0 s (+7642%) | 55.0 s (+733%)⁹ | 6.8 s (+3%) | — | 17.0 s (+158%) |
-| git (v2.56.1, release tarball) | Meson, ninja | — | — | 6.0 s | 7.9 s (+32%) | — | 6.4 s (+7%) | 41.0 s (+583%) | 6.3 s (+5%) | 35.0 s (+483%) | 43.0 s (+617%) | 6.4 s (+7%) | — | 11.0 s (+83%) |
-| Protocol Buffers (v36.2) | CMake | — | — | 56.0 s | 78.6 s (+40%) | 1044.0 s (+1764%) | 57.1 s (+2%) | 72.0 s (+29%) | 57.6 s (+3%) | 65.0 s (+16%) | 65.0 s (+16%) | 57.5 s (+3%) | — | 59.0 s (+5%) |
-| Nushell (v0.117.0) | Cargo | warm download | — | 183.4 s | 185.5 s (+1%) | 1887.0 s (+929%) | 128.1 s (-30%) | 404.0 s (+120%) | 128.4 s (-30%) | 312.0 s (+70%) | 334.0 s (+82%) | 128.7 s (-30%) | — | 132.0 s (-28%) |
-| Prometheus (v3.16.0) | `go build` | warm download | — | 52.0 s | 55.3 s (+6%) | 1170.0 s (+2150%) | ❓ 56.3 s (+8%) | 296.0 s (+469%) | 54.9 s (+6%) | 281.0 s (+440%) | 149.0 s (+187%) | 52.0 s (+0%) | — | 66.0 s (+27%) |
-| pydantic-core (v2.41.5) | maturin wheel | warm download | — | 104.8 s | 115.7 s (+10%) | 196.0 s (+87%) | 71.3 s (-32%) | 132.0 s (+26%) | 71.2 s (-32%) | 97.0 s (-7%) | 88.0 s (-16%) | 71.3 s (-32%) | — | 74.0 s (-29%) |
-| TypeScript (v6.0.3) | npm, hereby | warm download | — | 18.5 s⁴ | 19.7 s (+6%)⁴ | 120.0 s (+549%) | 18.7 s (+1%) | 24.0 s (+30%) | 18.8 s (+2%)⁶ | 22.0 s (+19%) | 35.0 s (+89%) | 19.2 s (+4%) | — | 21.0 s (+14%) |
-| TypeScript (v6.0.3) | Bun, hereby | cold | — | 15.4 s | 16.6 s (+8%) | 109.0 s (+608%) | 15.7 s (+2%) | 22.0 s (+43%) | 15.6 s (+1%) | 19.0 s (+23%) | 24.0 s (+56%) | 16.0 s (+4%) | — | 19.0 s (+23%) |
-| **No output dirs on the host** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
-| Apache Maven (v3.10.2) | Maven, `-T 1C` | warm download | — | 23.4 s | ❌ failed¹ | — | 25.9 s (+11%)⁷ | 430.0 s (+1738%) | 25.6 s (+9%)⁷ | 213.0 s (+810%)⁷ | 221.0 s (+844%)⁷ | 25.3 s (+8%)⁷ | — | 27.0 s (+15%)⁷ |
-| JUnit 5 (v5.14.5) | Gradle, `--parallel` | warm download | — | 123.3 s | 141.1 s (+14%) | — | 123.9 s (+0%) | 287.0 s (+133%) | 124.7 s (+1%) | 270.0 s (+119%) | 251.0 s (+104%) | 124.8 s (+1%) | — | 125.0 s (+1%) |
-| Jellyfin (v12.4) | .NET SDK 11 | warm download | — | 29.0 s⁵ | 41.3 s (+42%)⁵ | — | 29.2 s (+1%) | 493.0 s (+1600%)⁵ | 30.2 s (+4%) | 60.0 s (+107%) | 59.0 s (+103%) | 29.7 s (+2%) | — | 31.0 s (+7%) |
-| **Kernel/world** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
-| Linux (v7.3.7) | `defconfig` | — | — | 105.2 s | 169.8 s (+61%)<br>9 + 161 | — | 118.0 s (+12%)<br>7 + 111 | 630.0 s (+499%)<br>398 + 232 | 116.1 s (+10%)<br>6 + 110 | 250.0 s (+138%)<br>15 + 235 | 261.0 s (+148%)<br>15 + 245 | 116.6 s (+11%)<br>6 + 111 | 136.0 s (+29%)<br>10 + 125 | 256.0 s (+143%)<br>141 + 114 |
-| Linux (v7.3.7) | `allmodconfig` | — | — | 1299.5 s | 2094.6 s (+61%)<br>8 + 2086 | — | 1452.4 s (+12%)<br>7 + 1446 | 2053.0 s (+58%)<br>416 + 1637 | 1436.3 s (+11%)<br>6 + 1431 | 1615.0 s (+24%)<br>13 + 1603 | 1660.0 s (+28%)<br>16 + 1641 | 1435.5 s (+10%)<br>6 + 1429 | 1592.0 s (+23%)<br>64 + 1521 | 1532.0 s (+18%)<br>101 + 1431 |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `kernel-toolchain` through `make.py`, objdir `obj-GENERIC` | — | — | 354.6 s | 365.6 s (+3%) | — | 358.9 s (+1%) | 545.0 s (+54%) | 357.6 s (+1%) | 454.0 s (+28%) | 411.0 s (+16%) | 357.9 s (+1%) | 386.0 s (+9%) | 380.0 s (+7%) |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildkernel` GENERIC through `make.py`, objdir `obj-GENERIC` | — | — | 96.6 s | ❌ failed² | — | 106.8 s (+11%) | 637.0 s (+559%) | 104.3 s (+8%) | 190.0 s (+97%) | 188.0 s (+95%) | 105.1 s (+9%) | 164.0 s (+70%) | 145.0 s (+50%) |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildworld` through `make.py`, objdir `obj-world` | — | — | 1419.5 s | ❌ failed³ | — | 1447.6 s (+2%) | 2011.0 s (+42%) | 1441.0 s (+2%) | 1783.0 s (+26%) | 1658.0 s (+17%) | 1447.3 s (+2%) | 1710.0 s (+20%) | 1515.0 s (+7%) |
+| Project | Build | Build cache | Mac | Local | LAN reverse sshfs | WAN reverse sshfs | LAN acola rc0 | WAN acola PoC (~rc0) | LAN acola 26.12.0 | WAN acola 26.12.0 | WAN acola push-hints | LAN acola push-uncapped | WAN acola push-uncapped | WAN acola push-all | WAN acola store-size |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| acola PoC (its Cargo workspace) | `cargo build --release` | warm download | 96.8 s | 33.2 s | 34.1 s (+3%) | 54.0 s (+63%) | 26.4 s (-20%) | 38.0 s (+14%) | 26.5 s (-20%) | 28.0 s (-16%) | 29.0 s (-13%) | 26.4 s (-20%) | — | 27.0 s (-19%) | 27.0 s (-19%) |
+| curl (v8.23.0) | configure, make | — | — | 23.4 s | 31.5 s (+35%) | 750.0 s (+3105%) | 24.5 s (+5%) | 76.0 s (+225%) | 24.4 s (+4%) | 74.0 s (+216%) | 75.0 s (+221%) | 24.6 s (+5%) | — | 26.0 s (+11%) | 26.0 s (+11%) |
+| git (v2.56.1) | Meson, ninja | — | — | 6.6 s | 10.5 s (+59%) | — | 8.7 s (+32%) | 627.0 s (+9400%) | 7.7 s (+17%) | 511.0 s (+7642%) | 55.0 s (+733%)⁹ | 6.8 s (+3%) | — | 17.0 s (+158%) | 14.0 s (+112%) |
+| git (v2.56.1, release tarball) | Meson, ninja | — | — | 6.0 s | 7.9 s (+32%) | — | 6.4 s (+7%) | 41.0 s (+583%) | 6.3 s (+5%) | 35.0 s (+483%) | 43.0 s (+617%) | 6.4 s (+7%) | — | 11.0 s (+83%) | 11.0 s (+83%) |
+| Protocol Buffers (v36.2) | CMake | — | — | 56.0 s | 78.6 s (+40%) | 1044.0 s (+1764%) | 57.1 s (+2%) | 72.0 s (+29%) | 57.6 s (+3%) | 65.0 s (+16%) | 65.0 s (+16%) | 57.5 s (+3%) | — | 59.0 s (+5%) | 58.0 s (+4%) |
+| Nushell (v0.117.0) | Cargo | warm download | — | 183.4 s | 185.5 s (+1%) | 1887.0 s (+929%) | 128.1 s (-30%) | 404.0 s (+120%) | 128.4 s (-30%) | 312.0 s (+70%) | 334.0 s (+82%) | 128.7 s (-30%) | — | 132.0 s (-28%) | 130.0 s (-29%) |
+| Prometheus (v3.16.0) | `go build` | warm download | — | 52.0 s | 55.3 s (+6%) | 1170.0 s (+2150%) | ❓ 56.3 s (+8%) | 296.0 s (+469%) | 54.9 s (+6%) | 281.0 s (+440%) | 149.0 s (+187%) | 52.0 s (+0%) | — | 66.0 s (+27%) | 61.0 s (+17%) |
+| pydantic-core (v2.41.5) | maturin wheel | warm download | — | 104.8 s | 115.7 s (+10%) | 196.0 s (+87%) | 71.3 s (-32%) | 132.0 s (+26%) | 71.2 s (-32%) | 97.0 s (-7%) | 88.0 s (-16%) | 71.3 s (-32%) | — | 74.0 s (-29%) | 73.0 s (-30%) |
+| TypeScript (v6.0.3) | npm, hereby | warm download | — | 18.5 s⁴ | 19.7 s (+6%)⁴ | 120.0 s (+549%) | 18.7 s (+1%) | 24.0 s (+30%) | 18.8 s (+2%)⁶ | 22.0 s (+19%) | 35.0 s (+89%) | 19.2 s (+4%) | — | 21.0 s (+14%) | 21.0 s (+14%) |
+| TypeScript (v6.0.3) | Bun, hereby | cold | — | 15.4 s | 16.6 s (+8%) | 109.0 s (+608%) | 15.7 s (+2%) | 22.0 s (+43%) | 15.6 s (+1%) | 19.0 s (+23%) | 24.0 s (+56%) | 16.0 s (+4%) | — | 19.0 s (+23%) | 20.0 s (+30%) |
+| **No output dirs on the host** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| Apache Maven (v3.10.2) | Maven, `-T 1C` | warm download | — | 23.4 s | ❌ failed¹ | — | 25.9 s (+11%)⁷ | 430.0 s (+1738%) | 25.6 s (+9%)⁷ | 213.0 s (+810%)⁷ | 221.0 s (+844%)⁷ | 25.3 s (+8%)⁷ | — | 27.0 s (+15%)⁷ | 28.0 s (+20%)⁷ |
+| JUnit 5 (v5.14.5) | Gradle, `--parallel` | warm download | — | 123.3 s | 141.1 s (+14%) | — | 123.9 s (+0%) | 287.0 s (+133%) | 124.7 s (+1%) | 270.0 s (+119%) | 251.0 s (+104%) | 124.8 s (+1%) | — | 125.0 s (+1%) | 129.0 s (+5%) |
+| Jellyfin (v12.4) | .NET SDK 11 | warm download | — | 29.0 s⁵ | 41.3 s (+42%)⁵ | — | 29.2 s (+1%) | 493.0 s (+1600%)⁵ | 30.2 s (+4%) | 60.0 s (+107%) | 59.0 s (+103%) | 29.7 s (+2%) | — | 31.0 s (+7%) | 31.0 s (+7%) |
+| **Kernel/world** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| Linux (v7.3.7) | `defconfig` | — | — | 105.2 s | 169.8 s (+61%)<br>9 + 161 | — | 118.0 s (+12%)<br>7 + 111 | 630.0 s (+499%)<br>398 + 232 | 116.1 s (+10%)<br>6 + 110 | 250.0 s (+138%)<br>15 + 235 | 261.0 s (+148%)<br>15 + 245 | 116.6 s (+11%)<br>6 + 111 | 136.0 s (+29%)<br>10 + 125 | 256.0 s (+143%)<br>141 + 114 | 260.0 s (+147%)<br>143 + 116 |
+| Linux (v7.3.7) | `allmodconfig` | — | — | 1299.5 s | 2094.6 s (+61%)<br>8 + 2086 | — | 1452.4 s (+12%)<br>7 + 1446 | 2053.0 s (+58%)<br>416 + 1637 | 1436.3 s (+11%)<br>6 + 1431 | 1615.0 s (+24%)<br>13 + 1603 | 1660.0 s (+28%)<br>16 + 1641 | 1435.5 s (+10%)<br>6 + 1429 | 1592.0 s (+23%)<br>64 + 1521 | 1532.0 s (+18%)<br>101 + 1431 | 1605.0 s (+24%)<br>168 + 1436 |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `kernel-toolchain` through `make.py`, objdir `obj-GENERIC` | — | — | 354.6 s | 365.6 s (+3%) | — | 358.9 s (+1%) | 545.0 s (+54%) | 357.6 s (+1%) | 454.0 s (+28%) | 411.0 s (+16%) | 357.9 s (+1%) | 386.0 s (+9%) | 380.0 s (+7%) | 387.0 s (+9%) |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildkernel` GENERIC through `make.py`, objdir `obj-GENERIC` | — | — | 96.6 s | ❌ failed² | — | 106.8 s (+11%) | 637.0 s (+559%) | 104.3 s (+8%) | 190.0 s (+97%) | 188.0 s (+95%) | 105.1 s (+9%) | 164.0 s (+70%) | 145.0 s (+50%) | 163.0 s (+69%) |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildworld` through `make.py`, objdir `obj-world` | — | — | 1419.5 s | ❌ failed³ | — | 1447.6 s (+2%) | 2011.0 s (+42%) | 1441.0 s (+2%) | 1783.0 s (+26%) | 1658.0 s (+17%) | 1447.3 s (+2%) | 1710.0 s (+20%) | 1515.0 s (+7%) | 1536.0 s (+8%) |
 
 Under each Linux time is its split into the config step (`make O=$obj defconfig` or
 `allmodconfig`, which first builds kconfig's `conf`) and `make -j32`, as config + make in
