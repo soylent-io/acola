@@ -29,8 +29,11 @@ Per-CPU queues in the kernel need FUSE over io_uring (D28, task 9.2).
   others get ENOSYS from `fuser`, after which the kernel stops sending most of them (getxattr,
   access); they are not counted. Counters are atomics in a fixed array, so many readers never
   share a lock for them.
-- The agent sends two stats per opcode with a non-zero count in EXIT: `fuse_<op>` (requests) and
-  `fuse_<op>_ns` (time to reply), and `fuse_queues`. An older client ignores unknown names.
+- The agent sends two stats per opcode with a non-zero count in EXIT: `fuse_op <op>` (requests)
+  and `fuse_op_ns <op>` (time to reply), prefixes shared with the client as `FUSE_SKIPPED` is,
+  and `fuse_queues`. An older client ignores unknown names.
+- Each opcode's two counters share a cache line of their own, so readers on several CPUs do not
+  contend for one line.
 - `--stats` prints one line, opcodes by time, largest first: `fuse: 812340 requests, 41200.0 ms
   to reply (wall 63000.0 ms, queues 2): lookup 402113 (12100.0 ms), read ...`. The wall time is the client's
   from RUN to EXIT; the time to reply is summed over requests, so with parallel requests it can

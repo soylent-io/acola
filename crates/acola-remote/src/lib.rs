@@ -5,7 +5,8 @@ pub mod agent;
 pub mod fs;
 #[cfg(target_os = "linux")]
 mod fuse;
-pub mod meter;
+#[cfg(target_os = "linux")]
+mod meter;
 pub mod platform;
 pub mod staging;
 pub mod store;

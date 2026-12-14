@@ -637,7 +637,6 @@ fn drop_reasons(stat: impl Fn(&str) -> u64) -> String {
 /// `--stats` (D15), for stderr after the build's output.
 fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
     let stat = |name: &str| o.stat(name);
-    let ms = |ns: u64| ns as f64 / 1e6;
     let transport = launcher.transport();
     let cipher = launcher.cipher().unwrap_or_else(|| "-".into());
     let mut lines = vec![format!("transport {transport}, cipher {cipher}")];
@@ -731,28 +730,29 @@ fn fuse_line(stats: &[(String, u64)]) -> Option<String> {
 }
 
 /// The `--stats` line for FUSE requests per opcode (fuse-dispatch F1), largest time to reply
-/// first, from the agent's `fuse_<op>` and `fuse_<op>_ns` entries; none from an agent that sends
-/// none.
+/// first; none from an agent that sends none.
 fn fuse_requests_line(stats: &[(String, u64)], wall: Duration) -> Option<String> {
     let get = |name: &str| stats.iter().find(|(n, _)| n == name).map(|&(_, v)| v);
     let mut ops: Vec<(&str, u64, u64)> = stats
         .iter()
         .filter_map(|(n, count)| {
-            let op = n.strip_prefix("fuse_")?;
-            let ns = get(&format!("{n}_ns"))?;
-            Some((op, *count, ns))
+            let op = n.strip_prefix(acola_proto::FUSE_OP)?;
+            Some((
+                op,
+                *count,
+                get(&format!("{}{op}", acola_proto::FUSE_OP_NS))?,
+            ))
         })
         .collect();
     if ops.is_empty() {
         return None;
     }
     ops.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)));
-    let ms = |ns: u64| ns as f64 / 1e6;
     let (requests, ns) = ops.iter().fold((0, 0), |(r, t), &(_, c, n)| (r + c, t + n));
     let queues = get("fuse_queues").map_or(String::new(), |q| format!(", queues {q}"));
     let each: Vec<String> = ops
         .iter()
-        .map(|(op, c, n)| format!("{op} {c} ({:.1} ms)", ms(*n)))
+        .map(|&(op, c, n)| format!("{op} {c} ({:.1} ms)", ms(n)))
         .collect();
     Some(format!(
         "fuse: {requests} requests, {:.1} ms to reply (wall {:.1} ms{queues}): {}",
@@ -760,6 +760,11 @@ fn fuse_requests_line(stats: &[(String, u64)], wall: Duration) -> Option<String>
         wall.as_secs_f64() * 1e3,
         each.join(", ")
     ))
+}
+
+/// Nanoseconds as milliseconds.
+fn ms(ns: u64) -> f64 {
+    ns as f64 / 1e6
 }
 
 /// The architecture of a Linux host from its `uname -sm`, as release binaries name it.
@@ -1113,12 +1118,12 @@ mod tests {
         assert_eq!(fuse_requests_line(&[s("reads", 3)], wall), None);
         let stats = [
             s("fuse_skipped FUSE_MAX_PAGES", 1),
-            s("fuse_lookup", 10),
-            s("fuse_lookup_ns", 2_000_000),
-            s("fuse_read", 4),
-            s("fuse_read_ns", 6_500_000),
-            s("fuse_forget", 3),
-            s("fuse_forget_ns", 0),
+            s("fuse_op lookup", 10),
+            s("fuse_op_ns lookup", 2_000_000),
+            s("fuse_op read", 4),
+            s("fuse_op_ns read", 6_500_000),
+            s("fuse_op forget", 3),
+            s("fuse_op_ns forget", 0),
             s("fuse_queues", 2),
         ];
         assert_eq!(

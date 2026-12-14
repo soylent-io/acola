@@ -81,8 +81,8 @@ struct Shared {
     run: Mutex<Option<RunCmd>>,
     /// The process group to signal, once the build runs, and the signal waiting for it.
     signal: Mutex<(Option<u32>, Option<i32>)>,
-    /// HELLO's `fuse_queues`.
-    fuse_queues: OnceLock<Option<u32>>,
+    /// Readers of `/dev/fuse`, from HELLO's `fuse_queues`.
+    fuse_queues: OnceLock<usize>,
     bye: AtomicBool,
     cv: Condvar,
     lock: Mutex<()>,
@@ -183,7 +183,8 @@ fn frame(h: &Handle, s: &Shared, opts: &Options, ty: u8, body: &[u8]) -> Result<
                 Arc::new(CopyThread::new()?),
             );
             let _ = s.fs.set(fs);
-            let _ = s.fuse_queues.set(hello.fuse_queues);
+            let cpus = thread::available_parallelism().map_or(1, |n| n.get());
+            let _ = s.fuse_queues.set(fuse_queues(hello.fuse_queues, cpus));
             let _ = s.work.set(work);
             let _ = s.tree.set(tree);
             h.send(Job::message(&RemoteMsg::Hello(RemoteHello {
@@ -284,8 +285,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let fuse_fs = crate::fuse::Fuse::new(fs.clone());
     let fuse_skipped = fuse_fs.skipped.clone();
     let fuse_meter = fuse_fs.meter.clone();
-    let cpus = thread::available_parallelism().map_or(1, |n| n.get());
-    let queues = fuse_queues(s.fuse_queues.get().copied().flatten(), cpus);
+    let queues = s.fuse_queues.get().copied().unwrap_or(1);
     let mut config = fuser::Config::default();
     config.n_threads = Some(queues);
     config.clone_fd = queues > 1;
@@ -428,14 +428,13 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
 }
 
 /// Readers of `/dev/fuse` (fuse-dispatch F2): HELLO's `asked`, 0 meaning one per CPU, at most
-/// `cpus`; 1 when not asked.
+/// `cpus` (at least 1); 1 when not asked.
 fn fuse_queues(asked: Option<u32>, cpus: usize) -> usize {
     match asked {
         None => 1,
         Some(0) => cpus,
         Some(n) => (n as usize).min(cpus),
     }
-    .max(1)
 }
 
 /// Why the FUSE session ended, if not cleanly: its error, or its panic's message.

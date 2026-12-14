@@ -15,7 +15,7 @@ use fuser::{
     ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 
-use crate::fs::{Attr, Errno, Fs, Opened, SetAttrs};
+use crate::fs::{Attr, Done, Errno, Fs, SetAttrs};
 use crate::meter::{Meter, Op, Timed};
 
 /// Kernel timeouts of entries and attributes (D10).
@@ -141,24 +141,27 @@ impl Filesystem for Fuse {
         self.fs.lookup(
             parent.0,
             name.as_bytes(),
-            timed(t, move |r| match r {
-                Ok(Some(a)) => reply.entry(&TTL, &file_attr(&a), Generation(0)),
-                // A negative entry, cached by the kernel (D10).
-                Ok(None) => {
-                    let none = file_attr(&Attr {
-                        ino: 0,
-                        kind: Kind::File,
-                        mode: 0,
-                        size: 0,
-                        atime: 0,
-                        mtime: 0,
-                        ctime: 0,
-                        nlink: 0,
-                    });
-                    reply.entry_with_ttls(&Duration::ZERO, &TTL, &none, Generation(0))
-                }
-                Err(e) => reply.error(errno(e)),
-            }),
+            timed(
+                t,
+                Box::new(move |r| match r {
+                    Ok(Some(a)) => reply.entry(&TTL, &file_attr(&a), Generation(0)),
+                    // A negative entry, cached by the kernel (D10).
+                    Ok(None) => {
+                        let none = file_attr(&Attr {
+                            ino: 0,
+                            kind: Kind::File,
+                            mode: 0,
+                            size: 0,
+                            atime: 0,
+                            mtime: 0,
+                            ctime: 0,
+                            nlink: 0,
+                        });
+                        reply.entry_with_ttls(&Duration::ZERO, &TTL, &none, Generation(0))
+                    }
+                    Err(e) => reply.error(errno(e)),
+                }),
+            ),
         );
     }
 
@@ -204,10 +207,13 @@ impl Filesystem for Fuse {
         self.fs.setattr(
             ino.0,
             set,
-            timed(t, move |r| match r {
-                Ok(a) => reply.attr(&TTL, &file_attr(&a)),
-                Err(e) => reply.error(errno(e)),
-            }),
+            timed(
+                t,
+                Box::new(move |r| match r {
+                    Ok(a) => reply.attr(&TTL, &file_attr(&a)),
+                    Err(e) => reply.error(errno(e)),
+                }),
+            ),
         );
     }
 
@@ -249,7 +255,7 @@ impl Filesystem for Fuse {
             parent.0,
             name.as_bytes(),
             mode & !umask,
-            timed(t, move |r| entry(reply, r)),
+            timed(t, Box::new(move |r| entry(reply, r))),
         );
     }
 
@@ -279,7 +285,7 @@ impl Filesystem for Fuse {
             parent.0,
             link_name.as_bytes(),
             target.as_os_str().as_bytes(),
-            timed(t, move |r| entry(reply, r)),
+            timed(t, Box::new(move |r| entry(reply, r))),
         );
     }
 
@@ -318,7 +324,7 @@ impl Filesystem for Fuse {
             ino.0,
             newparent.0,
             newname.as_bytes(),
-            timed(t, move |r| entry(reply, r)),
+            timed(t, Box::new(move |r| entry(reply, r))),
         );
     }
 
@@ -345,13 +351,16 @@ impl Filesystem for Fuse {
             // `RWF_APPEND` on a handle without it, `pwritev2` with `RWF_NOAPPEND` on a
             // direct I/O append handle, and the file offset after an append on one, which
             // follows the kernel's size.
-            timed(t, move |r: Result<Opened, Errno>| match r {
-                Ok(o) if o.direct_io => {
-                    reply.opened(FileHandle(o.fh), FopenFlags::FOPEN_DIRECT_IO);
-                }
-                Ok(o) => reply.opened(FileHandle(o.fh), FopenFlags::FOPEN_KEEP_CACHE),
-                Err(e) => reply.error(errno(e)),
-            }),
+            timed(
+                t,
+                Box::new(move |r| match r {
+                    Ok(o) if o.direct_io => {
+                        reply.opened(FileHandle(o.fh), FopenFlags::FOPEN_DIRECT_IO);
+                    }
+                    Ok(o) => reply.opened(FileHandle(o.fh), FopenFlags::FOPEN_KEEP_CACHE),
+                    Err(e) => reply.error(errno(e)),
+                }),
+            ),
         );
     }
 
@@ -371,10 +380,13 @@ impl Filesystem for Fuse {
             ino.0,
             offset,
             size,
-            timed(t, move |r: Result<Vec<u8>, Errno>| match r {
-                Ok(b) => reply.data(&b),
-                Err(e) => reply.error(errno(e)),
-            }),
+            timed(
+                t,
+                Box::new(move |r| match r {
+                    Ok(b) => reply.data(&b),
+                    Err(e) => reply.error(errno(e)),
+                }),
+            ),
         );
     }
 
@@ -446,13 +458,16 @@ impl Filesystem for Fuse {
         let t = self.meter.start(Op::Opendir);
         self.fs.opendir(
             ino.0,
-            timed(t, move |r| match r {
-                Ok(fh) => reply.opened(
-                    FileHandle(fh),
-                    FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_CACHE_DIR,
-                ),
-                Err(e) => reply.error(errno(e)),
-            }),
+            timed(
+                t,
+                Box::new(move |r| match r {
+                    Ok(fh) => reply.opened(
+                        FileHandle(fh),
+                        FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_CACHE_DIR,
+                    ),
+                    Err(e) => reply.error(errno(e)),
+                }),
+            ),
         );
     }
 
@@ -565,33 +580,39 @@ impl Filesystem for Fuse {
             parent.0,
             name.as_bytes(),
             mode & !umask,
-            timed(t, move |r| match r {
-                Ok((a, fh)) => reply.created(
-                    &TTL,
-                    &file_attr(&a),
-                    Generation(0),
-                    FileHandle(fh),
-                    FopenFlags::FOPEN_KEEP_CACHE,
-                ),
-                Err(e) => reply.error(errno(e)),
-            }),
+            timed(
+                t,
+                Box::new(move |r| match r {
+                    Ok((a, fh)) => reply.created(
+                        &TTL,
+                        &file_attr(&a),
+                        Generation(0),
+                        FileHandle(fh),
+                        FopenFlags::FOPEN_KEEP_CACHE,
+                    ),
+                    Err(e) => reply.error(errno(e)),
+                }),
+            ),
         );
     }
 }
 
 /// A reply callback that records its request's time when it is done with.
-fn timed<T>(t: Timed, f: impl FnOnce(Result<T, Errno>) + Send + 'static) -> crate::fs::Done<T> {
+fn timed<T: 'static>(t: Timed, f: Done<T>) -> Done<T> {
     Box::new(move |r| {
         f(r);
         drop(t);
     })
 }
 
-fn empty(reply: ReplyEmpty, t: Timed) -> crate::fs::Done<()> {
-    timed(t, move |r| match r {
-        Ok(()) => reply.ok(),
-        Err(e) => reply.error(errno(e)),
-    })
+fn empty(reply: ReplyEmpty, t: Timed) -> Done<()> {
+    timed(
+        t,
+        Box::new(move |r| match r {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(errno(e)),
+        }),
+    )
 }
 
 #[cfg(test)]
