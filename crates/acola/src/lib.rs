@@ -528,12 +528,19 @@ fn breadth_threads(tree: Option<bool>, host: &settings::HostSettings) -> Result<
     }
 }
 
-/// The agent's content store from the host's `store_mib`, in bytes; none: the agent's default.
+/// The agent's content store from the host's `store_size`, in bytes; none: the agent's default.
 fn store_size(host: &settings::HostSettings) -> Result<Option<u64>, String> {
-    let min = acola_proto::MIN_STORE >> 20;
-    match host.store_mib {
-        Some(n) if n < min => Err(format!("store_mib: at least {min}, not {n}")),
-        n => Ok(n.map(|n| n.saturating_mul(1 << 20))),
+    match host.store_size.map(|s| s.0) {
+        Some(n) if n < acola_proto::MIN_STORE => Err(format!(
+            "store_size: at least {}M, not {}",
+            acola_proto::MIN_STORE >> 20,
+            if n % (1 << 20) == 0 {
+                format!("{}M", n >> 20)
+            } else {
+                format!("{n} bytes")
+            }
+        )),
+        n => Ok(n),
     }
 }
 
@@ -1094,16 +1101,15 @@ mod tests {
 
     #[test]
     fn store_size_from_the_setting() {
-        let host = |store_mib| acola_link::settings::HostSettings {
-            store_mib,
+        let host = |n: Option<u64>| acola_link::settings::HostSettings {
+            store_size: n.map(acola_link::settings::Size),
             ..Default::default()
         };
         assert_eq!(store_size(&host(None)), Ok(None));
-        assert_eq!(store_size(&host(Some(64))), Ok(Some(64 << 20)));
-        assert_eq!(store_size(&host(Some(8192))), Ok(Some(8 << 30)));
+        assert_eq!(store_size(&host(Some(64 << 20))), Ok(Some(64 << 20)));
         assert_eq!(store_size(&host(Some(u64::MAX))), Ok(Some(u64::MAX)));
-        let e = store_size(&host(Some(10))).unwrap_err();
-        assert!(e.contains("store_mib") && e.contains("64"), "{e}");
+        let e = store_size(&host(Some((64 << 20) - 1))).unwrap_err();
+        assert!(e.contains("store_size") && e.contains("64M"), "{e}");
     }
 
     #[test]

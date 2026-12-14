@@ -8,7 +8,7 @@
 //! [hosts.build]
 //! ssh_command = "ssh -F ~/.ssh/build_config"   # a string is split into words
 //! breadth_threads = 2                           # listings pushed ahead (native-protocol D12)
-//! store_mib = 8192                              # the agent's content store, in MiB
+//! store_size = "8G"                             # the agent's content store: bytes, K, M, G, T
 //!
 //! [hosts.slow]
 //! breadth = false                               # none pushed ahead to this host
@@ -49,8 +49,54 @@ pub struct HostSettings {
     pub breadth: Option<bool>,
     /// Threads of that walk; 0 turns it off.
     pub breadth_threads: Option<usize>,
-    /// The agent's content store, in MiB; absent: the agent's default.
-    pub store_mib: Option<u64>,
+    /// The agent's content store; absent: the agent's default.
+    pub store_size: Option<Size>,
+}
+
+/// A size in bytes: a number of bytes, or a string with a binary multiplier: `"512M"`,
+/// `"8 GiB"` (K, M, G, T with or without `iB`, any case).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Size(pub u64);
+
+impl std::str::FromStr for Size {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Size, String> {
+        let s = s.trim();
+        let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        let (n, unit) = s.split_at(digits);
+        let shift = match unit.trim().to_ascii_lowercase().as_str() {
+            "" | "b" => Some(0),
+            "k" | "kib" => Some(10),
+            "m" | "mib" => Some(20),
+            "g" | "gib" => Some(30),
+            "t" | "tib" => Some(40),
+            _ => None,
+        };
+        let bad = || format!("{s:?}: not a size, e.g. \"512M\" or \"8GiB\"");
+        let n: u64 = n.parse().map_err(|_| bad())?;
+        n.checked_mul(1 << shift.ok_or_else(bad)?)
+            .map(Size)
+            .ok_or_else(|| format!("{s:?}: too large"))
+    }
+}
+
+impl<'de> Deserialize<'de> for Size {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Size, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            untagged,
+            expecting = "a size: a number of bytes or a string like \"8G\""
+        )]
+        enum Raw {
+            Bytes(u64),
+            Text(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bytes(n) => Ok(Size(n)),
+            Raw::Text(t) => t.parse().map_err(serde::de::Error::custom),
+        }
+    }
 }
 
 /// `~/.config/acola/config.toml`, the parts the link reads.
@@ -78,7 +124,7 @@ fn segment(k: &str) -> String {
 }
 
 /// The key paths of `table` other than the top-level `hosts` and, inside it, each host's
-/// `ssh_command`, `connect`, `breadth`, `breadth_threads` and `store_mib`. An unknown table is
+/// `ssh_command`, `connect`, `breadth`, `breadth_threads` and `store_size`. An unknown table is
 /// named once, not walked.
 fn unknown_keys(table: &toml::Table) -> Vec<String> {
     let mut out = Vec::new();
@@ -92,7 +138,11 @@ fn unknown_keys(table: &toml::Table) -> Vec<String> {
                     for key in host.keys().filter(|k| {
                         !matches!(
                             k.as_str(),
-                            "ssh_command" | "connect" | "breadth" | "breadth_threads" | "store_mib"
+                            "ssh_command"
+                                | "connect"
+                                | "breadth"
+                                | "breadth_threads"
+                                | "store_size"
                         )
                     }) {
                         out.push(format!("hosts.{}.{}", segment(name), segment(key)));
@@ -195,6 +245,34 @@ mod tests {
     }
 
     #[test]
+    fn sizes_with_multipliers() {
+        for (s, n) in [
+            ("0", 0),
+            ("100", 100),
+            ("100B", 100),
+            ("4K", 4 << 10),
+            ("4kib", 4 << 10),
+            ("512M", 512 << 20),
+            ("512 MiB", 512 << 20),
+            (" 8G ", 8 << 30),
+            ("8GiB", 8 << 30),
+            ("1T", 1 << 40),
+            ("1TiB", 1 << 40),
+        ] {
+            assert_eq!(s.parse::<Size>(), Ok(Size(n)), "{s}");
+        }
+        for s in ["", "G", "8GB", "8 X", "-1M", "1.5G", "1 2G"] {
+            assert!(s.parse::<Size>().unwrap_err().contains("not a size"), "{s}");
+        }
+        assert!(
+            "20000000T"
+                .parse::<Size>()
+                .unwrap_err()
+                .contains("too large")
+        );
+    }
+
+    #[test]
     fn precedence_cli_then_host() {
         let h = host("[hosts.h]\nssh_command = [\"ssh\", \"-F\", \"host_config\"]\n");
         assert_eq!(
@@ -252,13 +330,19 @@ mod tests {
         assert_eq!(c.host("h").ssh_command, Some(Command::Line("ssh".into())));
         assert!(Config::parse("").unwrap().unknown.is_empty());
         let b =
-            Config::parse("[hosts.h]\nbreadth = false\nbreadth_threads = 2\nstore_mib = 8192\n")
+            Config::parse("[hosts.h]\nbreadth = false\nbreadth_threads = 2\nstore_size = \"8G\"\n")
                 .unwrap();
         assert!(b.unknown.is_empty());
         assert_eq!(b.host("h").breadth, Some(false));
         assert_eq!(b.host("h").breadth_threads, Some(2));
-        assert_eq!(b.host("h").store_mib, Some(8192));
-        assert!(Config::parse("[hosts.h]\nstore_mib = -1\n").is_err());
+        assert_eq!(b.host("h").store_size, Some(Size(8 << 30)));
+        let size = |v: &str| Config::parse(&format!("[hosts.h]\nstore_size = {v}\n"));
+        assert_eq!(
+            size("1048576").unwrap().host("h").store_size,
+            Some(Size(1 << 20))
+        );
+        assert!(size("-1").is_err());
+        assert!(size("\"8GB\"").is_err());
         let odd = Config::parse("[hosts.\"my.host\"]\n\"a b\" = 1\n\"q\\\"\" = 2\n").unwrap();
         assert_eq!(
             odd.unknown,

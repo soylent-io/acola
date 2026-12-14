@@ -52,14 +52,15 @@ read yet, oldest first, before any other content.
 
 ### Requirement: Content store size
 A host's entry in the client's configuration SHALL set the size of the build host's content store
-for builds on that host, in MiB. The client SHALL refuse a size under 64 MiB before connecting.
+for builds on that host, as a number of bytes or a string with a binary multiplier K, M, G or T,
+with or without `iB`. The client SHALL refuse a size under 64 MiB before connecting.
 The build host SHALL bound the size by half its memory, and SHALL keep its default when no size
 is set or the client sends none. `--stats` SHALL give the store's size.
 
 #### Scenario: A host with a store size
-- **WHEN** the host's entry sets `store_mib = 1024` and the build host has 64 GiB of memory
+- **WHEN** the host's entry sets `store_size = "1G"` and the build host has 64 GiB of memory
 - **THEN** `--stats` gives a 1024 MiB store
 
 #### Scenario: A size too small
-- **WHEN** the host's entry sets `store_mib = 10`
-- **THEN** the client refuses to run and names `store_mib`
+- **WHEN** the host's entry sets `store_size = "10M"`
+- **THEN** the client refuses to run and names `store_size`

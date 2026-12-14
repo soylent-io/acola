@@ -11,9 +11,9 @@ without reserving half the store.
 
 ## What Changes
 
-- `store_mib = N` in a host's entry of `~/.config/acola/config.toml` sets the agent's content
-  store for that host, in MiB; the client sends it in its HELLO. Without it the agent keeps its
-  default.
+- `store_size` in a host's entry of `~/.config/acola/config.toml` sets the agent's content
+  store for that host, in bytes or with a binary multiplier (`"8G"`); the client sends it in its
+  HELLO. Without it the agent keeps its default.
 - Pushed contents may fill the whole store, still without evicting anything.
 - When the store is full, a read evicts pushed contents nobody has read first, oldest first, and
   only then the least recently used of the rest.

@@ -9,8 +9,8 @@ use acola_proto::MIN_STORE;
 /// A file up to this size moves whole; larger files move in chunks of this size (D1).
 pub use acola_proto::CHUNK;
 
-/// The cap: the client's `asked` (`store_mib`) up to half of RAM, else min(25% of RAM, 4 GiB);
-/// at least [`MIN_STORE`] either way.
+/// The cap: the client's `asked` (its `store_size` setting) up to half of RAM, else min(25% of
+/// RAM, 4 GiB); at least [`MIN_STORE`] either way.
 pub fn cap(asked: Option<u64>) -> u64 {
     cap_for(asked, physical_ram().unwrap_or(4 << 30))
 }

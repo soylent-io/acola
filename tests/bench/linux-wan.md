@@ -386,8 +386,9 @@ store-size column; the 3f2e4cc column below is its pair from the same night:
   3845882's.
 - Each session's agent starts with an empty store, so a store fills only within one run.
 
-A smaller store, set with `store_mib` in the build host's entry of `config.toml`, with 3845882,
-FreeBSD kernel-toolchain cold and then buildkernel:
+A smaller store, set with `store_mib` (in MiB) in the build host's entry of `config.toml`, with
+3845882, FreeBSD kernel-toolchain cold and then buildkernel. The setting is now `store_size`
+(`store_size = "512M"`):
 
 | `store_mib` | Row | total | pushed | stored | dropped | read | never read | evicted | serial wait |
 |---:|---|---:|---:|---:|---|---:|---:|---:|---:|

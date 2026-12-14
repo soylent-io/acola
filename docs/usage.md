@@ -230,10 +230,11 @@ one per hint (`0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN`).
   since its listing), `written by the build`, `no room` (the store is full), `not a file`
   and `not listed`. Turning the walk off
   turns this off too. Content read in a run is cached in the agent's RAM for that run, in its
-  content store: min(25% of RAM, 4 GiB) by default; `store_mib = N` in a host's entry of
-  `~/.config/acola/config.toml` sets it to N MiB for that host (at least 64, at most half the
-  host's RAM). When the store is full, a read evicts pushed files nobody has read yet first,
-  oldest first, then the least recently used content; `--stats` gives the store's size and,
+  content store: min(25% of RAM, 4 GiB) by default; `store_size` in a host's entry of
+  `~/.config/acola/config.toml` sets it for that host: a number of bytes or a string with a
+  binary multiplier, K, M, G or T, with or without `iB` (`store_size = "8G"`); at least 64 MiB,
+  at most half the host's RAM. When the store is full, a read evicts pushed files nobody has
+  read yet first, oldest first, then the least recently used content; `--stats` gives the store's size and,
   after `never read`, how many pushed files were evicted unread.
 - Standard input is `/dev/null`.
 

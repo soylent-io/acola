@@ -64,7 +64,8 @@ pub struct Params {
     pub push_files: Option<breadth::Matcher>,
     /// The agent logs the build's waits on the link and sends them (push hints).
     pub log_waits: bool,
-    /// The agent's content store in bytes (`store_mib`); none: the agent's default.
+    /// The agent's content store in bytes, from the host's `store_size` setting; none: the
+    /// agent's default.
     pub store_size: Option<u64>,
 }
 

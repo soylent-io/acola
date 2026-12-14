@@ -224,8 +224,8 @@ protocol! {
             /// Remote → local message codes the client decodes (`hello::Codes`); absent: protocol
             /// 1's. Tag 1 is kept for capabilities past 64 bits.
             2 => decodes: [u8; 32],
-            /// The content store's size in bytes (`store_mib`), which the agent bounds; absent:
-            /// the agent's default.
+            /// The content store's size in bytes, from the host's `store_size` setting, which the
+            /// agent bounds; absent: the agent's default.
             3 => store_size: u64,
         }
         /// First frame on a direct socket (D17).

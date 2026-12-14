@@ -158,7 +158,7 @@ Tagged fields:
 | Tag | Field | Encoding | Notes |
 |---|---|---|---|
 | 2 | `decodes` | [u8; 32] | Remote → local message codes the client decodes (`hello::Codes`); absent: protocol 1's. Tag 1 is kept for capabilities past 64 bits. |
-| 3 | `store_size` | u64 | The content store's size in bytes (`store_mib`), which the agent bounds; absent: the agent's default. |
+| 3 | `store_size` | u64 | The content store's size in bytes, from the host's `store_size` setting, which the agent bounds; absent: the agent's default. |
 
 ### 0x02 ACK
 
