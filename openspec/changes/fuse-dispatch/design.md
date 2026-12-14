@@ -47,13 +47,19 @@ Per-CPU queues in the kernel need FUSE over io_uring (D28, task 9.2).
   `store_size`, so `.acola` does not take it. The client refuses other values before
   connecting.
 - The client sends it in LocalHello's tagged field 4, `fuse_queues`. Absent: the agent's
-  default, 1 (task 1.5 may change it). An older agent ignores the tag.
+  default, 1, which task 1.5 kept. An older agent ignores the tag.
 - The agent caps it at its online CPUs and runs that many readers with `clone_fd`; on a system
   other than Linux it uses one (`fuser` refuses more there). `--stats` gives the number used.
 - Handlers already run on any thread: callbacks come from the link's thread. Every handler
   takes `Fs`'s one state mutex [v] (`fs.rs` at 242e156), so more readers overlap the reads of
   `/dev/fuse`, the replies and the wake-ups, not the handlers themselves; if queues do not
   scale in task 1.5, that mutex is the first suspect.
+- Task 1.5 (2026-12-14) [v]: one queue does not saturate. Linux `defconfig` at `-j32` sent 115k
+  requests/s with the agent at 43% of a CPU; with 2, 8 and 32 queues the wall time was
+  117.6, 116.7, 120.2 and 124.0 s, the agent's CPU 43%, 55%, 93% and 137%, and the time to reply
+  summed 40, 50, 170 and 315 s, nearly all in open and release, the handlers that take the
+  mutex. curl did not change (24.6–24.8 s at `-j32`, the agent at 4%). So the default stays 1;
+  more queues pay only after the handlers stop sharing one lock.
 - Open, release, unlink and setattr may now be handled out of the kernel's queue order. Their
   effects on a node's counts of opens and writers commute, so the state after both is the same
   in either order [v] (`State::open`, `State::release`, read 2026-12-14).

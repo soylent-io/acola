@@ -247,3 +247,17 @@ The agent answered each open, flush and release in 2–15 µs on average per row
 reply. The data requests (`reads` in `requests:`) were the same cold and warm, since the agent's
 store and metadata do not outlive a session. Raw `--stats` blocks: queue log
 `q37-fuse-dispatch-9.6`.
+
+FUSE queues (native-protocol task 9.9, fuse-dispatch task 1.5): the same agent with
+`fuse_queues` 1, 2, 8 and 0 (32 on the builder), warm, over the LAN, 2026-12-14. Wall; then the
+agent's CPU time over the build's elapsed time, and the time to reply summed:
+
+| Build | 1 queue | 2 | 8 | 32 |
+|---|---:|---:|---:|---:|
+| curl, `make -j16` | 27.1 s | 26.9 s | 27.0 s | 26.9 s |
+| curl, `make -j32` | 24.7 s | 24.6 s | 24.7 s | 24.8 s |
+| Linux `defconfig`, `make -j32` | 117.6 s | 116.7 s | 120.2 s | 124.0 s |
+| Linux, agent CPU | 43% | 55% | 93% | 137% |
+| Linux, time to reply | 40.4 s | 50.0 s | 170.3 s | 314.9 s |
+
+curl's agent used 4% of a CPU in every run. Queue log `q39-fuse-dispatch-9.9`.

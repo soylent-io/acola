@@ -576,6 +576,11 @@ Remote → local:
   real requests [v]: the 2-CPU host 42k/s (N = 1), 71k/s (2), 171k/s (4, the thread at 87% of a core);
   the many-core host 216k/s (1), 420k/s (2), then 290k–330k/s up to N = 64 with the thread at
   100%, saturated, where 8 event loops on cloned descriptors reach 0.78M/s (N = 16–32).
+- On the corpus one thread was enough (tasks 9.9, 9.1; fuse-dispatch F2) [v]: Linux `defconfig`
+  at `-j32` on the many-core host, 115k requests/s with the agent at 43% of a CPU; more queues
+  made it slower (117.6 s with 1, 116.7 s with 2, 120.2 s with 8, 124.0 s with 32), as their
+  handlers wait on the agent's one state lock. The default stays one queue. The builder is one
+  NUMA node, so placement across nodes was not measurable.
 - `fuser`'s unmount through `fusermount3` reported EBUSY in 1 of 10 runs on the 2-CPU host although the
   mount was gone: the connection outlived its wait [v]. The agent's cleanup treats that as done.
 - The facts marked [v] in this section are from task 1.2, 2026-12-04: `tests/checks/fuse`, a

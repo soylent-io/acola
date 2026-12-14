@@ -240,7 +240,8 @@ one per hint (`0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN`).
   after `never read`, how many pushed files were evicted unread.
 - The agent reads FUSE requests on one thread. `fuse_queues = N` in a host's entry of
   `~/.config/acola/config.toml` reads them on N threads, each with its own cloned `/dev/fuse`
-  descriptor (0 to 256; 0 means one per CPU of the host; at most one per CPU).
+  descriptor (0 to 256; 0 means one per CPU of the host; at most one per CPU). One was fastest
+  on the corpus; more queues made a Linux build slower.
 - Standard input is `/dev/null`.
 
 ## Tests
