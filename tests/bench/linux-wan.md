@@ -386,19 +386,18 @@ store-size column; the 3f2e4cc column below is its pair from the same night:
   3845882's.
 - Each session's agent starts with an empty store, so a store fills only within one run.
 
-A smaller store, set with `store_mib` (in MiB) in the build host's entry of `config.toml`, with
-3845882, FreeBSD kernel-toolchain cold and then buildkernel. The setting is now `store_size`
-(`store_size = "512M"`):
+A smaller store, set with `store_size` in the build host's entry of `config.toml`, with 3845882,
+FreeBSD kernel-toolchain cold and then buildkernel (3845882 named the setting `store_mib`, in MiB):
 
-| `store_mib` | Row | total | pushed | stored | dropped | read | never read | evicted | serial wait |
+| `store_size` | Row | total | pushed | stored | dropped | read | never read | evicted | serial wait |
 |---:|---|---:|---:|---:|---|---:|---:|---:|---:|
-| 1024 | kernel-toolchain | 445 | 109,662 | 109,658 (923 MB) | 4 read first | 2,340 | 107,318 | 0 | 259.1 |
-| 1024 | buildkernel | 278 | 30,828 | 30,441 (254 MB) | 5 read first | 1,223 | 29,218 | 0 | 269.4 |
-| 512 | kernel-toolchain | 405 | 110,973 | 66,238 (520 MB) | 44,735 no room | 2,196 | 64,042 | 7,506 | 203.9 |
-| 512 | buildkernel | 153 | 79,873 | 59,418 (446 MB) | 2 read first, 20,383 no room | 4,566 | 54,852 | 19,291 | 135.9 |
+| "1G" | kernel-toolchain | 445 | 109,662 | 109,658 (923 MB) | 4 read first | 2,340 | 107,318 | 0 | 259.1 |
+| "1G" | buildkernel | 278 | 30,828 | 30,441 (254 MB) | 5 read first | 1,223 | 29,218 | 0 | 269.4 |
+| "512M" | kernel-toolchain | 405 | 110,973 | 66,238 (520 MB) | 44,735 no room | 2,196 | 64,042 | 7,506 | 203.9 |
+| "512M" | buildkernel | 153 | 79,873 | 59,418 (446 MB) | 2 read first, 20,383 no room | 4,566 | 54,852 | 19,291 | 135.9 |
 
-The 1024 MiB runs were on a slower link (rates measured at start 543 and 443 kB/s, against 1.9
-and 1.6 MB/s for the 512 MiB runs).
+The 1G runs were on a slower link (rates measured at start 543 and 443 kB/s, against 1.9
+and 1.6 MB/s for the 512M runs).
 
 ## What would shorten it
 
