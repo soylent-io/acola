@@ -50,8 +50,15 @@ Per-CPU queues in the kernel need FUSE over io_uring (D28, task 9.2).
   default, 1 (task 1.5 may change it). An older agent ignores the tag.
 - The agent caps it at its online CPUs and runs that many readers with `clone_fd`; on a system
   other than Linux it uses one (`fuser` refuses more there). `--stats` gives the number used.
-- Handlers already run on any thread: `Fs` is shared behind its own locks and callbacks come
-  from the link's thread. More readers change only which thread enters a handler.
+- Handlers already run on any thread: callbacks come from the link's thread. Every handler
+  takes `Fs`'s one state mutex [v] (`fs.rs` at 242e156), so more readers overlap the reads of
+  `/dev/fuse`, the replies and the wake-ups, not the handlers themselves; if queues do not
+  scale in task 1.5, that mutex is the first suspect.
+- Open, release, unlink and setattr may now be handled out of the kernel's queue order. Their
+  effects on a node's counts of opens and writers commute, so the state after both is the same
+  in either order [v] (`State::open`, `State::release`, read 2026-12-14).
+- Each reader has its own 16 MiB request buffer in `fuser` [v] (`read_buf.rs`), touched only as
+  far as requests fill it (1 MiB `max_write`).
 
 ### F3. Measurements
 
