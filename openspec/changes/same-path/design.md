@@ -255,7 +255,25 @@ Where the implementation differs from P1–P10; the decisions above stand otherw
   (`--swift-sdk x86_64-apple-macosx`) through acola: `swift test --skip-build` on the Mac passes
   by default, and with `same_path = false` fails with "could not load resource bundle" at the
   host path. Switching the setting warned with both paths; with `.build` kept, the build then
-  failed on clang's module cache from the other path, as P6 expects.
+    failed on clang's module cache from the other path, as P6 expects.
+- [v] 2026-12-15, same hosts, task 1.2: in a mount namespace whose read-only root has `/home`
+  as a symlink to `var/home`, `/Users/<user>/proj` got a view with the `home` symlink copied,
+  another user's `/home/<user>/proj` a view of `/var/home` at `/home`, and a path under the host
+  home `/var/home` bound at `/home` with its directories made on the host; `pwd -P` gave the
+  client path each time, and a file written under the home was on the host's disk afterwards.
+- [v] 2026-12-15, same hosts, tasks 4.1 and 4.3, a tree under `/Users/<user>` with
+  `output_dirs = ["target"]` and a make rule: `pwd` from `lib` at the client's path; the output
+  directory mounted at `<client path>/target`, the second build up to date, the local `target`
+  empty; another process on the host saw no `/Users` during a build; a file written under the
+  home was on the host's disk; after Ctrl-C (client exit 130) no build process was left; a
+  moved tree built at its new path, warned with both paths and stayed up to date; with
+  `same_path = false` its path was `~/.acola/work/<tree id>/src` before and after a move;
+  switching back warned with both paths and kept the outputs; an older agent with
+  `same_path = true` ran at the host path with the stderr line; a tree first built by an older
+  agent kept the host path over two sessions, and took the client's path once `same_path = true`
+  was set; two clients (another `HOME`) at one path at the same time each saw their own tree
+  and output directory.
+
 
 ## Risks / Trade-offs
 

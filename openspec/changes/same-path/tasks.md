@@ -8,7 +8,7 @@ host; the end-to-end Swift check from a Mac client.
 ## 1. Host checks
 
 - [x] 1.1 On a Linux build host with kernel 7.0, inside the agent's namespaces: the bind view, `pivot_root` into it and the old root detached, `getcwd` at `/Users/<user>/work/x`, a FUSE mount rbind-mounted there and served, the home and `/tmp` writable and `/` read-only; record each [?] of design.md Context and P4 with [v]. Done (design.md P11, 2026-12-15); kernel 5.14 skipped by the maintainer
-- [ ] 1.2 On a Linux build host whose `/home` is a symlink (`var/home`), or one made so in a mount namespace: the view of `/` with `home` shown and the host home writable through it; verify that a file written under the home is on the host's disk afterwards, and record in P4
+- [x] 1.2 On a Linux build host whose `/home` is a symlink (`var/home`), or one made so in a mount namespace: the view of `/` with `home` shown and the host home writable through it; verify that a file written under the home is on the host's disk afterwards, and record in P4 (2026-12-15: P11, one made so in a mount namespace)
 - [ ] 1.3 On an older Intel Mac client: the canonical tree root path on case-insensitive APFS (typed in another case, under `/tmp`, through a symlinked parent) against `getcwd` in a shell there; record in P2
 
 ## 2. Rules and plan
@@ -24,9 +24,9 @@ host; the end-to-end Swift check from a Mac client.
 
 ## 4. End to end
 
-- [ ] 4.1 Smoke suite with the default on a Linux build host: `pwd` at the client's path, output directories at it, a second build up to date, no `/Users` on the host, Ctrl-C cleanup; with `overlay = true` too once change overlay-mode is in; verify every check passes, that the remote-build "Tree identity" scenarios pass with `same_path = false`, and that with the default a moved tree rebuilds no more than a local move would
+- [ ] 4.1 Smoke suite with the default on a Linux build host: `pwd` at the client's path, output directories at it, a second build up to date, no `/Users` on the host, Ctrl-C cleanup; with `overlay = true` too once change overlay-mode is in; verify every check passes, that the remote-build "Tree identity" scenarios pass with `same_path = false`, and that with the default a moved tree rebuilds no more than a local move would. Done without overlay (2026-12-15: P11); `overlay = true` waits for change overlay-mode
 - [x] 4.2 SwiftPM with resources (the same-path-build "SwiftPM resource bundles" scenario): from a Mac client, a package with a resource bundle cross-built for macOS on a Linux build host with the macOS Swift SDK, `.build` returned, then `swift test --skip-build` on the Mac; verify it passes by default and fails with `same_path = false`; record in design.md (2026-12-15: P11)
-- [ ] 4.3 Two clients at one path (P7): two client registries (another `HOME`) building different trees at the same path on one Linux build host at the same time; verify the same-path-build "Two clients at once" scenario
+- [x] 4.3 Two clients at one path (P7): two client registries (another `HOME`) building different trees at the same path on one Linux build host at the same time; verify the same-path-build "Two clients at once" scenario (2026-12-15: P11)
 
 ## 5. Later environments
 
