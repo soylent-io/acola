@@ -1698,7 +1698,7 @@ In order of what they remove, all without root but passthrough and FUSE over io_
   wait on the network anyway. Task 9.6 measures how many requests and how much time per corpus
   build go to acola after a warm start; the alternatives below are prototyped only if that time
   is a real share of the build.
-- Measured (task 9.6, 2026-12-14; table in tests/bench/BENCHMARKS.md, "FUSE requests") [v]: on
+- Measured (task 9.6, 2026-12-14; table in tests/bench/fuse-requests.md) [v]: on
   the LAN with every option of D10 on, what reached acola was open, flush and release of files
   already present: 97–100% of requests on curl, Protocol Buffers, Linux and FreeBSD (Linux
   `allmodconfig`: 171M requests in 1450 s, 39% of its wall summed in replies, 2.7–3.1 µs each in
