@@ -21,10 +21,19 @@
   whiteout in the work directory; a removed lower directory with new entries gets
   `user.overlay.opaque=y`. Renaming a lower directory fails with EXDEV.
 - A FUSE file system is accepted as a lower layer, and overlayfs calls its `d_revalidate` for
-  entries not copied up [?] task 1.2. The kernel documentation calls changes to a layer while
+  entries not copied up [v] 2026-12-15 (V9): FUSE as the lower layer works; a file the build had
+  not read reaches the agent and shows a local edit. Whether `d_revalidate` drops a cached entry
+  is still open, since nothing invalidates one yet. The kernel documentation calls changes to a layer while
   mounted undefined, "though it will not result in a crash or deadlock".
 - The upper and work directories must be on one file system that has `user.*` xattrs and
-  `RENAME_WHITEOUT` (ext4, XFS, btrfs; tmpfs from 6.6) [?] task 1.3.
+  `RENAME_WHITEOUT` (ext4, XFS, btrfs; tmpfs from 6.6) [v] 2026-12-15, a Linux build host with
+  kernel 7.0, mounts over acola's FUSE mount inside a build: ext4, a tmpfs mounted in the user
+  namespace and the host's `/dev/shm` tmpfs all work, with copy-up and whiteouts; XFS and btrfs
+  need root to mount there, so they were not tried.
+- After SIGKILL of everything mid-write, the overlay mounts again over the same upper and work
+  directories, with and without emptying the work directory first; the upper layer keeps what
+  was written [v] as above. overlayfs leaves `work/work` with mode 000, which a plain `rm -r`
+  cannot remove; acola's removals restore the mode first.
 - A process killed or a connection lost leaves the upper layer's files as written (the page
   cache stays); a power loss can leave files the build wrote 0 bytes long or torn, and the
   workdir with leftovers.
@@ -95,6 +104,17 @@
   xattr), adding a watch to each new directory and listing it after adding the watch. A file is
   sent 100 ms after its last close or move, as D13 sends; a change during the read (size or
   mtime moved, or an event) sends it again. The client applies during the build, as today.
+  - [v] 2026-12-15, a Linux build host with kernel 7.0, an inotify log on the upper layer inside
+    an overlay build: a new file gives `CREATE`, `OPEN`, `MODIFY`, and `CLOSE_WRITE` at the
+    build's close. A copy-up gives `CREATE` once overlayfs has read the whole file through FUSE
+    (300 ms for a cold file), with no close of its own; the data comes with the build's later
+    `CLOSE_WRITE`, and a `chmod` or `touch` copy-up has none, so such a file is sent at the end.
+    Renaming a lower file gives a copy-up `CREATE` under the old name, then `MOVED_FROM` and
+    `MOVED_TO`. A directory copied up for a whiteout or a new entry arrives as `MOVED_TO|ISDIR`
+    from the work directory, not `CREATE`, with the whiteout already inside and no event for it;
+    an opaque directory arrives as a burst of `MOVED_FROM`/`MOVED_TO` on its name. Entries made
+    in a new directory before its watch is added raise no event (seen: a file's `CREATE`). So
+    watches follow `CREATE|ISDIR` and `MOVED_TO|ISDIR`, and each new watch lists its directory.
 - At the build's end the agent unmounts the overlay, scans the upper layer, which is the truth,
   and sends what the stream missed or sent stale. Without inotify (a watch limit, a queue
   overflow) everything goes at the end.
@@ -216,6 +236,16 @@ Each pending entry is in one phase, recorded in the journal:
 - Holding invalidations rather than sending them avoids overlayfs's undefined case. Task 1.2
   checks what sending them would do; if overlayfs only revalidates entries not copied up, as
   expected, sending could become the default later.
+  - [v] 2026-12-15, a Linux build host with kernel 7.0, local edits 5 s into an overlay build:
+    a file the build had read stays as it read it; one it had not read shows the edit; one it
+    copied up keeps its upper version; a new local file stays invisible, since its directory
+    was listed. The same with an agent that sends invalidations: nothing differs, because
+    nothing sends them for local edits yet (D11's INVAL is not implemented; the only
+    invalidation, fuse-no-open's append one, needs a write through FUSE, which the mode never
+    makes). Decision: hold them, as above; revisit when INVAL exists. A file the build copied
+    up and the user edited is set aside by the client's D13 check as
+    `<name>.acola-build-<n>` (exit 70); a kept file does not hold back BYE, so the agent does not
+    set it aside again at the next start.
 
 ### V10. Cleanup offer
 

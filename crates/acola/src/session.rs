@@ -771,6 +771,7 @@ fn run_with(
             seq: 0,
             errno: libc::EIO as u32,
             detail: "applying the results: the applier thread panicked".into(),
+            kept: false,
         }],
     };
     // Answers still queued (readahead the build never used) are of no use now: the pool stops,
@@ -787,9 +788,7 @@ fn run_with(
         if let Some(a) = &mut applier {
             let _ = a.report().send(&out);
         }
-        // BYE confirms that every result is on disk here (overlay-mode V5): after a failure
-        // the agent keeps them for the next session's reconcile.
-        if !(durable && !failures.is_empty()) {
+        if confirms(durable, &failures) {
             out.send(&LocalMsg::Bye(Bye {}));
         }
     }
@@ -947,6 +946,13 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
         _ => {}
     }
     Ok(())
+}
+
+/// Whether BYE goes: it confirms that every result is on disk here (overlay-mode V5). After a
+/// result that could not be applied the agent keeps them for the next session's reconcile; a
+/// file changed here and kept is decided, so it does not hold them back.
+fn confirms(durable: bool, failures: &[Failure]) -> bool {
+    !durable || failures.iter().all(|f| f.kept)
 }
 
 #[cfg(test)]
@@ -2214,6 +2220,20 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_local_file_does_not_hold_back_the_confirmation() {
+        let f = |kept| Failure {
+            seq: 1,
+            errno: 5,
+            detail: "x".into(),
+            kept,
+        };
+        assert!(confirms(false, &[f(false)]));
+        assert!(confirms(true, &[]));
+        assert!(confirms(true, &[f(true)]));
+        assert!(!confirms(true, &[f(true), f(false)]));
+    }
+
+    #[test]
     fn exit_codes() {
         let o = |end, failures: Vec<Failure>| Outcome {
             end,
@@ -2237,6 +2257,7 @@ mod tests {
             seq: 1,
             errno: 5,
             detail: "x".into(),
+            kept: false,
         };
         assert_eq!(o(exit(Some(0), None), vec![f.clone()]).code(), 70);
         assert_eq!(o(exit(Some(0), None), vec![]).code(), 0);

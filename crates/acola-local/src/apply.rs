@@ -189,6 +189,8 @@ pub struct Failure {
     pub errno: u32,
     /// The paths involved and what went wrong.
     pub detail: String,
+    /// A file changed here, kept as it is (D13): decided, not lost, so nothing to send again.
+    pub kept: bool,
 }
 
 /// What APPLIED reports.
@@ -563,6 +565,7 @@ impl Applier {
                 seq: 0,
                 errno: platform::linux_errno(&e),
                 detail: format!("syncing the results to disk: {e}"),
+                kept: false,
             });
         }
         &self.failures
@@ -599,12 +602,17 @@ impl Applier {
     }
 
     fn report_fail(&mut self, seq: u64, result: Step) {
-        let (errno, detail) = match result {
-            Err(Fail::Err(e, detail)) => (platform::linux_errno(&e), detail),
-            Err(Fail::Kept(detail)) => (platform::linux_errno(&err(libc::ESTALE)), detail),
+        let (errno, detail, kept) = match result {
+            Err(Fail::Err(e, detail)) => (platform::linux_errno(&e), detail, false),
+            Err(Fail::Kept(detail)) => (platform::linux_errno(&err(libc::ESTALE)), detail, true),
             Ok(()) | Err(Fail::Skip) => return,
         };
-        self.failures.push(Failure { seq, errno, detail });
+        self.failures.push(Failure {
+            seq,
+            errno,
+            detail,
+            kept,
+        });
     }
 
     /// Whether `st`, a file about to be replaced, removed or truncated, is not the file the build

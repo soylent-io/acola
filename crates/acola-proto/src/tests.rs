@@ -244,7 +244,9 @@ fn run_carries_the_client_path_and_an_older_agent_skips_it() {
         log_waits: None,
         same_path: Some(b"/Users/a/proj"),
         same_path_explicit: Some(true),
+        overlay: None,
         outputs: None,
+        output_globs: None,
         pull_files: None,
     });
     let mut b = Vec::new();
@@ -265,7 +267,9 @@ fn run_carries_the_pull_rules() {
         log_waits: None,
         same_path: None,
         same_path_explicit: None,
+        overlay: None,
         outputs: Some(vec![b"target", b"bin"]),
+        output_globs: None,
         pull_files: Some(vec![
             PullFile {
                 pattern: b"target/*/*",
@@ -280,4 +284,39 @@ fn run_carries_the_pull_rules() {
     let mut b = Vec::new();
     m.encode_body(&mut b);
     assert_eq!(LocalMsg::decode(m.ty(), &b), Ok(m));
+}
+
+#[test]
+fn run_carries_the_overlay_fields_after_protocol_1s_body() {
+    let run = |overlay, outputs: Option<Vec<&'static [u8]>>, output_globs| {
+        LocalMsg::Run(Run {
+            argv: vec![b"make"],
+            cwd: NodeRef(1),
+            env: vec![],
+            umask: None,
+            log_waits: None,
+            overlay,
+            outputs,
+            output_globs,
+            pull_files: None,
+            same_path: None,
+            same_path_explicit: None,
+        })
+    };
+    let body = |m: &LocalMsg| {
+        let mut b = Vec::new();
+        m.encode_body(&mut b);
+        b
+    };
+    let old = run(None, None, None);
+    let new = run(Some(true), Some(vec![b"target"]), Some(vec![b"**/*.o"]));
+    // An older agent reads protocol 1's body and skips tags 3 to 5 (overlay-mode V13).
+    assert!(body(&new).starts_with(&body(&old)));
+    assert_eq!(LocalMsg::decode(new.ty(), &body(&new)), Ok(new.clone()));
+    // An older client sends no overlay field: the agent keeps no host state for the mode.
+    let old_body = body(&old);
+    let LocalMsg::Run(r) = LocalMsg::decode(old.ty(), &old_body).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(r.overlay, None);
 }
