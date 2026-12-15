@@ -69,12 +69,13 @@
   agent first creates it (before the mount), so local content under it stays hidden from the
   build, as the bind mount hides it today. A file glob hides nothing: a local file that matches
   is read from the client until the build writes it.
-- In staging mode directory entries keep their bind mounts; file globs have no effect there,
-  with a warning naming them: their files come back as other results do.
+- In plain mode (FUSE and staging) directory entries are bind mounts of their upper directories
+  (V12); file globs have no effect there, with a warning naming them: their files come back as
+  other results do.
 - `returns` applies to host outputs as to output directories: a matching file comes back and
   also stays in the upper layer.
-- Switching the mode moves directory entries between `output/` and the upper layer (renames on
-  one file system), so warm state stays.
+- A whiteout matching a file glob is not a host output: it always comes back as a deletion,
+  so no whiteout stays in the upper layer after a clean end or a reconcile.
 
 ### V3. Copy-back
 
@@ -170,7 +171,8 @@ Each pending entry is in one phase, recorded in the journal:
 
 ### V7. Blackouts
 
-- Session marker: before the mount the agent writes `~/.acola/work/<tree id>/overlay/session`
+- Session marker, written in both modes (V12): before the mount the agent writes
+  `~/.acola/work/<tree id>/overlay/session`
   holding the boot id and the start time, fsyncs it and its directory. At a clean end, after the
   last removal, it calls `syncfs` on the upper file system, so host outputs are on disk, then
   removes the marker and fsyncs the directory.
@@ -181,7 +183,7 @@ Each pending entry is in one phase, recorded in the journal:
   not replace good local files such as a lockfile. Entries in phase applied are only removed.
 - Host outputs stay after a power loss, with a warning that files written in the lost session
   may be torn; if that build then fails, acola offers a one-shot cleanup of the tree's host
-  outputs (V9). Files from earlier sessions were synced at their clean end.
+  outputs (V10). Files from earlier sessions were synced at their clean end.
 - The journal and the marker are written by temporary file or append, then fsynced, before the
   agent acts on them, so after a reboot every entry is in a known phase. A torn last journal
   record (checked by its length and checksum) is dropped as never written.
@@ -193,7 +195,9 @@ Each pending entry is in one phase, recorded in the journal:
 
 - A session in the mode takes `~/.acola/work/<tree id>/overlay/lock` exclusively (`flock`)
   from before the reconcile until its last removal, besides D24's shared tree lock. A second
-  session of the tree waits for it, saying which session holds it. Expiry and `--forget` take
+  session of the tree waits for it, saying which session holds it. A plain-mode session takes
+  the same lock shared, as it bind-mounts the upper directory: plain sessions still run side by
+  side (D23), never beside an overlay session, which would change its upper layer while mounted. Expiry and `--forget` take
   the tree lock as today, which the session holds.
 
 ### V9. Local edits while mounted
@@ -223,6 +227,45 @@ Each pending entry is in one phase, recorded in the journal:
   renamed (V5). Negotiated (native-protocol D5): with a peer that lacks them the mode is off,
   with a notice. Whether an older agent rejects `.acola` with the new keys or ignores them [?]
   task 2.2; either way it must not build with file globs taken as directories.
+
+### V12. One host state for both modes
+
+- One layout: host outputs live at their tree paths in `~/.acola/work/<tree id>/upper/` in both
+  modes. Plain mode bind-mounts each directory entry (`upper/target`) onto the mount as it
+  bind-mounts `output/` entries today; the overlay mode uses the same directory as `upperdir`.
+  No conversion and no copying at a switch. An existing `output/` becomes `upper/` once, by
+  rename, at the first build of an agent with this change.
+- Between builds the state is the same in both modes: after a reconcile (V6) the upper
+  directory holds only host outputs, with nothing pending; after a plain-mode build staging is
+  empty, and a killed plain session's staging goes at the next start, as D13 does now.
+- Order at every build's start, whatever the mode: take the tree lock and the overlay lock
+  (V8); handle the session marker (V7: a power loss drops the lost session's pending results);
+  remove a killed session's staging; reconcile (V6), which needs no mount; then pick the mode
+  from `.acola` and the host (V1) and mount. A switch happens only there, so the blackout rules
+  hold across it: a marker with another boot id is handled before either mode mounts.
+- Plain-mode sessions write the marker too: after a power loss nothing of theirs is pending
+  (staging is dropped unsent, as now), but host outputs they wrote may be torn, and the same
+  warning and cleanup offer (V10) apply.
+- Overlay leftovers: plain mode ignores them, with no cleaning at a switch. After a reconcile no
+  whiteout is left (V2, V3), and opaque directories left are only directory host outputs and
+  their parents; what remains is `user.overlay.*` xattrs (`opaque` on directory host outputs,
+  and whatever copy-up sets, such as `origin` or `impure` [?] task 1.1). Plain mode bind-mounts
+  directory host outputs, where the build sees those xattrs only through `getxattr`, and never
+  reads the other upper directories. Cleaning them would mean walking the whole upper
+  directory at each switch, and the overlay mode would set them again. A whiteout is expected to
+  be a character device 0/0 created by overlayfs itself [?] task 1.1; should one show up inside
+  a directory host output in plain mode, the build would see a device file, so the agent
+  removes any whiteout it meets when it creates the bind mounts' targets, and task 1.1 checks
+  that none is left.
+- File globs on a switch to plain mode stay dormant in the upper directory until a switch back,
+  rather than being dropped. In plain mode the build does not see them and rebuilds those
+  objects into the local tree, where they come back as results (the bytes over the link that
+  plain mode costs anyway). At the switch back, V6's check drops every dormant file whose path
+  changed locally since the last overlay session (by D11's delta from that session's token),
+  so the plain builds' local objects win, and keeps the rest: a switch back with no local
+  objects rebuilt costs nothing, where dropping would rebuild every object of the tree (a whole
+  Linux `defconfig` build). Where the delta cannot tell, dormant glob files are dropped at the
+  switch back, at that full rebuild's cost.
 
 ## Risks / Trade-offs
 

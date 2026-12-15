@@ -103,3 +103,26 @@ second SHALL wait and say why.
   runs
 - **THEN** it says that another build of the tree holds the host's copy and starts when the
   first has finished
+
+### Requirement: Switching modes between builds
+A tree SHALL be able to switch between the overlay mode and plain FUSE with staging from one
+build to the next, with one host state for both modes and no conversion: host output directories
+SHALL stay warm across a switch, and a switch after an interrupt or a host power loss SHALL apply
+that mode's recovery before the new mode mounts.
+
+#### Scenario: Overlay to plain and back
+- **WHEN** a Cargo tree builds in the overlay mode, then with `overlay = false`, then in the
+  overlay mode again, with no local change
+- **THEN** the second and third builds compile nothing in `target`
+
+#### Scenario: Switch after an interrupt
+- **WHEN** a build in the overlay mode is interrupted during copy-back and the next build runs
+  in plain mode
+- **THEN** the pending results are reconciled before the plain build starts, and it sees them
+  in the local tree
+
+#### Scenario: Switch after a host power loss
+- **WHEN** the build host loses power during a build in one mode and the next build runs in the
+  other
+- **THEN** none of the lost session's unconfirmed results reach the client, and acola lists
+  them and warns about host outputs before the build starts

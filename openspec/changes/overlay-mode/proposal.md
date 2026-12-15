@@ -34,6 +34,9 @@ ones, and a local edit must never stay hidden behind the host's copy.
   interrupt; that session's pending copy-back is dropped, never sent, and reported. The client
   applies by temp file, fsync and rename, and removes leftover temp files at start.
 - FUSE invalidations of the lower layer are held while the overlay is mounted.
+- One host state for both modes: host outputs live at their tree paths in one upper directory,
+  bind-mounted in plain mode and the overlay's `upperdir` in the mode, so a tree can switch
+  modes from one build to the next without conversion; recovery runs before either mode mounts.
 - Native-protocol task 9.5 becomes this change's measurement.
 
 ## Capabilities
