@@ -780,6 +780,11 @@ Scheduling:
 - The remote completes writes locally. Data goes to a per-session staging directory on the build
   host's disk (`~/.acola/work/<id>/staging`, treated like output directories), so write and
   close never wait on the network.
+- The opt-in overlay mode on Linux (change overlay-mode) replaces staging, the journal and uploads
+  during the build: the FUSE mount is read-only under an overlay whose upper layer is on the
+  host's disk, and the upper layer's entries come back after the build ends (its V3, V5, V13).
+  The client applies them durably and confirms them with BYE; results a build could not send
+  come back at the next build's start (V6, V7).
 - The journal (U3) carries namespace operations in order, with objects as NodeRefs or remote ids.
   CLOSE_WRITE references staged content.
 - Upload (U4) starts 100 ms after the last close of a file, if the link has room. An unlink, or a
@@ -1545,8 +1550,11 @@ has is a fast path behind this layer, never something the protocol depends on.
   gets a new id. A root with an unknown file id whose path matches a registry entry whose own root
   is gone takes that entry over (a move across volumes, a restore).
 - On the host, `~/.acola/work/<tree id>/` holds what the tree keeps between sessions: the mount
-    point `src`, output directories, the metadata cache (D11) and the kept outputs (D25). The mount
+  point `src`, output directories, the metadata cache (D11) and the kept outputs (D25). The mount
   path is the same in every session, so absolute paths in outputs and in tools' caches stay valid.
+  Output directories live in `upper/`, which the overlay mode (change overlay-mode V12) uses as
+  its upper layer, beside `ovl-work/` and `overlay/` (its lock, journal and session markers), so
+  a tree can switch modes between builds; `acola --drop-outputs HOST` removes them.
 - Change same-path makes the build see the tree at the client's own path by default on Linux
   hosts (`same_path`), bind-mounted from `src` in the build's namespace. Host state stays keyed by
   tree id; the fixed host path above remains with `same_path = false` and where the host cannot do
