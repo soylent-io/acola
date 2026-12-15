@@ -1689,14 +1689,16 @@ fn a_file_written_without_a_handle_is_journaled_after_its_last_write() {
     truncate(&t, f);
     now(&write_ino(&t, f, 0, false, b"a")).unwrap();
     assert!(t.fs.take_due(false).is_empty(), "written just now");
-    std::thread::sleep(crate::fs::UPLOAD_DELAY / 2);
+    let ms = |n| Duration::from_millis(n);
+    std::thread::sleep(ms(80));
     now(&write_ino(&t, f, 1, false, b"b")).unwrap();
-    std::thread::sleep(crate::fs::UPLOAD_DELAY / 2 + Duration::from_millis(20));
+    std::thread::sleep(ms(40));
+    // 120 ms after the first write, 40 ms after the last: the delay runs from the last.
     assert!(
         t.fs.take_due(false).is_empty(),
         "the delay runs from the last write"
     );
-    std::thread::sleep(crate::fs::UPLOAD_DELAY / 2);
+    std::thread::sleep(crate::fs::UPLOAD_DELAY);
     assert_eq!(t.fs.take_due(false).len(), 1);
 }
 

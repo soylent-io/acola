@@ -290,8 +290,9 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     config.n_threads = Some(queues);
     config.clone_fd = queues > 1;
     // FUSE over io_uring wherever the kernel offers it, one ring per reader; fuser falls back to
-    // `/dev/fuse` elsewhere (change fuse-uring).
-    config.io_uring = true;
+    // `/dev/fuse` on a Linux kernel without it, and refuses it on other systems (change
+    // fuse-uring).
+    config.io_uring = cfg!(target_os = "linux");
     let session = fuser::Session::from_fd(
         fuse_fs,
         build.fuse.try_clone()?,

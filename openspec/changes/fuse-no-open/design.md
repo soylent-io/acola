@@ -20,8 +20,8 @@
 
 ### N1. The mode
 
-- At INIT, where the kernel offers `NO_OPEN_SUPPORT` (Linux; not macFUSE or FreeBSD's
-  `fusefs`), the agent answers OPEN with ENOSYS and leaves `ATOMIC_O_TRUNC` out. Elsewhere
+- At INIT, where the kernel offers `NO_OPEN_SUPPORT` and the build host runs Linux, where the
+  behaviour below is verified, the agent answers OPEN with ENOSYS and leaves `ATOMIC_O_TRUNC` out. Elsewhere
   every request keeps today's path. Passthrough, which needs the open reply, is not used
   (D28); FUSE over io_uring carries the same requests. `--stats` gives `fuse_no_open`.
 - OPENDIR stays: it was a few thousand requests per build against millions of opens (task

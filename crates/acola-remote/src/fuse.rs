@@ -132,7 +132,9 @@ fn skipped(wanted: InitFlags, granted: InitFlags, limits: &[(&str, Option<u32>)]
 impl Filesystem for Fuse {
     fn init(&mut self, _req: &Request, cfg: &mut KernelConfig) -> std::io::Result<()> {
         let offered = cfg.capabilities();
-        let no_open = offered.contains(InitFlags::FUSE_NO_OPEN_SUPPORT);
+        // Linux only: the mode's kernel behaviour is verified there (fuse-no-open N1).
+        let no_open =
+            cfg!(target_os = "linux") && offered.contains(InitFlags::FUSE_NO_OPEN_SUPPORT);
         let wanted = wanted(no_open);
         self.fs.set_no_open(no_open);
         let mut ask = wanted & offered;

@@ -33,7 +33,10 @@
   off by default until task 1.3's measurement; dropped by the maintainer on 2026-12-15 after it
   (no wall-time change, a third of the time to reply).
 - Where the kernel offers no rings, the session runs over `/dev/fuse` and `--stats` gives no
-  rings, so a build never fails for it.
+  rings, so a build never fails for it. Other systems than Linux never ask: `fuser` refuses
+  io_uring there.
+- Accepted with it: U4's hang when the kernel refuses a ring's registration after INIT now
+  reaches every Linux host with `enable_uring` set, not only those that opted in.
 
 ### U3. Memory
 
