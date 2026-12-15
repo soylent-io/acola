@@ -1593,7 +1593,7 @@ has is a fast path behind this layer, never something the protocol depends on.
 - Caps: 2 GiB per tree, 10 GiB in total (est., set by task 6.6), least recently used first;
   `keep_outputs = false` per host turns it off.
 - What comes back from output directories is decided by `returns` in `.acola` (none without
-  one); kept outputs are for outputs the user also needs locally.
+  one; change output-returns, task 6.8); kept outputs are for outputs the user also needs locally.
 - Rejected: keeping source content as well. It breaks the project's premise (the tree is not
   copied to the host's disk), and predictive push (D12) already covers sources.
 
