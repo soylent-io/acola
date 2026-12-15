@@ -79,7 +79,7 @@ Per-CPU queues in the kernel need FUSE over io_uring (D28, task 9.2).
   needs a build host whose CPUs span nodes.
 - Task 1.7: Linux `defconfig` and `allmodconfig` over the LAN with FLUSH off (F4), against task
   9.6's runs: what a third of the hops cost in wall time.
-- Every timed run goes through the benchmark session, which serializes runs on the builder VM.
+- Every timed run goes through the benchmark session, which serializes runs on the build host.
 
 ### F4. No FLUSH
 

@@ -209,6 +209,7 @@ fn main() {
     let mnt = Path::new(&args[1]);
     let backing_path = Path::new(&args[2]);
     let mib: u64 = args.get(3).map_or(1024, |s| s.parse().expect("MIB"));
+    assert!(mib > 0, "MIB must be at least 1");
     let want = args.get(4).map(String::as_str) != Some("off");
     let len = mib << 20;
     if fs::metadata(backing_path).map(|m| m.len()).ok() != Some(len) {

@@ -579,7 +579,7 @@ Remote → local:
 - On the corpus one thread was enough (tasks 9.9, 9.1; fuse-dispatch F2) [v]: Linux `defconfig`
   at `-j32` on the many-core host, 115k requests/s with the agent at 43% of a CPU; more queues
   made it slower (117.6 s with 1, 116.7 s with 2, 120.2 s with 8, 124.0 s with 32), as their
-  handlers wait on the agent's one state lock. The default stays one queue. The builder is one
+  handlers wait on the agent's one state lock. The default stays one queue. The build host is one
   NUMA node, so placement across nodes was not measurable. The 2-CPU baseline (task 9.1, a
   2-vCPU VM, unpinned, kernel 7.0): curl's `make -j2` warm sent 149k requests in 76–81 s, about
   1.9k/s, with the agent under 1 s of CPU; 76.9, 78.3 and 81.4 s with one queue, 78.4, 76.2 and
