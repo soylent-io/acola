@@ -1713,6 +1713,7 @@ In order of what they remove, all without root:
   1299.5 s), and open and release are 99.5% of its requests, so 9.8 gets a prototype. By the same
   rate, removing every open and release would save at most ~3 s (2.6%) on `defconfig` and ~65 s
   (4.6%) on `allmodconfig`; the rest of the gap is mostly data reads (5.8 s and 68 s of stall).
+  The maintainer deferred 9.8 for that ceiling (2026-12-15), and 9.10 and 9.11 with it.
   9.7 is not prototyped: seccomp would send every `openat` and `statx` to the agent,
   including the lookups and attributes the kernel now answers, so it adds hops where FUSE has
   none.
