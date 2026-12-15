@@ -1520,6 +1520,8 @@ has is a fast path behind this layer, never something the protocol depends on.
   opaque directories parsed. Staging in acola's file system with passthrough for staged files
   (task 9.2) gives disk-speed writes without these. Task 9.5 measures both on a write-heavy build;
   overlayfs becomes an opt-in fast path only if it wins there.
+  Change overlay-mode plans that opt-in mode (host outputs by pattern, copy-back, recovery after
+  interrupts and power loss); its task 6.2 is task 9.5.
 
 ### D24. Tree identity
 
