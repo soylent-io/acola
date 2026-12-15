@@ -57,13 +57,14 @@
 - Each lane is a `connect()` to `<local>`; the client sends CONNECT and waits for the agent's
   first frame (its lane's first PING) for up to 10 s. EOF or a reset first means the channel
   failed: refused by sshd (`AllowStreamLocalForwarding`, `DisableForwarding`, `restrict` or
-  `no-port-forwarding`), which the master's log names as `open failed`.
+  `no-port-forwarding`), which the master's log names as `open failed` (read from the lines
+  logged after this session's `-O forward`).
 - `-O forward` failing (exit 255, the master's message) or the first lane failing makes the
   client cancel the forward and use the stub, with the reason kept for `--stats`.
 - Cleanup: at the session's end `-O cancel` with the same arguments, and `<local>` removed.
-  Each forward is listed in `<master socket>.forwards` as `<pid> <local> <remote>`; at start the
-  client cancels and removes the entries of processes that are gone, since a running master
-  keeps their forwards. The master listening on `<local>` makes a local `connect()` succeed, so
+  Each forward is listed in `<master socket>.forwards` as `<pid> <local> <remote>`,
+  tab-separated, rewritten under `flock`; at start the client cancels and removes the entries of
+  processes that are gone, since a running master keeps their forwards. The master listening on `<local>` makes a local `connect()` succeed, so
   a process check, not a connect, tells stale entries.
 - Writing to a socket lane ends with `shutdown(SHUT_WR)`: another descriptor of the same socket
   (the reader's) would keep a plain close from reaching the peer.
@@ -86,18 +87,23 @@
   lane 0. The room checks that pace pushes and uploads ask for the least-filled extra lane, so
   each lane gets up to the room the one lane had.
 - An extra lane that fails during the session ends the session as lost, as lane 0 does: queued
-  result data would be gone.
+  result data would be gone. On the agent, one that stops before it carried or held result data
+  does not (the client gave up on it before its first frame); its lane number may join again.
 
 ### L7. The end
 
-- The agent waits, as now, for the results to drain, on every lane, closes the extra lanes and
-  waits for their writers, then sends EXIT on lane 0.
+- The agent waits, as now, for the results to drain, on every lane, closes the extra lanes (each
+  writer sends what it holds, then shuts its write side), then sends EXIT on lane 0. No lane
+  joins after that.
 - The client, on EXIT, waits for every extra lane's reader to reach its end before it closes the
   applier's queue, so no WDATA can come after EXIT is acted on; a second signal stops the wait.
-  It then sends BYE on lane 0, closes its extra lanes, and removes the forward.
+  It then sends BYE on lane 0, closes its extra lanes, and removes the forward. Once EXIT has
+  come no lane opens: a lane refused then is not taken for a failed mechanism, and the stub is
+  not tried.
 
 ### L8. Statistics
 
 - `--stats` gets a lanes line: `lanes: 4 over streamlocal`, `lanes: 4 over stub (streamlocal:
-  REASON)`, or `lanes: 1 (stub: REASON)` when none opened. The class counts sum all lanes; a
+  REASON)`, or `lanes: 1 (stub: REASON)` when none opened; `lanes: 1 (the session ended before
+  they opened)` for a build that ended first, `lanes: 1 (the agent opened no lane socket)`. The class counts sum all lanes; a
   line per extra lane gives its wire bytes per class in both directions.
