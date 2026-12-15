@@ -1,0 +1,12 @@
+# Tasks
+
+native-protocol task 9.2's io_uring part. Needs change fuse-dispatch (`fuse_queues`, the FUSE
+line of `--stats`). Unit tests on the client and the agent; functional checks on a Linux build
+host whose `fuse` module has `enable_uring` set; a measurement on the corpus from a client to a
+many-core Linux build host over a LAN link.
+
+## 1. FUSE over io_uring
+
+- [x] 1.1 `fuse_uring` (design.md U1, U2): `fuser` from the fork by revision with `io-uring`, the host setting, LocalHello tag 5, the agent's `Config::io_uring`, the rings in `--stats`, `docs/usage.md`; verify with acola-link, acola-proto and acola unit tests (parse, the tag, the line) and the smoke suite against a Linux build host with `enable_uring` on, with `fuse_queues` 1 and 2, and with `fuse_uring` off: same results (2026-12-15: 0 failed, 0 skipped in each; with `enable_uring` off, `fuse_uring` fell back to `/dev/fuse`)
+- [ ] 1.2 Review of the fork's transport (U1): ring buffers and in-flight entries, replies from other threads, request layout, teardown and fallback; record the findings and what acola relies on in this design
+- [ ] 1.3 Measurement: over a LAN link to the many-core Linux build host with `enable_uring` set, Linux `defconfig` and curl warm, `fuse_uring` on and off with one queue, alternating (counter: wall time, FUSE time to reply, the agent's CPU); record in native-protocol design.md D28 and decide `fuse_uring`'s default

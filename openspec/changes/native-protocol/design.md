@@ -1043,7 +1043,9 @@ Scheduling:
 - FUSE over io_uring comes to acola as a pull request to `fuser`, never as a transport of acola's
   own: acola builds on the existing fork's work where it holds up, agrees the API with `fuser`'s
   maintainer (and asks for the access a pull request needs), and depends on the branch by git
-  revision only until a release has it (task 9.2).
+  revision only until a release has it (task 9.2). Since 2026-12-15 the agent depends on the
+  fork's `master` at 842615a, `fuser` 0.19.0 with the transport (change fuse-uring); the pull
+  request and the talk with the maintainer are still to come.
 - The 2-CPU host [v] (`/etc/os-release`, `uname`, `/boot/config-*`, 2026-12-04): Ubuntu 22.04.5 LTS,
   kernel 6.8.0-1053-aws, no `CONFIG_FUSE_IO_URING` (6.14+), io_uring enabled
   (`kernel.io_uring_disabled` 0). io_uring for FUSE is tested on a newer host (task 9.10's).

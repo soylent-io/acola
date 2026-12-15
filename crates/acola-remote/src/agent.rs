@@ -83,6 +83,8 @@ struct Shared {
     signal: Mutex<(Option<u32>, Option<i32>)>,
     /// Readers of `/dev/fuse`, from HELLO's `fuse_queues`.
     fuse_queues: OnceLock<usize>,
+    /// FUSE over io_uring where the kernel offers it, from HELLO's `fuse_uring`.
+    fuse_uring: OnceLock<bool>,
     bye: AtomicBool,
     cv: Condvar,
     lock: Mutex<()>,
@@ -185,6 +187,7 @@ fn frame(h: &Handle, s: &Shared, opts: &Options, ty: u8, body: &[u8]) -> Result<
             let _ = s.fs.set(fs);
             let cpus = thread::available_parallelism().map_or(1, |n| n.get());
             let _ = s.fuse_queues.set(fuse_queues(hello.fuse_queues, cpus));
+            let _ = s.fuse_uring.set(hello.fuse_uring == Some(true));
             let _ = s.work.set(work);
             let _ = s.tree.set(tree);
             h.send(Job::message(&RemoteMsg::Hello(RemoteHello {
@@ -289,12 +292,15 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let mut config = fuser::Config::default();
     config.n_threads = Some(queues);
     config.clone_fd = queues > 1;
+    // One ring per reader; fuser falls back to `/dev/fuse` where the kernel offers no rings.
+    config.io_uring = s.fuse_uring.get().copied().unwrap_or(false);
     let session = fuser::Session::from_fd(
         fuse_fs,
         build.fuse.try_clone()?,
         fuser::SessionACL::All,
         config,
     )?;
+    let rings = session.io_uring_rings();
     let fuse = thread::Builder::new()
         .name("acola-fuse".into())
         .spawn(move || session.run())?;
@@ -399,6 +405,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let mut list: Vec<(&str, u64)> = stats.list();
     list.extend(fuse_meter.list());
     list.push(("fuse_queues", queues as u64));
+    list.push(("fuse_uring_rings", rings as u64));
     // One entry per FUSE option the kernel did not grant; an older client ignores them.
     let skipped: Vec<String> = fuse_skipped
         .lock()
@@ -571,6 +578,7 @@ mod tests {
             decodes: Some(acola_proto::hello::Codes::of(&[0x01]).0),
             store_size: None,
             fuse_queues: None,
+            fuse_uring: None,
         })));
         h.close();
         let e = agent.join().unwrap().unwrap_err().to_string();

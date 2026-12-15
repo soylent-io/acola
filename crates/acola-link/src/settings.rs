@@ -10,6 +10,7 @@
 //! breadth_threads = 2                           # listings pushed ahead (native-protocol D12)
 //! store_size = "8G"                             # the agent's content store: bytes, K, M, G, T
 //! fuse_queues = 4                               # readers of /dev/fuse; 0: one per CPU
+//! fuse_uring = true                             # FUSE over io_uring where offered
 //!
 //! [hosts.slow]
 //! breadth = false                               # none pushed ahead to this host
@@ -54,6 +55,8 @@ pub struct HostSettings {
     pub store_size: Option<Size>,
     /// Readers of `/dev/fuse` on the agent; 0: one per CPU; absent: the agent's default.
     pub fuse_queues: Option<u32>,
+    /// FUSE over io_uring where the build host's kernel offers it; absent: off.
+    pub fuse_uring: Option<bool>,
 }
 
 /// A size in bytes: a number of bytes, or a string with a binary multiplier: `"512M"`,
@@ -127,7 +130,7 @@ fn segment(k: &str) -> String {
 }
 
 /// The key paths of `table` other than the top-level `hosts` and, inside it, each host's
-/// `ssh_command`, `connect`, `breadth`, `breadth_threads`, `store_size` and `fuse_queues`. An unknown table is
+/// `ssh_command`, `connect`, `breadth`, `breadth_threads`, `store_size`, `fuse_queues` and `fuse_uring`. An unknown table is
 /// named once, not walked.
 fn unknown_keys(table: &toml::Table) -> Vec<String> {
     let mut out = Vec::new();
@@ -147,6 +150,7 @@ fn unknown_keys(table: &toml::Table) -> Vec<String> {
                                 | "breadth_threads"
                                 | "store_size"
                                 | "fuse_queues"
+                                | "fuse_uring"
                         )
                     }) {
                         out.push(format!("hosts.{}.{}", segment(name), segment(key)));
@@ -335,7 +339,7 @@ mod tests {
         assert!(Config::parse("").unwrap().unknown.is_empty());
         let b =
             Config::parse(
-            "[hosts.h]\nbreadth = false\nbreadth_threads = 2\nstore_size = \"8G\"\nfuse_queues = 4\n",
+            "[hosts.h]\nbreadth = false\nbreadth_threads = 2\nstore_size = \"8G\"\nfuse_queues = 4\nfuse_uring = true\n",
         )
         .unwrap();
         assert!(b.unknown.is_empty());
@@ -343,6 +347,7 @@ mod tests {
         assert_eq!(b.host("h").breadth_threads, Some(2));
         assert_eq!(b.host("h").store_size, Some(Size(8 << 30)));
         assert_eq!(b.host("h").fuse_queues, Some(4));
+        assert_eq!(b.host("h").fuse_uring, Some(true));
         let size = |v: &str| Config::parse(&format!("[hosts.h]\nstore_size = {v}\n"));
         assert_eq!(
             size("1048576").unwrap().host("h").store_size,

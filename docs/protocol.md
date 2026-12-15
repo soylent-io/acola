@@ -160,6 +160,7 @@ Tagged fields:
 | 2 | `decodes` | [u8; 32] | Remote → local message codes the client decodes (`hello::Codes`); absent: protocol 1's. Tag 1 is kept for capabilities past 64 bits. |
 | 3 | `store_size` | u64 | The content store's size in bytes, from the host's `store_size` setting, which the agent bounds; absent: the agent's default. |
 | 4 | `fuse_queues` | u32 | Readers of `/dev/fuse`, from the host's `fuse_queues` setting; 0: one per online CPU; absent: the agent's default (fuse-dispatch F2). |
+| 5 | `fuse_uring` | bool | FUSE over io_uring where the build host's kernel offers it, from the host's `fuse_uring` setting; absent: off (change fuse-uring). |
 
 ### 0x02 ACK
 

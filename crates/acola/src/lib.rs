@@ -457,6 +457,7 @@ fn run_build(
         log_waits,
         store_size,
         fuse_queues,
+        fuse_uring: host_config.fuse_uring.unwrap_or(false),
     };
     let outcome = session::run(
         params,
@@ -750,12 +751,15 @@ fn fuse_requests_line(stats: &[(String, u64)], wall: Duration) -> Option<String>
     ops.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)));
     let (requests, ns) = ops.iter().fold((0, 0), |(r, t), &(_, c, n)| (r + c, t + n));
     let queues = get("fuse_queues").map_or(String::new(), |q| format!(", queues {q}"));
+    let rings = get("fuse_uring_rings")
+        .filter(|&r| r > 0)
+        .map_or(String::new(), |r| format!(", io_uring rings {r}"));
     let each: Vec<String> = ops
         .iter()
         .map(|&(op, c, n)| format!("{op} {c} ({:.1} ms)", ms(n)))
         .collect();
     Some(format!(
-        "fuse: {requests} requests, {:.1} ms to reply (wall {:.1} ms{queues}): {}",
+        "fuse: {requests} requests, {:.1} ms to reply (wall {:.1} ms{queues}{rings}): {}",
         ms(ns),
         wall.as_secs_f64() * 1e3,
         each.join(", ")
@@ -1131,6 +1135,20 @@ mod tests {
             Some(
                 "fuse: 17 requests, 8.5 ms to reply (wall 2500.0 ms, queues 2): read 4 (6.5 ms), lookup 10 (2.0 ms), forget 3 (0.0 ms)"
             )
+        );
+        // Rings only where the session ran over io_uring.
+        let mut rings = stats.to_vec();
+        rings.push(s("fuse_uring_rings", 0));
+        assert!(
+            !fuse_requests_line(&rings, wall)
+                .unwrap()
+                .contains("io_uring")
+        );
+        *rings.last_mut().unwrap() = s("fuse_uring_rings", 2);
+        assert!(
+            fuse_requests_line(&rings, wall)
+                .unwrap()
+                .contains("(wall 2500.0 ms, queues 2, io_uring rings 2)")
         );
     }
 

@@ -230,6 +230,9 @@ protocol! {
             /// Readers of `/dev/fuse`, from the host's `fuse_queues` setting; 0: one per online
             /// CPU; absent: the agent's default (fuse-dispatch F2).
             4 => fuse_queues: u32,
+            /// FUSE over io_uring where the build host's kernel offers it, from the host's
+            /// `fuse_uring` setting; absent: off (change fuse-uring).
+            5 => fuse_uring: bool,
         }
         /// First frame on a direct socket (D17).
         Connect {
