@@ -1,0 +1,11 @@
+[package]
+name = "passthrough-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+fuser = { version = "0.19", default-features = false }
+libc = "0.2"

@@ -1677,7 +1677,7 @@ FUSE costs a round trip from the kernel to acola and back for every request that
 system calls never leave the kernel, and that the alternatives without any user-space hop are
 measured before they are ruled out.
 
-In order of what they remove, all without root:
+In order of what they remove, all without root but passthrough and FUSE over io_uring:
 
 | Technique | What stays in the kernel | Where |
 |---|---|---|
@@ -1685,7 +1685,7 @@ In order of what they remove, all without root:
 | READDIRPLUS with long timeouts: one listing fills the kernel's entries and attributes for a whole directory | the first `lookup` and `stat` of each listed name | Linux, FreeBSD [?] task 9.6 |
 | Notify store (D10): pushed content goes straight into the page cache | the first `read` of pushed files | Linux [v] task 1.2 |
 | `FOPEN_KEEP_CACHE`, `FOPEN_CACHE_DIR`, writeback cache | reads after open, `readdir`, small writes | Linux; macFUSE in part [?] task 11.3 |
-| Passthrough: an open file is backed by a file in tmpfs or staging, read and written by the kernel directly | every `read`, `write` and `mmap` of an open file | Linux 6.9+ (task 9.2) |
+| Passthrough: an open file is backed by a file in tmpfs or staging, read and written by the kernel directly | every `read`, `write` and `mmap` of an open file | Linux 6.9+; registering a backing file needs `CAP_SYS_ADMIN` in the initial user namespace [v] task 9.2 |
 | FUSE over io_uring: requests through shared rings, one queue per CPU | the system call per request, wake-ups | Linux 6.14+ with the `fuse` module's `enable_uring` set by root; not in `fuser` (D14) (task 9.2) |
 | `splice` on `/dev/fuse` (`FUSE_SPLICE_READ`, `SPLICE_WRITE`, `SPLICE_MOVE`): write data and read replies pass through a pipe as page references | the copy of each read and write body through the agent's buffers | Linux; `fuser` support [?] task 9.2; pays off only for large bodies, so not for files passthrough already serves |
 
@@ -1717,6 +1717,14 @@ In order of what they remove, all without root:
   9.7 is not prototyped: seccomp would send every `openat` and `statx` to the agent,
   including the lookups and attributes the kernel now answers, so it adds hops where FUSE has
   none.
+- Checked (task 9.2, 2026-12-15, the development host, kernel 7.0; `tests/checks/passthrough`)
+  [v]: the kernel offers `FUSE_PASSTHROUGH` to any mount, but `FUSE_DEV_IOC_BACKING_OPEN` fails
+  with EPERM in the agent script's user namespace, whose root counts only there; as root it
+  works. A 1 GiB file on tmpfs read through the mount with passthrough: 5.5–7.0 GB/s, the same as
+  the backing file, and no READ reached the file system; without it 2.2–3.0 GB/s in 8192 READs.
+  `mmap` ran at the backing file's rate either way once the page cache held the file. The
+  kernel has FUSE over io_uring built in with `enable_uring` off; `fuser` 0.19 has no `splice`
+  and no io_uring. So 9.2's paths serve only an agent running as root.
 - On the data path, `splice` and `sendfile` carry only raw frames acola does not compress, hash
   or encrypt in user space (D18's zero copy; never over ssh or rustls), on Linux behind D22; task
   8.11 measures them.
