@@ -4,8 +4,9 @@
 
 - Linux sends OPEN once after `NO_OPEN_SUPPORT`: on ENOSYS it opens files of the connection
   itself from then on, with handle 0, sends no RELEASE for them, and keeps the page cache
-  across opens [v] (native-protocol D10, task 1.2). CREATE still opens a handle, which gets its
-  RELEASE [?] task 1.1. OPENDIR has its own flag (`NO_OPENDIR_SUPPORT`).
+  across opens [v] (native-protocol D10, task 1.2). It sends no RELEASE for CREATE's handle
+  either once it knows [v] (task 1.1: three files created, one RELEASE, for the file created
+  before the first OPEN). OPENDIR has its own flag (`NO_OPENDIR_SUPPORT`).
 - The agent keys write access, journaling and appends to handles today (D13): an open for
   writing copies the file up, a file is journaled 100 ms after its last writer's close, a
   direct I/O append handle writes at the end of the staged file, and a file without names
@@ -33,7 +34,9 @@
   waits for that copy. The kernel checked the open's access mode.
 - SETATTR with a size works without a handle already; a size of 0 copies nothing, so `cp` onto
   an existing file reads none of the old content.
-- CREATE keeps its handle, its RELEASE and today's accounting.
+- CREATE answers with handle 0 in this mode: no RELEASE would end a handle. The new file is
+  staged with no writer and journaled as in N3. A RELEASE of handle 0, for a file created
+  before the kernel learned the mode, changes nothing.
 
 ### N3. Journaling without a close
 
@@ -74,8 +77,11 @@
 
 - [Kernel behaviour assumed: CREATE's RELEASE, SETATTR for `O_TRUNC`, lookups held while
   open] → checked on a Linux build host in tasks 1.1–1.3 before the measurement.
-- [A file written slowly is journaled more than once] → only files written without a handle,
-  that is ones the build did not create; each extra journaling sends the content again.
+- [A file written with pauses over 100 ms is journaled more than once, each time sending its
+  content again and copying it at the next write (D13's write during an upload)] → only files
+  in the tree that come back to the client; outputs in remote output directories are never
+  journaled. Task 1.5 compares the results line of `--stats` (journal ops, uploads, bytes)
+  with the build before.
 - [The stale-append window (N5)] → only for files changed locally during the build.
 
 ## Verification

@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use acola_proto::{Kind, NAME_MAX};
@@ -39,6 +40,8 @@ pub struct Fuse {
     pub skipped: Arc<std::sync::Mutex<Vec<String>>>,
     /// Requests per opcode, for `--stats`.
     pub meter: Arc<Meter>,
+    /// The kernel opens files itself: OPEN is answered ENOSYS (fuse-no-open N1).
+    pub no_open: Arc<AtomicBool>,
 }
 
 impl Fuse {
@@ -47,6 +50,7 @@ impl Fuse {
             fs,
             skipped: Arc::default(),
             meter: Arc::default(),
+            no_open: Arc::default(),
         }
     }
 }
@@ -104,10 +108,20 @@ fn time_or_now(t: Option<TimeOrNow>) -> Option<i64> {
     })
 }
 
-/// What `init` asked for and did not get: the `OPTIONS` missing from `granted`, and each limit
-/// the kernel capped, as `(name, the kernel's limit)`.
-fn skipped(granted: InitFlags, limits: &[(&str, Option<u32>)]) -> Vec<String> {
-    let mut out: Vec<String> = (OPTIONS - granted)
+/// The options to ask for: all of `OPTIONS` but `ATOMIC_O_TRUNC` where the kernel opens files
+/// itself, as it would skip the truncation it believes OPEN did (N1).
+fn wanted(offered: InitFlags) -> InitFlags {
+    if offered.contains(InitFlags::FUSE_NO_OPEN_SUPPORT) {
+        OPTIONS - InitFlags::FUSE_ATOMIC_O_TRUNC
+    } else {
+        OPTIONS
+    }
+}
+
+/// What `init` asked for and did not get: the `wanted` options missing from `granted`, and each
+/// limit the kernel capped, as `(name, the kernel's limit)`.
+fn skipped(wanted: InitFlags, granted: InitFlags, limits: &[(&str, Option<u32>)]) -> Vec<String> {
+    let mut out: Vec<String> = (wanted - granted)
         .iter_names()
         .map(|(n, _)| n.to_string())
         .collect();
@@ -122,7 +136,11 @@ fn skipped(granted: InitFlags, limits: &[(&str, Option<u32>)]) -> Vec<String> {
 impl Filesystem for Fuse {
     fn init(&mut self, _req: &Request, cfg: &mut KernelConfig) -> std::io::Result<()> {
         let offered = cfg.capabilities();
-        let mut ask = OPTIONS & offered;
+        let wanted = wanted(offered);
+        let no_open = offered.contains(InitFlags::FUSE_NO_OPEN_SUPPORT);
+        self.no_open.store(no_open, Ordering::Relaxed);
+        self.fs.set_no_open(no_open);
+        let mut ask = wanted & offered;
         if let Err(refused) = cfg.add_capabilities(ask) {
             ask -= refused;
             let _ = cfg.add_capabilities(ask);
@@ -132,7 +150,7 @@ impl Filesystem for Fuse {
             ("max_readahead", cfg.set_max_readahead(1 << 20).err()),
         ];
         let _ = cfg.set_max_background(64);
-        *self.skipped.lock().unwrap() = skipped(ask, &limits);
+        *self.skipped.lock().unwrap() = skipped(wanted, ask, &limits);
         Ok(())
     }
 
@@ -166,8 +184,9 @@ impl Filesystem for Fuse {
     }
 
     /// Also called for each node of a BATCH_FORGET.
-    fn forget(&self, _req: &Request, _ino: INodeNo, _nlookup: u64) {
+    fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
         self.meter.count(Op::Forget);
+        self.fs.forget(ino.0, nlookup);
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
@@ -337,6 +356,10 @@ impl Filesystem for Fuse {
         reply: ReplyOpen,
     ) {
         let t = self.meter.start(Op::Open);
+        if self.no_open.load(Ordering::Relaxed) {
+            // The kernel opens the file itself from now on, with handle 0 and no RELEASE.
+            return reply.error(FuseErrno::ENOSYS);
+        }
         let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
         let truncate = flags.0 & libc::O_TRUNC != 0;
         let append = flags.0 & libc::O_APPEND != 0;
@@ -393,7 +416,7 @@ impl Filesystem for Fuse {
     fn write(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         data: &[u8],
@@ -402,9 +425,26 @@ impl Filesystem for Fuse {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let _t = self.meter.start(Op::Write);
+        let t = self.meter.start(Op::Write);
+        let append = flags.0 & libc::O_APPEND != 0;
+        if fh.0 == 0 {
+            // Opened by the kernel itself (N2); the agent's handles start at 1.
+            return self.fs.write_ino(
+                ino.0,
+                offset,
+                append,
+                data,
+                timed(
+                    t,
+                    Box::new(move |r| match r {
+                        Ok(n) => reply.written(n),
+                        Err(e) => reply.error(errno(e)),
+                    }),
+                ),
+            );
+        }
         // The kernel appends at the size it has, which may be stale: see `open`.
-        let r = if flags.0 & libc::O_APPEND != 0 {
+        let r = if append {
             self.fs.append(fh.0, offset, data)
         } else {
             self.fs.write(fh.0, offset, data)
@@ -511,6 +551,8 @@ impl Filesystem for Fuse {
         let Some(items) = self.fs.readdir(fh.0) else {
             return reply.error(FuseErrno::EBADF);
         };
+        // The kernel takes a lookup of each entry but `.` and `..` (N6).
+        let mut taken = Vec::new();
         for (i, it) in items.iter().enumerate().skip(offset as usize) {
             let Some(attr) = self.fs.entry_now(ino.0, it) else {
                 continue;
@@ -526,7 +568,11 @@ impl Filesystem for Fuse {
             ) {
                 break;
             }
+            if !matches!(&*it.name, b"." | b"..") {
+                taken.push(attr.ino);
+            }
         }
+        self.fs.looked_up(&taken);
         reply.ok();
     }
 
@@ -626,6 +672,7 @@ mod tests {
         let granted = OPTIONS - InitFlags::FUSE_MAX_PAGES - InitFlags::FUSE_ASYNC_DIO;
         assert_eq!(
             skipped(
+                OPTIONS,
                 granted,
                 &[("max_write", None), ("max_readahead", Some(131072))]
             ),
@@ -635,6 +682,12 @@ mod tests {
                 "max_readahead (kernel limit 131072)"
             ]
         );
-        assert!(skipped(OPTIONS, &[("max_write", None)]).is_empty());
+        assert!(skipped(OPTIONS, OPTIONS, &[("max_write", None)]).is_empty());
+        // Where the kernel opens files itself, no ATOMIC_O_TRUNC, and none missed.
+        let no_open = InitFlags::FUSE_NO_OPEN_SUPPORT | OPTIONS;
+        assert!(!wanted(no_open).contains(InitFlags::FUSE_ATOMIC_O_TRUNC));
+        assert_eq!(wanted(OPTIONS), OPTIONS);
+        let granted = wanted(no_open);
+        assert!(skipped(wanted(no_open), granted, &[]).is_empty());
     }
 }

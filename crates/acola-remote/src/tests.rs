@@ -548,18 +548,20 @@ fn a_file_created_and_closed_unwritten_is_journaled() {
 fn an_unlinked_written_file_leaves_the_dirty_set() {
     let t = setup();
     listed(&t, &[]);
-    let (_, a) = write_file(&t, "a.o", b"a");
-    let (_, b) = write_file(&t, "b.o", b"b");
+    let (a_ino, a) = write_file(&t, "a.o", b"a");
+    let (b_ino, b) = write_file(&t, "b.o", b"b");
     let (_, c) = write_file(&t, "c.o", b"c");
     assert_eq!(t.fs.dirty_len(), 3);
     t.fs.release(a);
     t.fs.release(c);
     op(|d| t.fs.unlink(ROOT, b"a.o", false, d)).unwrap();
-    // Removed while open: its content stays until the close.
+    t.fs.forget(a_ino, 1);
+    // Removed while open: its content stays until the close and the kernel's FORGET.
     op(|d| t.fs.unlink(ROOT, b"b.o", false, d)).unwrap();
     assert!(t.fs.take_due(false).is_empty(), "c.o closed just now");
     assert_eq!(t.fs.dirty_len(), 2, "b.o still open, c.o not due yet");
     t.fs.release(b);
+    t.fs.forget(b_ino, 1);
     assert_eq!(t.fs.take_due(true).len(), 1, "c.o only");
     assert_eq!(t.fs.dirty_len(), 0);
 }
@@ -1129,6 +1131,7 @@ fn an_open_waiting_for_the_thaw_copy_of_a_file_unlinked_meanwhile_gets_the_copy(
     t.fs.read(o, 0, 100, done);
     assert_eq!(now(&read).unwrap(), b"First");
     t.fs.release(fh);
+    t.fs.forget(o, u64::MAX);
     assert!(t.fs.take_due(true).is_empty(), "no name to journal");
     let left = std::fs::read_dir(t.fs.staging_dir()).unwrap().count();
     assert_eq!(left, 0, "the frozen file and the copy are gone");
@@ -1618,4 +1621,161 @@ fn pushes_fill_the_store_and_a_read_evicts_the_oldest_unread() {
     let (done, _rx) = answer();
     t.fs.read(ino(&t, ROOT, "a"), 0, 1, done);
     req_of(&t.up.take(), "READ");
+}
+
+// fuse-no-open: the kernel opens files itself and writes with handle 0.
+
+fn write_ino(
+    t: &T,
+    ino: u64,
+    offset: u64,
+    append: bool,
+    data: &[u8],
+) -> Receiver<Result<u32, Errno>> {
+    let (done, rx) = answer();
+    t.fs.write_ino(ino, offset, append, data, done);
+    rx
+}
+
+fn staged_files(t: &T) -> usize {
+    std::fs::read_dir(t.staging.dir()).unwrap().count()
+}
+
+#[test]
+fn a_write_without_a_handle_copies_local_content_up_once() {
+    let t = setup();
+    listed(&t, &[(b"f", 12, Kind::File, 5)]);
+    let f = ino(&t, ROOT, "f");
+    let rx = write_ino(&t, f, 0, false, b"XY");
+    let req = req_of(&t.up.take(), "READ");
+    pending(&rx);
+    data(&t, req, 12, 0, true, b"abcde");
+    assert_eq!(now(&rx), Ok(2));
+    assert_eq!(now(&write_ino(&t, f, 2, false, b"Z")), Ok(1));
+    assert!(t.up.take().is_empty(), "copied once");
+    let (done, read) = answer();
+    t.fs.read(f, 0, 100, done);
+    assert_eq!(now(&read).unwrap(), b"XYZde");
+}
+
+#[test]
+fn a_truncation_then_writes_without_a_handle_fetch_nothing() {
+    // `cp` onto an existing file: the kernel truncates with SETATTR, then writes.
+    let t = setup();
+    listed(&t, &[(b"f", 12, Kind::File, 4000)]);
+    let f = ino(&t, ROOT, "f");
+    let set = SetAttrs {
+        size: Some(0),
+        ..SetAttrs::default()
+    };
+    op(|d| t.fs.setattr(f, set, d)).unwrap();
+    assert_eq!(now(&write_ino(&t, f, 0, false, b"new")), Ok(3));
+    assert!(t.up.take().is_empty(), "none of the old content");
+    let (done, read) = answer();
+    t.fs.read(f, 0, 100, done);
+    assert_eq!(now(&read).unwrap(), b"new");
+    uploads(&t);
+    assert_eq!(t.fs.stats().upload_bytes, 3);
+}
+
+#[test]
+fn a_file_written_without_a_handle_is_journaled_after_its_last_write() {
+    let t = setup();
+    listed(&t, &[(b"f", 12, Kind::File, 0)]);
+    let f = ino(&t, ROOT, "f");
+    let set = SetAttrs {
+        size: Some(0),
+        ..SetAttrs::default()
+    };
+    op(|d| t.fs.setattr(f, set, d)).unwrap();
+    now(&write_ino(&t, f, 0, false, b"a")).unwrap();
+    assert!(t.fs.take_due(false).is_empty(), "written just now");
+    std::thread::sleep(crate::fs::UPLOAD_DELAY / 2);
+    now(&write_ino(&t, f, 1, false, b"b")).unwrap();
+    std::thread::sleep(crate::fs::UPLOAD_DELAY / 2 + Duration::from_millis(20));
+    assert!(
+        t.fs.take_due(false).is_empty(),
+        "the delay runs from the last write"
+    );
+    std::thread::sleep(crate::fs::UPLOAD_DELAY / 2);
+    assert_eq!(t.fs.take_due(false).len(), 1);
+}
+
+#[test]
+fn an_append_at_a_stale_size_goes_to_the_end_and_invalidates() {
+    let t = setup();
+    let (tx, invals) = channel();
+    t.fs.set_inval(tx);
+    listed(&t, &[(b"f", 12, Kind::File, 0)]);
+    let f = ino(&t, ROOT, "f");
+    // Listed empty, written locally since: the kernel appends at 0.
+    let rx = write_ino(&t, f, 0, true, b"x");
+    data(&t, req_of(&t.up.take(), "READ"), 12, 0, true, b"abcde");
+    assert_eq!(now(&rx), Ok(1));
+    assert_eq!(invals.try_recv(), Ok(f));
+    // At the right size: nothing to drop.
+    assert_eq!(now(&write_ino(&t, f, 6, true, b"y")), Ok(1));
+    assert!(invals.try_recv().is_err());
+    // A plain write at an offset inside the file is no append.
+    assert_eq!(now(&write_ino(&t, f, 0, false, b"A")), Ok(1));
+    assert!(invals.try_recv().is_err());
+    let (done, read) = answer();
+    t.fs.read(f, 0, 100, done);
+    assert_eq!(now(&read).unwrap(), b"Abcdexy");
+}
+
+#[test]
+fn a_file_without_names_keeps_its_content_until_the_kernel_forgets_it() {
+    let t = setup();
+    listed(&t, &[]);
+    // Made by the build, written through the kernel's own open of it.
+    let (o, fh) = write_file(&t, "o", b"data");
+    t.fs.release(fh);
+    assert_eq!(now(&write_ino(&t, o, 4, false, b"+")), Ok(1));
+    op(|d| t.fs.unlink(ROOT, b"o", false, d)).unwrap();
+    assert_eq!(staged_files(&t), 1, "the kernel still holds it");
+    assert_eq!(now(&write_ino(&t, o, 5, false, b"!")), Ok(1));
+    let (done, read) = answer();
+    t.fs.read(o, 0, 100, done);
+    assert_eq!(now(&read).unwrap(), b"data+!");
+    // CREATE's entry is the only lookup.
+    t.fs.forget(o, 1);
+    assert_eq!(staged_files(&t), 0);
+    uploads(&t);
+    assert_eq!(t.fs.stats().upload_bytes, 0, "never journaled");
+}
+
+#[test]
+fn every_entry_counts_a_lookup_until_forgotten() {
+    let t = setup();
+    listed(&t, &[]);
+    let (o, fh) = write_file(&t, "o", b"x");
+    t.fs.release(fh);
+    // Two more entries: a LOOKUP and a READDIRPLUS.
+    assert_eq!(ino(&t, ROOT, "o"), o);
+    t.fs.looked_up(&[o]);
+    op(|d| t.fs.unlink(ROOT, b"o", false, d)).unwrap();
+    t.fs.forget(o, 2);
+    assert_eq!(staged_files(&t), 1, "one lookup left");
+    t.fs.forget(o, 1);
+    assert_eq!(staged_files(&t), 0);
+}
+
+#[test]
+fn a_file_created_where_the_kernel_opens_files_itself_has_no_handle() {
+    let t = setup();
+    t.fs.set_no_open(true);
+    listed(&t, &[]);
+    let (done, rx) = answer();
+    t.fs.create(ROOT, b"o", 0o644, done);
+    let (a, fh) = now(&rx).unwrap();
+    assert_eq!(fh, 0, "no RELEASE would come for it");
+    assert_eq!(now(&write_ino(&t, a.ino, 0, false, b"x")), Ok(1));
+    assert!(t.fs.take_due(false).is_empty(), "written just now");
+    std::thread::sleep(crate::fs::UPLOAD_DELAY + Duration::from_millis(20));
+    assert_eq!(
+        t.fs.take_due(false).len(),
+        1,
+        "journaled after the last write"
+    );
 }

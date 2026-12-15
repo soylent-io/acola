@@ -310,12 +310,20 @@ struct Node {
     staged: Option<Staged>,
     /// Open handles: an object without names keeps its staged content while any is open.
     opens: u32,
+    /// The kernel's lookups not forgotten yet: it holds one while a descriptor is open, also
+    /// one it opened without asking (fuse-no-open N6).
+    lookups: u64,
     /// The next chunk a sequential reader asks for, and the readahead window in chunks.
     ra_next: u64,
     ra_window: u64,
 }
 
 impl Node {
+    /// Without names, handles or the kernel's lookups: nothing can reach its content.
+    fn is_unused(&self) -> bool {
+        self.names.is_empty() && self.opens == 0 && self.lookups == 0
+    }
+
     fn attr(&self, ino: Ino) -> Attr {
         Attr {
             ino,
@@ -491,6 +499,10 @@ pub struct State {
     /// staged file. The kernel's offset is right on every other handle.
     appends: HashSet<u64>,
     dir_snapshots: HashMap<u64, Arc<Vec<DirItem>>>,
+    /// Files whose attributes and pages the kernel is to drop, outside the request (N5).
+    inval: Option<std::sync::mpsc::Sender<Ino>>,
+    /// The kernel opens files itself and releases no handle (fuse-no-open N1).
+    no_open: bool,
     uploads: VecDeque<Upload>,
     /// Every inode with dirty staged content, and some whose content no longer is:
     /// [`State::take_due`] drops those, so neither it nor [`Fs::results_done`] scans every node.
@@ -539,6 +551,16 @@ fn io_errno(e: io::Error) -> Errno {
 
 /// Answers with the time it waited counted as a stall of metadata (a listing) or data; an
 /// answer to a message from the local side waited on the link, and is logged for `log`.
+/// Counts the kernel's lookup of the entry an answer gives it (N6).
+fn counted<T: 'static>(done: Then<T>, ino: fn(&T) -> Option<Ino>) -> Then<T> {
+    Box::new(move |s: &mut State, r| {
+        if let Some(i) = r.as_ref().ok().and_then(ino) {
+            s.looked_up(i);
+        }
+        done(s, r)
+    })
+}
+
 fn timed<T: 'static>(kind: ItemKind, log: Option<Ino>, done: Done<T>) -> Then<T> {
     let start = Instant::now();
     Box::new(move |s: &mut State, r| {
@@ -598,6 +620,8 @@ impl Fs {
             store: Store::new(store_cap),
             staging: staging.clone(),
             handles: HashMap::new(),
+            inval: None,
+            no_open: false,
             appends: HashSet::new(),
             dir_snapshots: HashMap::new(),
             uploads: VecDeque::new(),
@@ -723,14 +747,33 @@ impl Fs {
 
     pub fn lookup(&self, parent: Ino, name: &[u8], done: Done<Option<Attr>>) {
         let name: Box<[u8]> = name.into();
-        self.with(|s, up| {
-            s.lookup(
-                up,
-                parent,
-                name,
-                timed(ItemKind::Listing, Some(parent), done),
-            )
+        let done = counted(timed(ItemKind::Listing, Some(parent), done), |a| {
+            a.as_ref().map(|a| a.ino)
         });
+        self.with(|s, up| s.lookup(up, parent, name, done));
+    }
+
+    /// The kernel took entries for `inos` from a READDIRPLUS (N6).
+    pub fn looked_up(&self, inos: &[Ino]) {
+        let mut s = self.lock();
+        for &ino in inos {
+            s.looked_up(ino);
+        }
+    }
+
+    /// The kernel dropped `n` lookups of `ino` (FORGET).
+    pub fn forget(&self, ino: Ino, n: u64) {
+        self.lock().forgotten(ino, n);
+    }
+
+    /// The kernel opens files itself from now on: CREATE gives handle 0 (N1).
+    pub fn set_no_open(&self, on: bool) {
+        self.lock().no_open = on;
+    }
+
+    /// Where to send the files whose attributes and pages the kernel is to drop (N5).
+    pub fn set_inval(&self, tx: std::sync::mpsc::Sender<Ino>) {
+        self.lock().inval = Some(tx);
     }
 
     pub fn getattr(&self, ino: Ino) -> Result<Attr, Errno> {
@@ -803,6 +846,22 @@ impl Fs {
         });
     }
 
+    /// A write without a handle of the agent's: the kernel opened the file itself
+    /// (fuse-no-open N2). The first copies local content up, as an open for writing does;
+    /// `append` is `O_APPEND` (N5).
+    pub fn write_ino(&self, ino: Ino, offset: u64, append: bool, data: &[u8], done: Done<u32>) {
+        self.with(|s, up| {
+            s.write_ino(
+                up,
+                ino,
+                offset,
+                append,
+                data,
+                timed(ItemKind::Data, Some(ino), done),
+            )
+        });
+    }
+
     pub fn write(&self, fh: u64, offset: u64, data: &[u8]) -> Result<u32, Errno> {
         self.lock().write(fh, offset, false, data)
     }
@@ -817,30 +876,26 @@ impl Fs {
 
     pub fn create(&self, parent: Ino, name: &[u8], mode: u32, done: Done<(Attr, u64)>) {
         let name: Box<[u8]> = name.into();
-        self.with(|s, up| s.create(up, parent, name, mode, timed(ItemKind::Listing, None, done)));
+        let done = counted(timed(ItemKind::Listing, None, done), |(a, _)| Some(a.ino));
+        self.with(|s, up| s.create(up, parent, name, mode, done));
     }
 
     pub fn mkdir(&self, parent: Ino, name: &[u8], mode: u32, done: Done<Attr>) {
         let name: Box<[u8]> = name.into();
-        self.with(|s, up| s.mkdir(up, parent, name, mode, timed(ItemKind::Listing, None, done)));
+        let done = counted(timed(ItemKind::Listing, None, done), |a| Some(a.ino));
+        self.with(|s, up| s.mkdir(up, parent, name, mode, done));
     }
 
     pub fn symlink(&self, parent: Ino, name: &[u8], target: &[u8], done: Done<Attr>) {
         let (name, target): (Box<[u8]>, Box<[u8]>) = (name.into(), target.into());
-        self.with(|s, up| {
-            s.symlink(
-                up,
-                parent,
-                name,
-                target,
-                timed(ItemKind::Listing, None, done),
-            )
-        });
+        let done = counted(timed(ItemKind::Listing, None, done), |a| Some(a.ino));
+        self.with(|s, up| s.symlink(up, parent, name, target, done));
     }
 
     pub fn link(&self, ino: Ino, parent: Ino, name: &[u8], done: Done<Attr>) {
         let name: Box<[u8]> = name.into();
-        self.with(|s, up| s.link(up, ino, parent, name, timed(ItemKind::Listing, None, done)));
+        let done = counted(timed(ItemKind::Listing, None, done), |a| Some(a.ino));
+        self.with(|s, up| s.link(up, ino, parent, name, done));
     }
 
     pub fn unlink(&self, parent: Ino, name: &[u8], dir: bool, done: Done<()>) {
@@ -1063,6 +1118,7 @@ impl State {
             dir_error: None,
             staged: None,
             opens: 0,
+            lookups: 0,
             ra_next: 0,
             ra_window: 1,
         }
@@ -1786,8 +1842,25 @@ impl State {
                 st.closed = Some(now);
             }
         }
-        if n.opens == 0 && n.names.is_empty() {
+        if n.is_unused() {
             n.staged = None;
+        }
+    }
+
+    fn looked_up(&mut self, ino: Ino) {
+        if let Some(n) = self.nodes.get_mut(&ino) {
+            n.lookups += 1;
+        }
+    }
+
+    /// The kernel dropped `by` lookups: an object without names loses its staged content at
+    /// the last, as at its last handle's release.
+    fn forgotten(&mut self, ino: Ino, by: u64) {
+        if let Some(n) = self.nodes.get_mut(&ino) {
+            n.lookups = n.lookups.saturating_sub(by);
+            if n.is_unused() {
+                n.staged = None;
+            }
         }
     }
 
@@ -1952,6 +2025,68 @@ impl State {
         }
     }
 
+    /// A write the kernel sends with handle 0, having opened the file itself (N2): the file is
+    /// made writable first, and journaled [`UPLOAD_DELAY`] after its last write without a
+    /// handle (N3). An append at another offset than the staged file's end found the kernel's
+    /// size stale: its bytes go to the end, and the kernel drops the file's attributes and
+    /// pages once the reply is out (N5).
+    fn write_ino(
+        &mut self,
+        up: &dyn Upstream,
+        ino: Ino,
+        offset: u64,
+        append: bool,
+        data: &[u8],
+        done: Then<u32>,
+    ) {
+        if self.read_only {
+            return done(self, Err(libc::EROFS));
+        }
+        match self.node(ino) {
+            Ok(n) if n.kind == Kind::File => {}
+            Ok(_) => return done(self, Err(libc::EBADF)),
+            Err(e) => return done(self, Err(e)),
+        }
+        let file = match self.writable(up, ino, None) {
+            Ok(Writable::Ready(file)) => file,
+            Ok(Writable::Wait) => {
+                let data = data.to_vec();
+                return self
+                    .copy_wait
+                    .entry(ino)
+                    .or_default()
+                    .push(Box::new(move |s, up| {
+                        s.write_ino(up, ino, offset, append, &data, done)
+                    }));
+            }
+            Err(e) => return done(self, Err(e)),
+        };
+        let end = self.nodes[&ino].size;
+        let stale = append && offset != end;
+        let at = if stale { end } else { offset };
+        if let Err(e) = file.write_all_at(data, at) {
+            return done(self, Err(io_errno(e)));
+        }
+        self.wrote(ino, at, data.len());
+        let st = self.nodes.get_mut(&ino).unwrap().staged.as_mut().unwrap();
+        if st.writers == 0 {
+            st.closed = Some(Instant::now());
+        }
+        done(self, Ok(data.len() as u32));
+        if stale && let Some(tx) = &self.inval {
+            let _ = tx.send(ino);
+        }
+    }
+
+    /// `data_len` bytes went into `ino`'s staged file at `at`.
+    fn wrote(&mut self, ino: Ino, at: u64, data_len: usize) {
+        self.mark_dirty(ino);
+        let n = self.nodes.get_mut(&ino).unwrap();
+        let t = now_ns();
+        n.size = n.size.max(at + data_len as u64);
+        (n.mtime, n.ctime) = (t, t);
+    }
+
     /// Writes `data` at `offset`, or at the end of the staged file for an `append` through a
     /// handle in [`State::appends`].
     fn write(&mut self, fh: u64, offset: u64, append: bool, data: &[u8]) -> Result<u32, Errno> {
@@ -1967,11 +2102,7 @@ impl State {
             offset
         };
         file.write_all_at(data, at).map_err(io_errno)?;
-        self.mark_dirty(ino);
-        let n = self.nodes.get_mut(&ino).unwrap();
-        let t = now_ns();
-        n.size = n.size.max(at + data.len() as u64);
-        (n.mtime, n.ctime) = (t, t);
+        self.wrote(ino, at, data.len());
         Ok(data.len() as u32)
     }
 
@@ -2054,9 +2185,10 @@ impl State {
         *n = n.saturating_add_signed(by);
     }
 
-    /// An object without names: its staged content and uploads go.
+    /// An object without names: its uploads go, and its staged content unless the kernel still
+    /// holds it open.
     fn forget(&mut self, ino: Ino) {
-        if let Some(n) = self.nodes.get_mut(&ino).filter(|n| n.opens == 0) {
+        if let Some(n) = self.nodes.get_mut(&ino).filter(|n| n.is_unused()) {
             n.staged = None;
         }
         let before = self.uploads.len();
@@ -2097,13 +2229,15 @@ impl State {
             s.stage(ino, blob);
             // Journaled even if never written: the kernel sends no WRITE for an empty file.
             s.mark_dirty(ino);
-            s.nodes
-                .get_mut(&ino)
-                .unwrap()
-                .staged
-                .as_mut()
-                .unwrap()
-                .writers = 1;
+            let no_open = s.no_open;
+            let st = s.nodes.get_mut(&ino).unwrap().staged.as_mut().unwrap();
+            // Where the kernel opens files itself it sends no RELEASE for CREATE's handle
+            // either: the file is written with handle 0, as one it opened (N2).
+            if no_open {
+                st.closed = Some(Instant::now());
+            } else {
+                st.writers = 1;
+            }
             let pr = s.nodes[&parent].r;
             s.journal(up, |seq| {
                 RemoteMsg::Create(NewNode {
@@ -2114,7 +2248,7 @@ impl State {
                     mode: mode & 0o7777,
                 })
             });
-            let fh = s.handle(ino, true);
+            let fh = if no_open { 0 } else { s.handle(ino, true) };
             Ok((s.attr(ino)?, fh))
         });
     }
