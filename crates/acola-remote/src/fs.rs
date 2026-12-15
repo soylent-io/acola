@@ -952,6 +952,12 @@ impl Fs {
         self.lock().take_due(Instant::now(), all)
     }
 
+    /// [`Fs::take_due`] at a given instant, for tests that must not depend on sleeps.
+    #[cfg(test)]
+    pub(crate) fn take_due_at(&self, now: Instant, all: bool) -> Vec<Due> {
+        self.lock().take_due(now, all)
+    }
+
     /// Journals CLOSE_WRITE for `due` (with its hash, if it has one), then its mtime, and queues
     /// its upload.
     pub fn close_write(&self, due: Due, hash: Option<[u8; 32]>) {

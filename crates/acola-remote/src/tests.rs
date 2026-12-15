@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use acola_proto::{
     Applied, Attr as WireAttr, Class, Data, Dir, Entry, ErrReply, HashAnswer, ItemKind, Kind,
@@ -552,13 +552,15 @@ fn an_unlinked_written_file_leaves_the_dirty_set() {
     let (b_ino, b) = write_file(&t, "b.o", b"b");
     let (_, c) = write_file(&t, "c.o", b"c");
     assert_eq!(t.fs.dirty_len(), 3);
+    let closed = Instant::now();
     t.fs.release(a);
     t.fs.release(c);
     op(|d| t.fs.unlink(ROOT, b"a.o", false, d)).unwrap();
     t.fs.forget(a_ino, 1);
     // Removed while open: its content stays until the close and the kernel's FORGET.
     op(|d| t.fs.unlink(ROOT, b"b.o", false, d)).unwrap();
-    assert!(t.fs.take_due(false).is_empty(), "c.o closed just now");
+    let early = closed + crate::fs::UPLOAD_DELAY - Duration::from_millis(1);
+    assert!(t.fs.take_due_at(early, false).is_empty(), "c.o not due yet");
     assert_eq!(t.fs.dirty_len(), 2, "b.o still open, c.o not due yet");
     t.fs.release(b);
     t.fs.forget(b_ino, 1);
@@ -571,11 +573,17 @@ fn the_upload_waits_until_the_delay_after_the_last_close() {
     let t = setup();
     listed(&t, &[]);
     let (_, fh) = write_file(&t, "o", b"x");
-    assert!(t.fs.take_due(false).is_empty(), "still open");
+    let delay = crate::fs::UPLOAD_DELAY;
+    assert!(
+        t.fs.take_due_at(Instant::now() + delay, false).is_empty(),
+        "still open"
+    );
+    let before = Instant::now();
     t.fs.release(fh);
-    assert!(t.fs.take_due(false).is_empty(), "closed just now");
-    std::thread::sleep(crate::fs::UPLOAD_DELAY + Duration::from_millis(20));
-    assert_eq!(t.fs.take_due(false).len(), 1);
+    let after = Instant::now();
+    let early = before + delay - Duration::from_millis(1);
+    assert!(t.fs.take_due_at(early, false).is_empty(), "not due yet");
+    assert_eq!(t.fs.take_due_at(after + delay, false).len(), 1);
 }
 
 #[test]
@@ -1687,19 +1695,26 @@ fn a_file_written_without_a_handle_is_journaled_after_its_last_write() {
     listed(&t, &[(b"f", 12, Kind::File, 0)]);
     let f = ino(&t, ROOT, "f");
     truncate(&t, f);
+    // Instants around the writes, so no check depends on how long the runner sleeps.
+    let delay = crate::fs::UPLOAD_DELAY;
+    let first = Instant::now();
     now(&write_ino(&t, f, 0, false, b"a")).unwrap();
-    assert!(t.fs.take_due(false).is_empty(), "written just now");
-    let ms = |n| Duration::from_millis(n);
-    std::thread::sleep(ms(80));
-    now(&write_ino(&t, f, 1, false, b"b")).unwrap();
-    std::thread::sleep(ms(40));
-    // 120 ms after the first write, 40 ms after the last: the delay runs from the last.
+    let early = first + delay - Duration::from_millis(1);
     assert!(
-        t.fs.take_due(false).is_empty(),
+        t.fs.take_due_at(early, false).is_empty(),
+        "written just now"
+    );
+    std::thread::sleep(Duration::from_millis(80));
+    let before = Instant::now();
+    now(&write_ino(&t, f, 1, false, b"b")).unwrap();
+    let after = Instant::now();
+    // Over the delay after the first write, under it after the last: not due yet.
+    assert!(
+        t.fs.take_due_at(before + delay - Duration::from_millis(1), false)
+            .is_empty(),
         "the delay runs from the last write"
     );
-    std::thread::sleep(crate::fs::UPLOAD_DELAY);
-    assert_eq!(t.fs.take_due(false).len(), 1);
+    assert_eq!(t.fs.take_due_at(after + delay, false).len(), 1);
 }
 
 #[test]
@@ -1771,11 +1786,17 @@ fn a_file_created_where_the_kernel_opens_files_itself_has_no_handle() {
     t.fs.create(ROOT, b"o", 0o644, done);
     let (a, fh) = now(&rx).unwrap();
     assert_eq!(fh, 0, "no RELEASE would come for it");
+    let delay = crate::fs::UPLOAD_DELAY;
+    let before = Instant::now();
     assert_eq!(now(&write_ino(&t, a.ino, 0, false, b"x")), Ok(1));
-    assert!(t.fs.take_due(false).is_empty(), "written just now");
-    std::thread::sleep(crate::fs::UPLOAD_DELAY + Duration::from_millis(20));
+    let after = Instant::now();
+    let early = before + delay - Duration::from_millis(1);
+    assert!(
+        t.fs.take_due_at(early, false).is_empty(),
+        "written just now"
+    );
     assert_eq!(
-        t.fs.take_due(false).len(),
+        t.fs.take_due_at(after + delay, false).len(),
         1,
         "journaled after the last write"
     );
