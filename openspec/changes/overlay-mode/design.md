@@ -233,8 +233,7 @@ Each pending entry is in one phase, recorded in the journal:
 - One layout: host outputs live at their tree paths in `~/.acola/work/<tree id>/upper/` in both
   modes. Plain mode bind-mounts each directory entry (`upper/target`) onto the mount as it
   bind-mounts `output/` entries today; the overlay mode uses the same directory as `upperdir`.
-  No conversion and no copying at a switch. An existing `output/` becomes `upper/` once, by
-  rename, at the first build of an agent with this change.
+  No conversion and no copying at a switch, and no upgrade of an earlier `output/`.
 - Between builds the state is the same in both modes: after a reconcile (V6) the upper
   directory holds only host outputs, with nothing pending; after a plain-mode build staging is
   empty, and a killed plain session's staging goes at the next start, as D13 does now.
