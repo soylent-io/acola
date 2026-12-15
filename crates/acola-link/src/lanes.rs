@@ -42,10 +42,6 @@ impl LaneSet {
         self.lock().clone()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
-    }
-
     /// An extra lane stopped: the peer closed it, or it failed.
     pub fn any_stopped(&self) -> bool {
         self.lock().iter().any(Handle::stopped)
@@ -72,11 +68,8 @@ pub struct Router {
 }
 
 impl Router {
-    pub fn new(zero: Handle) -> Router {
-        Router {
-            zero,
-            extra: LaneSet::default(),
-        }
+    pub fn new(zero: Handle, extra: LaneSet) -> Router {
+        Router { zero, extra }
     }
 
     /// The lane `class` goes on: the least-filled extra lane for a bulk data class (C4, C5, U4),
@@ -97,7 +90,7 @@ pub fn connect_frame(lane: u32, token: &Secret<32>) -> Vec<u8> {
     LocalMsg::Connect(Connect {
         lane: Some(LaneJoin {
             lane,
-            token: Secret(token.0),
+            token: *token,
         }),
         plain: None,
     })

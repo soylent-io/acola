@@ -382,7 +382,7 @@ type StopHook = dyn Fn(&std::sync::atomic::AtomicBool) + Send + Sync;
 
 /// Locks `m` even if a thread panicked while holding it: the session still ends, as lost, and
 /// reports what was not applied.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -530,10 +530,7 @@ fn run_with(
         writer,
         move |h, ty, body| {
             let out = Out {
-                lanes: Router {
-                    zero: h.clone(),
-                    extra: set.clone(),
-                },
+                lanes: Router::new(h.clone(), set.clone()),
                 trace: tr.clone(),
                 counts: c.clone(),
                 room: rm.clone(),
@@ -543,10 +540,7 @@ fn run_with(
     )?;
     let h = link.handle();
     let out = Out {
-        lanes: Router {
-            zero: h.clone(),
-            extra: extra.set.clone(),
-        },
+        lanes: Router::new(h.clone(), extra.set.clone()),
         trace: trace.clone(),
         counts: counts.clone(),
         room: room.clone(),
@@ -868,7 +862,7 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
                 &hello.lane_token,
             ) {
                 let socket = String::from_utf8_lossy(socket).into_owned();
-                lock(&s.state).lane_offer = Some((socket, Secret(token.0)));
+                lock(&s.state).lane_offer = Some((socket, *token));
             }
         }
         RemoteMsg::Exit(e) => {

@@ -199,6 +199,17 @@ impl Link {
         w.and(r)
     }
 
+    /// [`Link::join`] once both threads end, or `None` if they still run at `deadline`.
+    pub fn join_until(self, deadline: Instant) -> Option<Result<()>> {
+        while !self.finished() {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Some(self.join())
+    }
+
     /// The first error either thread stopped with.
     pub fn error(&self) -> Option<String> {
         self.handle.0.lock().error.clone()

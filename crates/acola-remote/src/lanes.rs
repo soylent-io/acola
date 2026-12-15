@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use acola_link::lanes::{SocketWriter, read_connect};
 use acola_proto::Secret;
+
+use crate::platform::{recv_fds, send_fds};
 
 /// Linux caps a socket path at 108 bytes with its NUL.
 const SOCKET_PATH_MAX: usize = 107;
@@ -100,8 +102,7 @@ impl LaneSocket {
     fn bind_in(home: &Path, tmp: &Path) -> io::Result<LaneSocket> {
         let mut id = [0u8; 8];
         random(&mut id)?;
-        let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
-        let path = socket_path(home, tmp, &id);
+        let path = socket_path(home, tmp, &acola_proto::hex(&id));
         let dir = path.parent().expect("a socket path has a directory");
         private_dir(dir)?;
         remove_stale(dir);
@@ -109,13 +110,10 @@ impl LaneSocket {
         Ok(LaneSocket { path, listener })
     }
 
-    /// Accepts connections and hands each to `f` on a thread of its own, until [`stop`].
+    /// Accepts connections and hands each to `f` on a thread of its own, until [`close`].
     ///
-    /// [`stop`]: LaneSocket::stop
-    pub fn serve(
-        &self,
-        f: impl Fn(UnixStream) + Send + Sync + 'static,
-    ) -> io::Result<std::thread::JoinHandle<()>> {
+    /// [`close`]: LaneSocket::close
+    pub fn serve(&self, f: impl Fn(UnixStream) + Send + Sync + 'static) -> io::Result<()> {
         let listener = self.listener.try_clone()?;
         let f = std::sync::Arc::new(f);
         std::thread::Builder::new()
@@ -128,20 +126,21 @@ impl LaneSocket {
                         .name("acola-lane-join".into())
                         .spawn(move || f(conn));
                 }
-            })
+            })?;
+        Ok(())
     }
 
-    /// Stops accepting: the accept thread's call returns.
-    pub fn stop(&self) {
+    /// Stops accepting, which wakes the accept thread, and removes the socket.
+    pub fn close(&self) {
         // SAFETY: shutting a listening socket down wakes its accept; the descriptor stays open.
         unsafe { libc::shutdown(self.listener.as_raw_fd(), libc::SHUT_RDWR) };
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
 impl Drop for LaneSocket {
     fn drop(&mut self) {
-        self.stop();
-        let _ = std::fs::remove_file(&self.path);
+        self.close();
     }
 }
 
@@ -161,23 +160,19 @@ impl Write for StubWriter {
     }
 }
 
-pub type Halves = (Box<dyn Read + Send>, Box<dyn Write + Send>);
+type Halves = (Box<dyn Read + Send>, Box<dyn Write + Send>);
 
 /// The two halves of a lane from a new connection: a stub's descriptors (a 0 byte with two of
-/// them), or the connection itself, whose first byte begins its CONNECT.
-pub fn halves(conn: UnixStream) -> io::Result<Halves> {
-    halves_with(conn, JOIN_WAIT)
-}
-
-fn halves_with(conn: UnixStream, wait: Duration) -> io::Result<Halves> {
+/// them), or the connection itself, whose first byte begins its CONNECT. Reads on the
+/// connection time out after `wait` until [`accept`] clears it.
+fn halves(conn: UnixStream, wait: Duration) -> io::Result<Halves> {
     conn.set_read_timeout(Some(wait))?;
-    let (byte, mut fds) = recv_fds(&conn)?;
+    let (byte, mut fds) = recv_fds(conn.as_raw_fd())?;
     match (byte, fds.len()) {
         (None, _) => Err(io::ErrorKind::UnexpectedEof.into()),
         (Some(0), 2) => {
             let out = File::from(fds.pop().unwrap());
             let input = File::from(fds.pop().unwrap());
-            conn.set_read_timeout(None)?;
             Ok((Box::new(input), Box::new(StubWriter { out, _stub: conn })))
         }
         (Some(b), 0) => {
@@ -194,87 +189,11 @@ fn halves_with(conn: UnixStream, wait: Duration) -> io::Result<Halves> {
 /// A new connection's lane number and halves, once its CONNECT carries `token`.
 pub fn accept(conn: UnixStream, token: &Secret<32>) -> acola_link::Result<(u32, Halves)> {
     let ctl = conn.try_clone()?;
-    let mut h = halves(conn)?;
+    let mut h = halves(conn, JOIN_WAIT)?;
     let lane = read_connect(&mut h.0, token)?;
     // Joined: reads wait without a limit again.
     ctl.set_read_timeout(None)?;
     Ok((lane, h))
-}
-
-fn cmsg_space(fds: usize) -> usize {
-    // SAFETY: CMSG_SPACE only computes a size.
-    unsafe { libc::CMSG_SPACE((fds * size_of::<RawFd>()) as u32) as usize }
-}
-
-/// Sends one byte with `fds`.
-pub fn send_fds(sock: &UnixStream, byte: u8, fds: &[RawFd]) -> io::Result<()> {
-    let mut cbuf = vec![0u8; cmsg_space(fds.len())];
-    let mut b = [byte];
-    let mut iov = libc::iovec {
-        iov_base: b.as_mut_ptr().cast(),
-        iov_len: 1,
-    };
-    // SAFETY: the message points at `iov` and `cbuf`, which outlive the call; the control
-    // header is written inside `cbuf`, sized by CMSG_SPACE for `fds`.
-    unsafe {
-        let mut msg: libc::msghdr = std::mem::zeroed();
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.as_mut_ptr().cast();
-        msg.msg_controllen = cbuf.len() as _;
-        let c = libc::CMSG_FIRSTHDR(&msg);
-        (*c).cmsg_level = libc::SOL_SOCKET;
-        (*c).cmsg_type = libc::SCM_RIGHTS;
-        (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
-        std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c).cast(), fds.len());
-        if libc::sendmsg(sock.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) != 1 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
-/// Receives one byte and the descriptors sent with it, at most 4; `None` at the end of the
-/// stream.
-fn recv_fds(sock: &UnixStream) -> io::Result<(Option<u8>, Vec<OwnedFd>)> {
-    let mut cbuf = vec![0u8; cmsg_space(4)];
-    let mut b = [0u8];
-    let mut iov = libc::iovec {
-        iov_base: b.as_mut_ptr().cast(),
-        iov_len: 1,
-    };
-    let mut fds = Vec::new();
-    // SAFETY: as in `send_fds`; each descriptor the kernel passed is owned once, here.
-    let n = unsafe {
-        let mut msg: libc::msghdr = std::mem::zeroed();
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.as_mut_ptr().cast();
-        msg.msg_controllen = cbuf.len() as _;
-        let n = libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC);
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut c = libc::CMSG_FIRSTHDR(&msg);
-        while !c.is_null() {
-            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                let len = (*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
-                let p: *const RawFd = libc::CMSG_DATA(c).cast();
-                for i in 0..len / size_of::<RawFd>() {
-                    fds.push(OwnedFd::from_raw_fd(p.add(i).read_unaligned()));
-                }
-            }
-            c = libc::CMSG_NXTHDR(&msg, c);
-        }
-        if msg.msg_flags & libc::MSG_CTRUNC != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "too many descriptors",
-            ));
-        }
-        n
-    };
-    Ok(((n == 1).then_some(b[0]), fds))
 }
 
 /// `acola-agent lane SOCKET`: hands this process's stdin and stdout to the session listening on
@@ -282,7 +201,7 @@ fn recv_fds(sock: &UnixStream) -> io::Result<(Option<u8>, Vec<OwnedFd>)> {
 /// session whose process has exited (task 9.12).
 pub fn stub(socket: &Path) -> io::Result<()> {
     let conn = UnixStream::connect(socket)?;
-    send_fds(&conn, 0, &[0, 1])?;
+    send_fds(conn.as_raw_fd(), 0, &[0, 1])?;
     let null = File::options().read(true).write(true).open("/dev/null")?;
     for fd in 0..3 {
         // SAFETY: points the standard descriptors at /dev/null; nothing else uses them now.
@@ -344,7 +263,7 @@ mod tests {
     fn a_connection_is_its_own_lane() {
         let (a, b) = UnixStream::pair().unwrap();
         (&a).write_all(b"xyz").unwrap();
-        let (mut r, mut w) = halves(b).unwrap();
+        let (mut r, mut w) = halves(b, JOIN_WAIT).unwrap();
         let mut got = [0u8; 3];
         r.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"xyz");
@@ -361,9 +280,9 @@ mod tests {
         let (stub, agent) = UnixStream::pair().unwrap();
         let (in_r, mut in_w) = std::io::pipe().unwrap();
         let (mut out_r, out_w) = std::io::pipe().unwrap();
-        send_fds(&stub, 0, &[in_r.as_raw_fd(), out_w.as_raw_fd()]).unwrap();
+        send_fds(stub.as_raw_fd(), 0, &[in_r.as_raw_fd(), out_w.as_raw_fd()]).unwrap();
         drop((in_r, out_w));
-        let (mut r, mut w) = halves(agent).unwrap();
+        let (mut r, mut w) = halves(agent, JOIN_WAIT).unwrap();
         in_w.write_all(b"in").unwrap();
         let mut got = [0u8; 2];
         r.read_exact(&mut got).unwrap();
@@ -396,13 +315,13 @@ mod tests {
         assert!(accept(b, &token).is_err());
         // No CONNECT within the wait: refused, not waited on forever.
         let (_a, b) = UnixStream::pair().unwrap();
-        assert!(halves_with(b, Duration::from_millis(50)).is_err());
+        assert!(halves(b, Duration::from_millis(50)).is_err());
     }
 
     #[test]
     fn a_connection_that_sends_nothing_is_refused() {
         let (a, b) = UnixStream::pair().unwrap();
         drop(a);
-        assert!(halves(b).is_err());
+        assert!(halves(b, JOIN_WAIT).is_err());
     }
 }

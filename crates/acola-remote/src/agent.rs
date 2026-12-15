@@ -47,21 +47,19 @@ pub struct Options {
 }
 
 /// The lanes as the file system's upstream: result data on the extra lanes, when there are.
-struct Lane(Router);
-
-impl Upstream for Lane {
+impl Upstream for Router {
     fn send(&self, msg: &RemoteMsg<'_>) {
-        self.0.zero.send(Job::message(msg));
+        self.zero.send(Job::message(msg));
     }
     fn wdata(&self, content: u64, offset: u64, bytes: Vec<u8>) {
-        self.0.lane(Class::U4).send(Job::wdata(WDataOut {
+        self.lane(Class::U4).send(Job::wdata(WDataOut {
             content,
             offset,
             bytes,
         }));
     }
     fn queued(&self, class: Class) -> usize {
-        self.0.lane(class).queued(class)
+        self.lane(class).queued(class)
     }
 }
 
@@ -139,6 +137,7 @@ impl Shared {
         let taken = Mutex::new(std::collections::HashSet::new());
         let weak = Arc::downgrade(self);
         let key = Secret(token);
+        let token = key;
         socket.serve(move |conn| {
             let Ok((n, (r, w))) = crate::lanes::accept(conn, &key) else {
                 return;
@@ -168,26 +167,20 @@ impl Shared {
             }
         })?;
         let _ = self.lane_socket.set(socket);
-        Ok((path, Secret(token)))
+        Ok((path, token))
     }
 
     /// Ends the extra lanes after the session: no more joins, the socket removed, and their
     /// links joined once the client has closed them (at most 10 s).
     fn end_lanes(&self) {
         if let Some(s) = self.lane_socket.get() {
-            s.stop();
-            let _ = std::fs::remove_file(&s.path);
+            s.close();
         }
         self.close_extra();
         let links = std::mem::take(&mut *self.extra_links.lock().unwrap());
         let end = Instant::now() + Duration::from_secs(10);
         for l in links {
-            while !l.finished() && Instant::now() < end {
-                thread::sleep(Duration::from_millis(10));
-            }
-            if l.finished() {
-                let _ = l.join();
-            }
+            let _ = l.join_until(end);
         }
     }
 }
@@ -272,10 +265,7 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
                 staging,
                 store::cap(hello.store_size),
                 opts.read_only,
-                Arc::new(Lane(Router {
-                    zero: h.clone(),
-                    extra: s.extra.clone(),
-                })),
+                Arc::new(Router::new(h.clone(), s.extra.clone())),
                 Arc::new(CopyThread::new()?),
             );
             let _ = s.fs.set(fs);
@@ -440,10 +430,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let finishing = Arc::new(AtomicBool::new(false));
     let uploader = {
         let (fs, stop, finishing, h) = (fs.clone(), stop.clone(), finishing.clone(), h.clone());
-        let router = Router {
-            zero: h.clone(),
-            extra: s.extra.clone(),
-        };
+        let router = Router::new(h.clone(), s.extra.clone());
         thread::Builder::new()
             .name("acola-upload".into())
             .spawn(move || {

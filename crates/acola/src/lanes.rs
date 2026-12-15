@@ -3,7 +3,7 @@
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -11,14 +11,16 @@ use acola_link::io::Link;
 use acola_link::lanes::{self, Dial, LaneSet, Mechanism, Stream};
 use acola_proto::{Class, Secret};
 
+use crate::session::lock;
+
 /// Makes the dial for the agent's lane socket, given its path.
 pub type MakeDial = Box<dyn FnOnce(&str) -> Box<dyn Dial + Send> + Send>;
 
 /// Starts a lane's link on a stream that has sent its CONNECT.
 pub type StartLane = Arc<dyn Fn(u32, Stream) -> acola_link::Result<Link> + Send + Sync>;
 
-/// What the opening thread hands back: the dial, for the end, and how the lanes run.
-type Opening = (Box<dyn Dial + Send>, Mechanism, Vec<String>);
+/// How the opening went: the dial, kept for the end, how the lanes run, and why not otherwise.
+type Opening = (Option<Box<dyn Dial + Send>>, Mechanism, Vec<String>);
 
 /// One extra lane that came up.
 struct Joined {
@@ -43,14 +45,9 @@ pub struct Extra {
     pub set: LaneSet,
     links: Mutex<Vec<Joined>>,
     opener: Mutex<Option<JoinHandle<Opening>>>,
-    dial: Mutex<Option<Box<dyn Dial + Send>>>,
-    outcome: Mutex<Option<(Mechanism, Vec<String>)>>,
+    outcome: Mutex<Option<Opening>>,
     /// The session has ended (EXIT or lost): no lane opens after it.
     ended: AtomicBool,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Extra {
@@ -73,12 +70,13 @@ impl Extra {
                 let opened = lanes::open(&mut *dial, extra, &ended, |n, s| {
                     me.join(n, s, &token, &start)
                 });
-                (dial, opened.mechanism, opened.why)
+                (Some(dial), opened.mechanism, opened.why)
             });
         match t {
             Ok(t) => *lock(&self.opener) = Some(t),
             Err(e) => {
-                *lock(&self.outcome) = Some((Mechanism::None, vec![format!("a thread: {e}")]));
+                *lock(&self.outcome) =
+                    Some((None, Mechanism::None, vec![format!("a thread: {e}")]));
             }
         }
     }
@@ -137,7 +135,7 @@ impl Extra {
 
     /// The session ended before the lanes could open.
     pub fn not_opened(&self) {
-        *lock(&self.outcome) = Some((Mechanism::None, vec![lanes::ENDED_FIRST.into()]));
+        *lock(&self.outcome) = Some((None, Mechanism::None, vec![lanes::ENDED_FIRST.into()]));
     }
 
     /// Ends the opening and waits for it; keeps the dial for [`Extra::end`].
@@ -146,15 +144,10 @@ impl Extra {
         let Some(t) = lock(&self.opener).take() else {
             return;
         };
-        match t.join() {
-            Ok((dial, m, why)) => {
-                *lock(&self.dial) = Some(dial);
-                *lock(&self.outcome) = Some((m, why));
-            }
-            Err(_) => {
-                *lock(&self.outcome) = Some((Mechanism::None, vec!["opening panicked".into()]));
-            }
-        }
+        let o = t
+            .join()
+            .unwrap_or_else(|_| (None, Mechanism::None, vec!["opening panicked".into()]));
+        *lock(&self.outcome) = Some(o);
     }
 
     /// After EXIT: drops the pushes queued on the extra lanes and waits until each has reached
@@ -193,21 +186,16 @@ impl Extra {
                 .handle()
                 .with(|o| (o.stats().wire, o.received_bytes()));
             lanes.push((j.lane, sent, received));
-            while !j.link.finished() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            let _ = j.link.join_until(until);
             if let Some(c) = &mut j.child {
                 let _ = c.kill();
                 let _ = c.wait();
             }
-            if j.link.finished() {
-                let _ = j.link.join();
-            }
         }
-        if let Some(mut d) = lock(&self.dial).take() {
+        let (dial, mechanism, why) = lock(&self.outcome).take()?;
+        if let Some(mut d) = dial {
             d.cancel();
         }
-        let (mechanism, why) = lock(&self.outcome).take()?;
         Some(Report {
             mechanism,
             why,
@@ -219,15 +207,13 @@ impl Extra {
 impl Report {
     /// The `--stats` lines: how the lanes ran, then a line per extra lane.
     pub fn lines(&self) -> Vec<String> {
-        let mut out = vec![match (self.mechanism, self.why.is_empty()) {
-            (Mechanism::None, _) => format!("lanes: 1 ({})", self.why.join("; ")),
-            (m, true) => format!("lanes: {} over {}", self.lanes.len() + 1, m.name()),
-            (m, false) => format!(
-                "lanes: {} over {} ({})",
-                self.lanes.len() + 1,
-                m.name(),
-                self.why.join("; ")
-            ),
+        let why = match self.why.is_empty() {
+            true => String::new(),
+            false => format!(" ({})", self.why.join("; ")),
+        };
+        let mut out = vec![match self.mechanism {
+            Mechanism::None => format!("lanes: 1{why}"),
+            m => format!("lanes: {} over {}{why}", self.lanes.len() + 1, m.name()),
         }];
         for (n, sent, received) in &self.lanes {
             let classes: Vec<String> = Class::ALL

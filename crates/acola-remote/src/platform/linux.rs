@@ -115,7 +115,16 @@ pub fn launch(l: &Launch) -> io::Result<Build> {
         })
     };
     set(libc::SO_RCVTIMEO, 60)?;
-    match recv_fd(ours.as_raw_fd()) {
+    let fuse = match recv_fds(ours.as_raw_fd()) {
+        Ok((None, _)) => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the namespace ended before it mounted",
+        )),
+        Ok((Some(_), mut fds)) if fds.len() == 1 => Ok(fds.pop().unwrap()),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "no descriptor")),
+        Err(e) => Err(e),
+    };
+    match fuse {
         Ok(fuse) => Ok(Build { child, fuse }),
         Err(e) => {
             let _ = child.kill();
@@ -159,7 +168,7 @@ pub fn mount_helper(src: &Path) -> io::Result<()> {
             opts.as_ptr().cast(),
         )
     })?;
-    send_fd(3, fd)
+    send_fds(3, 0, &[fd])
 }
 
 /// `acola agent --exec CMD...`, inside the namespace: runs the build with every signal at its
@@ -187,70 +196,82 @@ pub fn exec_build(argv: &[OsString]) -> io::Error {
     }
 }
 
-fn send_fd(sock: RawFd, fd: RawFd) -> io::Result<()> {
-    let mut byte = [0u8; 1];
+fn cmsg_space(fds: usize) -> usize {
+    // SAFETY: CMSG_SPACE only computes a size.
+    unsafe { libc::CMSG_SPACE((fds * size_of::<RawFd>()) as u32) as usize }
+}
+
+/// Sends one byte with `fds`.
+pub fn send_fds(sock: RawFd, byte: u8, fds: &[RawFd]) -> io::Result<()> {
+    let mut cbuf = vec![0u8; cmsg_space(fds.len())];
+    let mut b = [byte];
     let mut iov = libc::iovec {
-        iov_base: byte.as_mut_ptr().cast(),
+        iov_base: b.as_mut_ptr().cast(),
         iov_len: 1,
     };
-    // SAFETY: CMSG_SPACE has no preconditions.
-    let space = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as usize;
-    let mut cbuf = vec![0u8; space];
-    // SAFETY: msghdr is plain data; the fields set below point to live buffers.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cbuf.as_mut_ptr().cast();
-    msg.msg_controllen = space as _;
-    // SAFETY: the control buffer holds one header with room for one descriptor.
+    // SAFETY: the message points at `iov` and `cbuf`, which outlive the call; the control
+    // header is written inside `cbuf`, sized by CMSG_SPACE for `fds`.
     unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr().cast();
+        msg.msg_controllen = cbuf.len() as _;
         let c = libc::CMSG_FIRSTHDR(&msg);
         (*c).cmsg_level = libc::SOL_SOCKET;
         (*c).cmsg_type = libc::SCM_RIGHTS;
-        (*c).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as _;
-        std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<RawFd>(), fd);
-        cvt(libc::sendmsg(sock, &msg, 0) as libc::c_int)?;
+        (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
+        std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c).cast(), fds.len());
+        if libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) != 1 {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
 }
 
-fn recv_fd(sock: RawFd) -> io::Result<OwnedFd> {
-    let mut byte = [0u8; 1];
+/// Receives one byte and the descriptors sent with it, at most 4; `None` at the end of the
+/// stream.
+pub fn recv_fds(sock: RawFd) -> io::Result<(Option<u8>, Vec<OwnedFd>)> {
+    let mut cbuf = vec![0u8; cmsg_space(4)];
+    let mut b = [0u8];
     let mut iov = libc::iovec {
-        iov_base: byte.as_mut_ptr().cast(),
+        iov_base: b.as_mut_ptr().cast(),
         iov_len: 1,
     };
-    // SAFETY: CMSG_SPACE has no preconditions.
-    let space = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as usize;
-    let mut cbuf = vec![0u8; space];
-    // SAFETY: as in `send_fd`.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cbuf.as_mut_ptr().cast();
-    msg.msg_controllen = space as _;
-    // SAFETY: recvmsg writes into the buffers set above.
-    let n = loop {
-        match cvt(unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) as libc::c_int }) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            r => break r?,
+    let mut fds = Vec::new();
+    // SAFETY: as in `send_fds`; each descriptor the kernel passed is owned once, here.
+    let n = unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr().cast();
+        msg.msg_controllen = cbuf.len() as _;
+        let n = loop {
+            match cvt(libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) as libc::c_int) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                r => break r?,
+            }
+        };
+        let mut c = libc::CMSG_FIRSTHDR(&msg);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let len = (*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                let p: *const RawFd = libc::CMSG_DATA(c).cast();
+                for i in 0..len / size_of::<RawFd>() {
+                    fds.push(OwnedFd::from_raw_fd(p.add(i).read_unaligned()));
+                }
+            }
+            c = libc::CMSG_NXTHDR(&msg, c);
         }
+        if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many descriptors",
+            ));
+        }
+        n
     };
-    if n == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "the namespace ended before it mounted",
-        ));
-    }
-    // SAFETY: the kernel filled the control buffer.
-    unsafe {
-        let c = libc::CMSG_FIRSTHDR(&msg);
-        if c.is_null() || (*c).cmsg_type != libc::SCM_RIGHTS {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "no descriptor"));
-        }
-        let fd = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<RawFd>());
-        Ok(OwnedFd::from_raw_fd(fd))
-    }
+    Ok(((n == 1).then_some(b[0]), fds))
 }
 
 /// Sends `sig` to the build's processes: the process group of `unshare` (`pgid`), but not
