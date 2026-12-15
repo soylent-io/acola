@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: FUSE over io_uring
-The agent SHALL serve FUSE requests over io_uring wherever the build host's kernel offers it, with one ring per `/dev/fuse` reader, and over `/dev/fuse`
+An agent built with the `acola_fuse_uring` cfg SHALL serve FUSE requests over io_uring wherever the build host's kernel offers it, with one ring per `/dev/fuse` reader, and over `/dev/fuse`
 where it does not. A build SHALL give the same results either way.
 
 #### Scenario: Rings offered

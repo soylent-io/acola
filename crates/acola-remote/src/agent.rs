@@ -290,16 +290,22 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     config.n_threads = Some(queues);
     config.clone_fd = queues > 1;
     // FUSE over io_uring wherever the kernel offers it, one ring per reader; fuser falls back to
-    // `/dev/fuse` on a Linux kernel without it, and refuses it on other systems (change
-    // fuse-uring).
-    config.io_uring = cfg!(target_os = "linux");
+    // `/dev/fuse` on a Linux kernel without it, and refuses it on other systems. Compiled out
+    // unless built with `acola_fuse_uring` (workspace Cargo.toml; change fuse-uring).
+    #[cfg(acola_fuse_uring)]
+    {
+        config.io_uring = cfg!(target_os = "linux");
+    }
     let session = fuser::Session::from_fd(
         fuse_fs,
         build.fuse.try_clone()?,
         fuser::SessionACL::All,
         config,
     )?;
+    #[cfg(acola_fuse_uring)]
     let rings = session.io_uring_rings();
+    #[cfg(not(acola_fuse_uring))]
+    let rings = 0;
     // Invalidations leave from a thread of their own: the kernel may hold the pages they drop
     // until a request is answered (fuse-no-open N5).
     let notifier = session.notifier();

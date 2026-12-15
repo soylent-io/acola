@@ -1043,9 +1043,12 @@ Scheduling:
 - FUSE over io_uring comes to acola as a pull request to `fuser`, never as a transport of acola's
   own: acola builds on the existing fork's work where it holds up, agrees the API with `fuser`'s
   maintainer (and asks for the access a pull request needs), and depends on the branch by git
-  revision only until a release has it (task 9.2). Since 2026-12-15 the agent depends on the
-  fork's `master` at 842615a, `fuser` 0.19.0 with the transport (change fuse-uring); the pull
-  request and the talk with the maintainer are still to come.
+  revision only until a release has it (task 9.2). The transport's code (change fuse-uring) is
+  compiled out since 2026-12-15, as crates.io refuses a crate with a git dependency: the agent
+  depends on `fuser` 0.19 from crates.io, and an agent with io_uring needs the fork's `master`
+  at 842615a (the line commented in the workspace `Cargo.toml`) and
+  `RUSTFLAGS='--cfg acola_fuse_uring'`. The pull request and the talk with the maintainer are
+  still to come.
 - The 2-CPU host [v] (`/etc/os-release`, `uname`, `/boot/config-*`, 2026-12-04): Ubuntu 22.04.5 LTS,
   kernel 6.8.0-1053-aws, no `CONFIG_FUSE_IO_URING` (6.14+), io_uring enabled
   (`kernel.io_uring_disabled` 0). io_uring for FUSE is tested on a newer host (task 9.10's).
@@ -1733,7 +1736,8 @@ In order of what they remove, all without root but passthrough and FUSE over io_
   third (Linux `defconfig` 30.9–32.2 s to 10.2–11.1 s; curl 1.42–1.58 s to 0.70–0.80 s), but
   not the wall time (Linux 115.3–116.1 s off, 116.1–116.6 s on; curl 24.5–24.8 s either way):
   the build does not wait on the agent's dispatch. The agent uses it wherever offered, without
-  a setting (the maintainer, 2026-12-15).
+  a setting (the maintainer, 2026-12-15), but only when built with it: compiled out until a
+  `fuser` release has the transport (D14).
 - Measured (fuse-no-open task 1.5, 2026-12-15, same host and link, warm, runs alternating) [v]:
   with OPEN and RELEASE kept in the kernel (`NO_OPEN_SUPPORT`), Linux `defconfig` sent 48k
   requests instead of 9.0M and took 109.9–111.0 s instead of 116.1–116.8 s (−5.4%),

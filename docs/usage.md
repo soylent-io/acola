@@ -242,9 +242,10 @@ one per hint (`0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN`).
   `~/.config/acola/config.toml` reads them on N threads, each with its own cloned `/dev/fuse`
   descriptor (0 to 256; 0 means one per CPU of the host; at most one per CPU). One was fastest
   on the corpus; more queues made a Linux build slower.
-- The agent serves FUSE requests over io_uring, one ring per reader, wherever the host's kernel
-  offers it (Linux 6.14 or later, with the `fuse` module's `enable_uring` set by root);
-  elsewhere over `/dev/fuse`. `--stats` gives the rings.
+- The agent serves FUSE requests over `/dev/fuse`. FUSE over io_uring is compiled out until a
+  `fuser` release has it (see the workspace `Cargo.toml`); an agent built with it uses one ring
+  per reader wherever the host's kernel offers them (Linux 6.14 or later, with the `fuse`
+  module's `enable_uring` set by root), and `--stats` gives the rings.
 - Standard input is `/dev/null`.
 
 ## Tests

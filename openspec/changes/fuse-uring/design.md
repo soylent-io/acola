@@ -20,16 +20,21 @@
 
 ### U1. The fork, pinned
 
-- The workspace depends on the fork by full git revision, with `io-uring`, for every build of
-  the agent; D14's rule. Its code was reviewed before adoption (task 1.2). When a `fuser` release
-  has the transport, the dependency goes back to crates.io.
+- The fork by full git revision, with `io-uring`; D14's rule. Its code was reviewed before
+  adoption (task 1.2).
+- Compiled out (the maintainer, 2026-12-15): crates.io refuses to publish a crate with a git
+  dependency, even an optional one. The workspace depends on `fuser` 0.19 from crates.io; the
+  fork's line stays commented in the workspace `Cargo.toml`, and the agent's io_uring code is
+  behind the `acola_fuse_uring` cfg, off by default. To build an agent with it: swap in the
+  fork's line and build with `RUSTFLAGS='--cfg acola_fuse_uring'`. Without the cfg, the agent
+  serves `/dev/fuse` only. When a `fuser` release has the transport, the cfg goes.
 - Its API is used as it is: acola sets `Config::io_uring` and keeps `io_uring_rings` at its
   default, so a session has as many rings as `/dev/fuse` readers (`fuse_queues`), and reads the
   count back for `--stats`.
 
 ### U2. Always where offered
 
-- The agent asks for rings in every session; no setting. First a host setting `fuse_uring`,
+- An agent built with the transport (U1) asks for rings in every session; no setting. First a host setting `fuse_uring`,
   off by default until task 1.3's measurement; dropped by the maintainer on 2026-12-15 after it
   (no wall-time change, a third of the time to reply).
 - Where the kernel offers no rings, the session runs over `/dev/fuse` and `--stats` gives no
@@ -69,8 +74,8 @@ Read 2026-12-15 (`src/uring/`, the io_uring parts of `session.rs`, `reply.rs`, `
 
 ## Risks / Trade-offs
 
-- [A fork outside `fuser`] → pinned by revision and reviewed; replaced by a release when one has
-  the transport.
+- [A fork outside `fuser`] → pinned by revision and reviewed, and compiled out of released
+  builds; replaced by a release when one has the transport.
 - [Only hosts where root set `enable_uring`] → the session falls back to `/dev/fuse`.
 
 ## Verification
