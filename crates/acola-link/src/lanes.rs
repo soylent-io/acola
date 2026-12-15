@@ -42,9 +42,12 @@ impl LaneSet {
         self.lock().clone()
     }
 
-    /// An extra lane stopped: the peer closed it, or it failed.
-    pub fn any_stopped(&self) -> bool {
-        self.lock().iter().any(Handle::stopped)
+    /// A lane stopped that had sent or still held `class`, which may be lost with it. One that
+    /// stops before taking any (its peer gave up on it) is not.
+    pub fn lost(&self, class: Class) -> bool {
+        self.lock().iter().any(|h| {
+            h.stopped() && (h.with(|o| o.stats().wire[class as usize]) > 0 || h.queued(class) > 0)
+        })
     }
 
     /// Bytes queued in `class` on all of them.
@@ -461,6 +464,42 @@ mod tests {
         let o = run(&mut f, 3);
         assert_eq!((o.lanes.len(), o.mechanism), (0, Mechanism::None));
         assert_eq!(o.why, ["streamlocal: no master", "stub: no agent"]);
+    }
+
+    #[test]
+    fn a_stopped_lane_is_lost_once_it_carried_the_class() {
+        use crate::io::Link;
+        use crate::{Job, WDataOut};
+        let lane = || {
+            let (r1, w1) = std::io::pipe().unwrap();
+            let (r2, w2) = std::io::pipe().unwrap();
+            let cfg = crate::lane::Config::new(false, crate::codec::Config::default());
+            let ours = Link::start(cfg, r1, w2, |_, _, _| Ok(())).unwrap();
+            let peer = Link::start(cfg, r2, w1, |_, _, _| Ok(())).unwrap();
+            (ours, peer)
+        };
+        let set = LaneSet::default();
+        let (idle, idle_peer) = lane();
+        let (busy, busy_peer) = lane();
+        set.add(idle.handle());
+        set.add(busy.handle());
+        busy.handle().send(Job::wdata(WDataOut {
+            content: 1,
+            offset: 0,
+            bytes: vec![7; 1000],
+        }));
+        while busy.handle().with(|o| o.stats().wire[Class::U4 as usize]) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The peer gives up on the idle lane: not lost.
+        idle_peer.handle().close();
+        idle_peer.join().unwrap();
+        idle.join().unwrap();
+        assert!(!set.lost(Class::U4));
+        busy_peer.handle().close();
+        busy_peer.join().unwrap();
+        busy.join().unwrap();
+        assert!(set.lost(Class::U4));
     }
 
     #[test]

@@ -181,16 +181,14 @@ impl Extra {
         let until = Instant::now() + wait;
         let mut lanes = Vec::new();
         for mut j in links {
-            let (sent, received) = j
-                .link
-                .handle()
-                .with(|o| (o.stats().wire, o.received_bytes()));
-            lanes.push((j.lane, sent, received));
+            let h = j.link.handle();
             let _ = j.link.join_until(until);
             if let Some(c) = &mut j.child {
                 let _ = c.kill();
                 let _ = c.wait();
             }
+            let (sent, received) = h.with(|o| (o.stats().wire, o.received_bytes()));
+            lanes.push((j.lane, sent, received));
         }
         let (dial, mechanism, why) = lock(&self.outcome).take()?;
         if let Some(mut d) = dial {

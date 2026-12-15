@@ -389,6 +389,28 @@ fn alive(pid: u32) -> bool {
     }
 }
 
+/// Rewrites the forwards file with `f`, locked against other sessions of the master.
+fn update_forwards(control: &Control, f: impl FnOnce(&str) -> String) -> std::io::Result<()> {
+    use std::io::{Read, Seek, Write};
+    use std::os::fd::AsRawFd;
+    let mut file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(forwards_path(control))?;
+    // SAFETY: flock on an open descriptor; the lock goes with the file's close.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let new = f(&text);
+    file.set_len(0)?;
+    file.rewind()?;
+    file.write_all(new.as_bytes())
+}
+
 /// Splits the forwards file into the entries to keep and those whose process is gone.
 fn stale_forwards(text: &str, alive: impl Fn(u32) -> bool) -> (String, Vec<(String, String)>) {
     let mut keep = String::new();
@@ -415,6 +437,8 @@ pub struct LaneDial {
     remote: String,
     /// The forward's local socket, once set up.
     local: Option<PathBuf>,
+    /// The master log's length when the forward was set up: a refusal is logged after it.
+    log_from: u64,
 }
 
 impl LaneDial {
@@ -424,6 +448,7 @@ impl LaneDial {
             agent: agent.to_string(),
             remote: remote.to_string(),
             local: None,
+            log_from: 0,
         }
     }
 
@@ -463,15 +488,15 @@ impl LaneDial {
 
     /// Cancels the forwards of sessions that are gone and lists this one's.
     fn list_forward(&self, control: &Control, local: &Path) -> std::io::Result<()> {
-        let path = forwards_path(control);
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let (mut keep, stale) = stale_forwards(&text, alive);
-        for (l, r) in stale {
-            let _ = self.control_op("cancel", Path::new(&l), &r);
-            let _ = std::fs::remove_file(&l);
-        }
-        keep.push_str(&format!("{}\n", self.entry(local)));
-        std::fs::write(path, keep)
+        update_forwards(control, |text| {
+            let (mut keep, stale) = stale_forwards(text, alive);
+            for (l, r) in stale {
+                let _ = self.control_op("cancel", Path::new(&l), &r);
+                let _ = std::fs::remove_file(&l);
+            }
+            keep.push_str(&format!("{}\n", self.entry(local)));
+            keep
+        })
     }
 
     fn entry(&self, local: &Path) -> String {
@@ -484,15 +509,13 @@ impl LaneDial {
     }
 
     fn unlist_forward(&self, control: &Control, local: &Path) {
-        let path = forwards_path(control);
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
         let entry = self.entry(local);
-        let keep: String = text
-            .lines()
-            .filter(|l| *l != entry)
-            .flat_map(|l| [l, "\n"])
-            .collect();
-        let _ = std::fs::write(path, keep);
+        let _ = update_forwards(control, |text| {
+            text.lines()
+                .filter(|l| *l != entry)
+                .flat_map(|l| [l, "\n"])
+                .collect()
+        });
     }
 }
 
@@ -511,6 +534,7 @@ impl crate::lanes::Dial for LaneDial {
             ));
         }
         let control = control.clone();
+        self.log_from = std::fs::metadata(&control.log).map_or(0, |m| m.len());
         let _ = std::fs::remove_file(&local);
         self.list_forward(&control, &local)
             .map_err(|e| format!("{}: {e}", forwards_path(&control).display()))?;
@@ -559,9 +583,14 @@ impl crate::lanes::Dial for LaneDial {
     }
 
     fn refusal(&mut self) -> Option<String> {
+        use std::io::{Read, Seek};
         let (_, control) = self.ssh()?;
-        let log = std::fs::read_to_string(&control.log).ok()?;
-        log.lines()
+        let mut f = std::fs::File::open(&control.log).ok()?;
+        f.seek(std::io::SeekFrom::Start(self.log_from)).ok()?;
+        let mut log = Vec::new();
+        f.read_to_end(&mut log).ok()?;
+        String::from_utf8_lossy(&log)
+            .lines()
             .rev()
             .find(|l| l.contains("open failed"))
             .map(|l| l.trim_start_matches("debug1: ").trim().to_string())

@@ -856,13 +856,13 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
     match msg {
         RemoteMsg::Hello(hello) => {
             let agreed = acola_proto::hello::settle::<LocalMsg>(&hello.head, hello.decodes)?;
-            if let (true, Some(socket), Some(token)) = (
+            // A socket path that is not UTF-8 could not be named to ssh: no extra lanes.
+            if let (true, Some(Ok(socket)), Some(token)) = (
                 agreed.has(acola_proto::hello::caps::LANES),
-                hello.lane_socket,
+                hello.lane_socket.map(std::str::from_utf8),
                 &hello.lane_token,
             ) {
-                let socket = String::from_utf8_lossy(socket).into_owned();
-                lock(&s.state).lane_offer = Some((socket, *token));
+                lock(&s.state).lane_offer = Some((socket.to_string(), *token));
             }
         }
         RemoteMsg::Exit(e) => {

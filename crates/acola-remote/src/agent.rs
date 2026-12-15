@@ -90,7 +90,7 @@ struct Shared {
     extra: LaneSet,
     /// The extra lanes were closed at the end: their stop no longer means a lost session.
     extra_closed: AtomicBool,
-    extra_links: Mutex<Vec<Link>>,
+    extra_links: Mutex<Vec<(u32, Link)>>,
     lane_socket: OnceLock<LaneSocket>,
 }
 
@@ -117,9 +117,10 @@ impl Shared {
         true
     }
 
-    /// Lane 0 or an extra lane has stopped: queued results may be gone, so the session is.
+    /// Lane 0 has stopped, or an extra lane that took results: they may be gone, so the session
+    /// is. An extra lane that stops before carrying any (the client gave up on it) is not.
     fn lost(&self, h: &Handle) -> bool {
-        h.stopped() || (!self.extra_closed.load(Ordering::SeqCst) && self.extra.any_stopped())
+        h.stopped() || (!self.extra_closed.load(Ordering::SeqCst) && self.extra.lost(Class::U4))
     }
 
     fn close_extra(&self) {
@@ -134,7 +135,6 @@ impl Shared {
         crate::lanes::random(&mut token)?;
         let socket = LaneSocket::bind(home)?;
         let path = socket.path.as_os_str().as_encoded_bytes().to_vec();
-        let taken = Mutex::new(std::collections::HashSet::new());
         let weak = Arc::downgrade(self);
         let key = Secret(token);
         let token = key;
@@ -143,23 +143,26 @@ impl Shared {
                 return;
             };
             let Some(s) = weak.upgrade() else { return };
-            if n > wanted || !taken.lock().unwrap().insert(n) {
+            if n > wanted {
                 return;
             }
             let cfg = Config {
                 lane: n,
                 ..Config::new(false, codec::Config::default())
             };
-            // Under the links' lock: a lane joins before the lanes close, or not at all.
+            // Under the links' lock: a lane joins before the lanes close, or not at all; a lane
+            // number is taken again only once its lane has stopped (the client gave up on it).
             let mut links = s.extra_links.lock().unwrap();
-            if s.extra_closed.load(Ordering::SeqCst) {
+            if s.extra_closed.load(Ordering::SeqCst)
+                || links.iter().any(|(m, l)| *m == n && !l.handle().stopped())
+            {
                 return;
             }
             let s2 = Arc::downgrade(&s);
             match Link::start(cfg, r, w, move |_, ty, body| extra_frame(&s2, n, ty, body)) {
                 Ok(link) => {
                     s.extra.add(link.handle());
-                    links.push(link);
+                    links.push((n, link));
                     drop(links);
                     s.notify();
                 }
@@ -179,7 +182,7 @@ impl Shared {
         self.close_extra();
         let links = std::mem::take(&mut *self.extra_links.lock().unwrap());
         let end = Instant::now() + Duration::from_secs(10);
-        for l in links {
+        for (_, l) in links {
             let _ = l.join_until(end);
         }
     }
@@ -522,7 +525,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let done = s.wait(h, Duration::from_secs(24 * 3600), drained);
     stop.store(true, Ordering::SeqCst);
     let _ = uploader.join();
-    if !done && s.extra.any_stopped() {
+    if !done && s.extra.lost(Class::U4) {
         return Err(Error::Peer("an extra lane ended during the session".into()));
     }
     // The extra lanes end before EXIT: the client takes the results as complete once each has
