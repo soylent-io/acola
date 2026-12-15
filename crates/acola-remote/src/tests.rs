@@ -1817,7 +1817,7 @@ fn pull_through_the_file_system(no_open: bool) {
     listed(&t, &[(b"target", 3, Kind::Dir, 0)]);
     dir_page(&t.fs, None, NodeRef(3), &[]);
     let work = tempfile::tempdir().unwrap();
-    let app = work.path().join("output/target/debug/app");
+    let app = work.path().join("upper/target/debug/app");
     std::fs::create_dir_all(app.parent().unwrap()).unwrap();
     std::fs::write(&app, b"elf").unwrap();
     std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1825,7 +1825,7 @@ fn pull_through_the_file_system(no_open: bool) {
     let rules = acola_tools::PullRules::new(&["target".into()], &c.pull_files).unwrap();
     let stopped = || false;
     let pull = || {
-        let mut client = crate::pull::FsClient::new(&t.fs, &stopped);
+        let mut client = crate::replay::Replay::new(&t.fs, &stopped);
         crate::pull::pull(work.path(), &rules, &mut client, &mut |w| panic!("{w}"))
     };
 

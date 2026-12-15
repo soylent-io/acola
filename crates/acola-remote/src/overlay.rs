@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
+/// Below the tree's host directory: host outputs at their tree paths, in both modes; the
+/// overlay's `upperdir`.
+pub const UPPER: &str = "upper";
+
 /// Where a tree keeps the mode's state, below `~/.acola/work/<tree id>/`.
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -18,9 +22,9 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// Host outputs at their tree paths, in both modes; the overlay's `upperdir`.
+    /// [`UPPER`].
     pub fn upper(&self) -> PathBuf {
-        self.work.join("upper")
+        self.work.join(UPPER)
     }
     /// The overlay's `workdir`.
     pub fn ovl_work(&self) -> PathBuf {

@@ -455,10 +455,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let disk = RealDisk;
     let mut host = Host::new(&disk, paths.clone(), keep);
     let stopped = || h.stopped();
-    let replay = || Replay {
-        fs: &fs,
-        stopped: &stopped,
-    };
+    let replay = || Replay::new(&fs, &stopped);
     // A client before the mode names no outputs: its session leaves the host state alone, and
     // a read-only one settles nothing.
     let started = if run.host_state {
@@ -654,7 +651,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     // What `pull_files` names comes back as results of the build, before they finish.
     let pulled = run.pull.as_ref().filter(|_| !opts.read_only).map(|rules| {
         let stopped = || s.lost(h);
-        let mut client = crate::pull::FsClient::new(&fs, &stopped);
+        let mut client = Replay::new(&fs, &stopped);
         crate::pull::pull(&launch.work, rules, &mut client, &mut |w| warn(w))
     });
 

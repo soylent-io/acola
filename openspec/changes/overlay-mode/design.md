@@ -5,7 +5,8 @@
 - Today (native-protocol D13, D23, D25): the build's writes go through acola's FUSE file system
   into `~/.acola/work/<tree id>/staging/<session>/` and come back to the client 100 ms after
   their last close; `output_dirs` are bind mounts in the build's namespace from
-  `~/.acola/work/<tree id>/output/` that never come back unless `returns` names them. A staged
+  `~/.acola/work/<tree id>/output/` whose files come back only where `pull_files` names them
+  (change pull-files). A staged
   file of a killed session goes with the next session, unsent.
 - overlayfs can be mounted without privileges in a user namespace since Linux 5.11 with
   `userxattr`: its xattrs are `user.overlay.*` on the upper layer [v] 2026-12-15, a Linux build host with kernel 7.0, probes inside an acola build: over acola's FUSE
@@ -84,19 +85,21 @@
 - In plain mode (FUSE and staging) directory entries are bind mounts of their upper directories
   (V12); file globs have no effect there, with a warning naming them: their files come back as
   other results do.
-- `returns` applies to host outputs as to output directories: a matching file comes back and
-  also stays in the upper layer.
+- `pull_files` (change pull-files P8) names files of host outputs that also come back: each
+  stays in the upper layer and is never pending copy-back. Its scan reads directory host
+  outputs in `upper/` in both modes; file-glob host outputs join it with pull-files' group 4.
 - A whiteout matching a file glob is not a host output: it always comes back as a deletion,
   so no whiteout stays in the upper layer after a clean end or a reconcile.
 
 ### V3. Copy-back
 
-- What comes back: every upper entry that matches no host output pattern (or matches
-  `returns`): regular files and symlinks with their mode and the build's mtime, new directories,
-  whiteouts as deletions, opaque directories as the deletion of every lower entry beneath them
-  that the upper directory does not hold. Directory times do not come back, as in staging mode.
-  A file renamed by the build comes back as a new file and a deletion: overlayfs keeps no
-  rename. Files of the upper layer sharing an inode come back as hard links.
+- What comes back: every upper entry that matches no host output pattern (files `pull_files` names
+  come back after it, through the same replay, V13): regular files and symlinks with their mode
+  and the build's mtime, new directories, whiteouts as deletions, opaque directories as the
+  deletion of every lower entry beneath them that the upper directory does not hold. Directory
+  times do not come back, as in staging mode. A file renamed by the build comes back as a new file
+  and a deletion: overlayfs keeps no rename. Files of the upper layer sharing an inode come back
+  as hard links.
 - The agent reads the upper layer directly, never through the overlay, and never writes it while
   the overlay is mounted.
 - Streaming: the agent watches every upper directory outside directory host outputs with
@@ -316,6 +319,9 @@ Where the first implementation differs from V1–V12; the decisions above stand 
   synced once (`syncfs`, `F_FULLFSYNC`). The temp-file list is `<data dir>/pending-<tree id>`,
   one directory per line.
 - No streaming yet (V3, task 3.3): everything is copied back after the build.
+- The copy-back and pulls (change pull-files) share one client over the file system
+  (`replay.rs`): a copied-back entry replaces whatever the client has at its path, a pulled file
+  does not replace a local directory.
 - A deletion the client still has as its base is sent; one already gone is dropped. A
   conflicting file goes to the client as `<name>.acola-build-<12 hex>`. A reconcile, unlike a
   live copy-back, keeps local children an opaque directory hid.

@@ -19,7 +19,7 @@ setting and say so once.
 ### Requirement: Host outputs by pattern
 `outputs` in `.acola` SHALL list directories and file globs whose files stay on the build
 host between builds; `output_dirs` SHALL remain an alias. In the overlay mode matching files
-SHALL stay on the host without bind mounts, and only what `returns` names SHALL come back.
+SHALL stay on the host without bind mounts, and only what `pull_files` names SHALL come back.
 
 #### Scenario: Objects next to sources
 - **WHEN** an in-tree make build with `outputs = ["**/*.o"]` runs twice in the overlay

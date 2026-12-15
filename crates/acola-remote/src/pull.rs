@@ -5,24 +5,23 @@
 //! way. A manifest on the host says what came back, so a file the build removed is removed
 //! locally while the local copy is still the one that came back.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
 
 use acola_proto::{Kind, hex, unhex_bytes, wire_time};
 use acola_tools::PullRules;
 
-use crate::fs::{Attr, Done, Errno, Fs, Ino, ROOT, SetAttrs, UPLOAD_PIECE};
+use crate::fs::Attr;
 
-/// The host's copy of `rel`, a path in an in-tree output directory (native-protocol D23).
+/// The host's copy of `rel`, a path in an in-tree output directory: in the upper layer, in
+/// either mode (overlay-mode V12).
 fn host_dir(work: &Path, rel: &Path) -> PathBuf {
-    work.join("output").join(rel)
+    work.join(crate::overlay::UPPER).join(rel)
 }
 
 /// Where the tree's manifest is kept.
@@ -376,220 +375,6 @@ fn write_manifest(path: &Path, m: &Manifest) -> io::Result<()> {
     }
     f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     fs::rename(&tmp, path)
-}
-
-/// How long an answer from the client may take.
-const ANSWER: Duration = Duration::from_secs(600);
-/// How often a wait for an answer looks at the link.
-const POLL: Duration = Duration::from_secs(1);
-/// Directories a pull makes.
-const DIR_MODE: u32 = 0o755;
-
-/// [`Client`] over the session's file system: what it writes are results, as the build's
-/// writes through FUSE are.
-pub struct FsClient<'a> {
-    fs: &'a Fs,
-    /// Whether the link to the client is gone: then nothing waits for its answers.
-    stopped: &'a dyn Fn() -> bool,
-    /// Directories resolved, by path from the tree root.
-    dirs: HashMap<Vec<u8>, Ino>,
-    buf: Vec<u8>,
-}
-
-fn errno(e: Errno) -> io::Error {
-    io::Error::from_raw_os_error(e)
-}
-
-/// Where `rel` is: its parent directory, its name, and what is there now.
-struct Place<'r> {
-    parent: Ino,
-    name: &'r [u8],
-    now: Option<Attr>,
-}
-
-impl<'a> FsClient<'a> {
-    pub fn new(fs: &'a Fs, stopped: &'a dyn Fn() -> bool) -> FsClient<'a> {
-        FsClient {
-            fs,
-            stopped,
-            dirs: HashMap::new(),
-            buf: Vec::new(),
-        }
-    }
-
-    /// Runs an operation of the file system and waits for its answer, while the link lasts.
-    fn call<T: Send + 'static>(&self, f: impl FnOnce(Done<T>)) -> io::Result<T> {
-        let (tx, rx) = mpsc::channel();
-        f(Box::new(move |r| {
-            let _ = tx.send(r);
-        }));
-        let end = Instant::now() + ANSWER;
-        loop {
-            match rx.recv_timeout(POLL) {
-                Ok(r) => return r.map_err(errno),
-                Err(mpsc::RecvTimeoutError::Timeout)
-                    if Instant::now() < end && !(self.stopped)() => {}
-                Err(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "no answer from the client",
-                    ));
-                }
-            }
-        }
-    }
-
-    /// The directory `dir`; with `make`, made with the missing ones above it. None when it is
-    /// missing (without `make`) or not a directory.
-    fn dir(&mut self, dir: &[u8], make: bool) -> io::Result<Option<Ino>> {
-        if dir.is_empty() {
-            return Ok(Some(ROOT));
-        }
-        if let Some(&ino) = self.dirs.get(dir) {
-            return Ok(Some(ino));
-        }
-        let Some(p) = self.place(dir, make)? else {
-            return Ok(None);
-        };
-        let ino = match p.now {
-            Some(a) if a.kind == Kind::Dir => a.ino,
-            None if make => {
-                self.call(|done| self.fs.mkdir(p.parent, p.name, DIR_MODE, done))?
-                    .ino
-            }
-            _ => return Ok(None),
-        };
-        self.dirs.insert(dir.to_vec(), ino);
-        Ok(Some(ino))
-    }
-
-    /// Resolves `rel`; with `make`, missing directories above it are made. None when a
-    /// directory above it is missing (without `make`) or not a directory.
-    fn place<'r>(&mut self, rel: &'r [u8], make: bool) -> io::Result<Option<Place<'r>>> {
-        let (dir, name) = match rel.iter().rposition(|&b| b == b'/') {
-            Some(i) => (&rel[..i], &rel[i + 1..]),
-            None => (&rel[..0], rel),
-        };
-        let Some(parent) = self.dir(dir, make)? else {
-            return Ok(None);
-        };
-        let now = self.call(|done| self.fs.lookup(parent, name, done))?;
-        Ok(Some(Place { parent, name, now }))
-    }
-
-    /// Resolves `rel`, making the directories above it, and clears what is there unless it is
-    /// a file and `file`.
-    fn target<'r>(&mut self, rel: &'r [u8], file: bool) -> io::Result<Place<'r>> {
-        let mut p = self.place(rel, true)?.ok_or_else(|| errno(libc::ENOTDIR))?;
-        match &p.now {
-            Some(a) if a.kind == Kind::Dir => return Err(errno(libc::EISDIR)),
-            Some(a) if !(file && a.kind == Kind::File) => {
-                self.call(|done| self.fs.unlink(p.parent, p.name, false, done))?;
-                p.now = None;
-            }
-            _ => {}
-        }
-        Ok(p)
-    }
-}
-
-impl Client for FsClient<'_> {
-    fn stat(&mut self, rel: &[u8]) -> io::Result<Option<Attr>> {
-        Ok(self.place(rel, false)?.and_then(|p| p.now))
-    }
-
-    fn link_target(&mut self, rel: &[u8]) -> io::Result<Vec<u8>> {
-        let a = self.stat(rel)?.ok_or_else(|| errno(libc::ENOENT))?;
-        self.fs.readlink(a.ino).map_err(errno)
-    }
-
-    /// Writes through a handle of its own, opened truncated: the upload waits for its
-    /// release, and none of the old content is copied. Where the kernel opens files itself,
-    /// CREATE answers no handle (fuse-no-open N2), so a new file is opened after it too.
-    fn put_file(&mut self, rel: &[u8], host: &Path, mode: u32, mtime: i64) -> io::Result<()> {
-        let f = fs::File::open(host)?;
-        let p = self.target(rel, true)?;
-        let ino = match &p.now {
-            Some(a) => a.ino,
-            None => {
-                let (a, fh) = self.call(|done| self.fs.create(p.parent, p.name, mode, done))?;
-                self.fs.release(fh);
-                a.ino
-            }
-        };
-        let fh = self
-            .call(|done| self.fs.open(ino, true, true, false, done))?
-            .fh;
-        let mut buf = std::mem::take(&mut self.buf);
-        buf.resize(UPLOAD_PIECE, 0);
-        let written = self.write_from(&f, fh, &mut buf).and_then(|()| {
-            let set = SetAttrs {
-                mode: Some(mode),
-                mtime: Some(mtime),
-                ..SetAttrs::default()
-            };
-            self.call(|done| self.fs.setattr(ino, set, done)).map(drop)
-        });
-        self.fs.release(fh);
-        self.buf = buf;
-        written
-    }
-
-    fn put_symlink(&mut self, rel: &[u8], target: &[u8]) -> io::Result<()> {
-        let p = self.target(rel, false)?;
-        self.call(|done| self.fs.symlink(p.parent, p.name, target, done))
-            .map(drop)
-    }
-
-    fn remove(&mut self, rel: &[u8]) -> io::Result<()> {
-        match self.place(rel, false)? {
-            Some(p) if p.now.is_some() => {
-                self.call(|done| self.fs.unlink(p.parent, p.name, false, done))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn remove_dir_if_empty(&mut self, rel: &[u8]) -> io::Result<bool> {
-        let Some(p) = self.place(rel, false)? else {
-            return Ok(false);
-        };
-        if p.now.is_none_or(|a| a.kind != Kind::Dir) {
-            return Ok(false);
-        }
-        match self.call(|done| self.fs.unlink(p.parent, p.name, true, done)) {
-            Ok(()) => {
-                self.dirs.remove(rel);
-                Ok(true)
-            }
-            Err(e) if e.raw_os_error() == Some(libc::ENOTEMPTY) => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
-}
-
-impl FsClient<'_> {
-    /// Writes all of `f` to the handle `fh` through `buf`.
-    fn write_from(&self, f: &fs::File, fh: u64, buf: &mut [u8]) -> io::Result<()> {
-        let mut off = 0u64;
-        loop {
-            let n = match f.read_at(buf, off) {
-                Ok(0) => return Ok(()),
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            };
-            let mut done = 0;
-            while done < n {
-                let at = off + done as u64;
-                match self.fs.write(fh, at, &buf[done..n]).map_err(errno)? {
-                    0 => return Err(io::ErrorKind::WriteZero.into()),
-                    w => done += w as usize,
-                }
-            }
-            off += n as u64;
-        }
-    }
 }
 
 #[cfg(test)]
