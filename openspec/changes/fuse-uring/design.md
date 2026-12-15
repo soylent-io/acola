@@ -27,12 +27,11 @@
   default, so a session has as many rings as `/dev/fuse` readers (`fuse_queues`), and reads the
   count back for `--stats`.
 
-### U2. Opt in per host
+### U2. Always where offered
 
-- `fuse_uring = true` in a host's entry: off by default until task 1.3's measurement. It is a
-  host's property, like `fuse_queues`, so `.acola` does not take it.
-- The client sends it in LocalHello's tagged field 5; absent means off, so an older client never
-  turns it on.
+- The agent asks for rings in every session; no setting. First a host setting `fuse_uring`,
+  off by default until task 1.3's measurement; dropped by the maintainer on 2026-12-15 after it
+  (no wall-time change, a third of the time to reply).
 - Where the kernel offers no rings, the session runs over `/dev/fuse` and `--stats` gives no
   rings, so a build never fails for it.
 
@@ -73,7 +72,7 @@ Read 2026-12-15 (`src/uring/`, the io_uring parts of `session.rs`, `reply.rs`, `
 
 ## Verification
 
-- Unit tests: the setting's parse, the HELLO tag, the stats line with rings.
+- Unit tests: the stats line with rings.
 - The smoke suite on a Linux build host with `enable_uring` on, with 1 and 2 rings, and with
-  `fuse_uring` off: same results.
+  it off: same results.
 - Task 1.3 measures the corpus through the benchmark session.

@@ -81,9 +81,8 @@ struct Shared {
     run: Mutex<Option<RunCmd>>,
     /// The process group to signal, once the build runs, and the signal waiting for it.
     signal: Mutex<(Option<u32>, Option<i32>)>,
-    /// Readers of `/dev/fuse` and FUSE over io_uring where the kernel offers it, from HELLO's
-    /// `fuse_queues` and `fuse_uring`.
-    fuse_opts: OnceLock<(usize, bool)>,
+    /// Readers of `/dev/fuse`, from HELLO's `fuse_queues`.
+    fuse_queues: OnceLock<usize>,
     bye: AtomicBool,
     cv: Condvar,
     lock: Mutex<()>,
@@ -185,8 +184,7 @@ fn frame(h: &Handle, s: &Shared, opts: &Options, ty: u8, body: &[u8]) -> Result<
             );
             let _ = s.fs.set(fs);
             let cpus = thread::available_parallelism().map_or(1, |n| n.get());
-            let queues = fuse_queues(hello.fuse_queues, cpus);
-            let _ = s.fuse_opts.set((queues, hello.fuse_uring == Some(true)));
+            let _ = s.fuse_queues.set(fuse_queues(hello.fuse_queues, cpus));
             let _ = s.work.set(work);
             let _ = s.tree.set(tree);
             h.send(Job::message(&RemoteMsg::Hello(RemoteHello {
@@ -288,12 +286,13 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let fuse_skipped = fuse_fs.skipped.clone();
     let fuse_meter = fuse_fs.meter.clone();
     let no_open = fuse_fs.no_open.clone();
-    let (queues, uring) = s.fuse_opts.get().copied().unwrap_or((1, false));
+    let queues = s.fuse_queues.get().copied().unwrap_or(1);
     let mut config = fuser::Config::default();
     config.n_threads = Some(queues);
     config.clone_fd = queues > 1;
-    // One ring per reader; fuser falls back to `/dev/fuse` where the kernel offers no rings.
-    config.io_uring = uring;
+    // FUSE over io_uring wherever the kernel offers it, one ring per reader; fuser falls back to
+    // `/dev/fuse` elsewhere (change fuse-uring).
+    config.io_uring = true;
     let session = fuser::Session::from_fd(
         fuse_fs,
         build.fuse.try_clone()?,
@@ -591,7 +590,6 @@ mod tests {
             decodes: Some(acola_proto::hello::Codes::of(&[0x01]).0),
             store_size: None,
             fuse_queues: None,
-            fuse_uring: None,
         })));
         h.close();
         let e = agent.join().unwrap().unwrap_err().to_string();

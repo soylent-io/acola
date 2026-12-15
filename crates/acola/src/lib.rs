@@ -457,7 +457,6 @@ fn run_build(
         log_waits,
         store_size,
         fuse_queues,
-        fuse_uring: host_config.fuse_uring,
     };
     let outcome = session::run(
         params,

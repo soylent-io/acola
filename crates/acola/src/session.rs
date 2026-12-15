@@ -69,8 +69,6 @@ pub struct Params {
     pub store_size: Option<u64>,
     /// Readers of `/dev/fuse`, from the host's `fuse_queues` setting; none: the agent's default.
     pub fuse_queues: Option<u32>,
-    /// FUSE over io_uring, from the host's `fuse_uring` setting; none: off.
-    pub fuse_uring: Option<bool>,
 }
 
 /// How the build ended.
@@ -577,7 +575,6 @@ fn run_with(
         decodes: acola_proto::hello::decodes::<RemoteMsg>(),
         store_size: p.store_size,
         fuse_queues: p.fuse_queues,
-        fuse_uring: p.fuse_uring,
     }));
     let cwd = push_path(&p.tree, &*served, &p.cwd)?;
     let argv: Vec<&[u8]> = p.argv.iter().map(|a| a.as_bytes()).collect();
@@ -993,10 +990,9 @@ mod tests {
         link: Link,
         client: std::thread::JoinHandle<Outcome>,
         root: NodeRef,
-        /// HELLO's store size, FUSE queues and io_uring.
+        /// HELLO's store size and FUSE queues.
         store_size: Option<u64>,
         fuse_queues: Option<u32>,
-        fuse_uring: Option<bool>,
         /// The pushed listings: each directory and its entries' nodes.
         dirs: Vec<(NodeRef, Vec<NodeRef>)>,
         run_body: Vec<u8>,
@@ -1108,7 +1104,6 @@ mod tests {
             log_waits: false,
             store_size: None,
             fuse_queues: None,
-            fuse_uring: None,
         }
     }
 
@@ -1174,7 +1169,6 @@ mod tests {
             root: hello.root,
             store_size: hello.store_size,
             fuse_queues: hello.fuse_queues,
-            fuse_uring: hello.fuse_uring,
             h,
             rx,
             link,
@@ -1194,7 +1188,6 @@ mod tests {
                 log_waits: true,
                 store_size: Some(1 << 30),
                 fuse_queues: Some(0),
-                fuse_uring: Some(true),
                 ..params(t.path(), false)
             },
             Box::new(stdout.clone()),
@@ -1204,8 +1197,8 @@ mod tests {
         let (rx, dirs) = (&a.rx, &a.dirs);
         let send = |m: RemoteMsg<'_>| a.send(m);
         assert_eq!(
-            (dirs[0].0, a.store_size, a.fuse_queues, a.fuse_uring),
-            (a.root, Some(1 << 30), Some(0), Some(true))
+            (dirs[0].0, a.store_size, a.fuse_queues),
+            (a.root, Some(1 << 30), Some(0))
         );
         let sub = dirs[0].1[0];
         let LocalMsg::Run(r) = decode("RUN", &a.run_body) else {

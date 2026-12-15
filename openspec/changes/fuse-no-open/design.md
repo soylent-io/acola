@@ -88,5 +88,5 @@
 
 - acola-remote unit tests run the file system in both modes.
 - On a Linux build host: `cp` onto an existing file, D13's appends and concurrent appenders,
-  an unlinked open file, and the smoke suite with `fuse_uring` off and on.
+  an unlinked open file, and the smoke suite with io_uring on and off (`enable_uring`).
 - Task 1.5 measures the corpus through the benchmark session.
