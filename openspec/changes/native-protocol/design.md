@@ -1522,6 +1522,15 @@ has is a fast path behind this layer, never something the protocol depends on.
   overlayfs becomes an opt-in fast path only if it wins there.
   Change overlay-mode plans that opt-in mode (host outputs by pattern, copy-back, recovery after
   interrupts and power loss); its task 6.2 is task 9.5.
+  Measured 2026-12-15 over a LAN link, builder with 32 jobs, no failures in 12 runs, no fallback:
+  | build, in-tree | staging | overlay mode |
+  |---|---|---|
+  | Rust workspace, `target` kept, cold | 26.7–26.8 s, 0 B back | 26.8–26.9 s, 0 B back |
+  | the same, warm (no change) | 0.1–0.2 s | 0.1 s |
+  | Linux `defconfig`, `*.o` and dot files kept | 113.0 s, 1.45 GB back, 540k FUSE requests | 110.9–111.2 s, 602 MB back, 58k FUSE requests |
+  With `target` kept on the host either way, the Rust workspace gains nothing. On the kernel the
+  mode is 1.7 % faster, sends 59 % fewer bytes back and has no FUSE writes; the file globs, which
+  staging can't keep, make the difference.
 
 ### D24. Tree identity
 
