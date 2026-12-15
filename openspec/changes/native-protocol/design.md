@@ -251,6 +251,12 @@ background and in predicted order (D12).
 - `--stats` names the lane mechanism that ran (`streamlocal`, `stub`, `tcp`, or none) and,
   after a fallback, why; so will `acola --explain`. The design of lanes over ssh is change
   ssh-lanes.
+- Rate of ssh lanes [v] (change ssh-lanes task 1.7, 2026-12-15, 3 runs each, every `--lanes 4`
+  run over streamlocal): a 1 GiB upload over the LAN takes 5.0 s with one lane and 4.9 s with 4;
+  200 MiB over the WAN, degraded (rtt 113–372 ms), 29–53 s against 43–53 s, too unsteady to
+  compare. A cold push of 400 files of 250 KB over the WAN takes 30 s with one lane (52 s in a
+  first run) and 22–23 s with 4, every file pushed; over the LAN the build (1.3 s either way)
+  ends before the push, which reaches about 310 files with 4 lanes and 100 with one.
 - Channels on one master share its TCP flow, its congestion window and the cipher process of ssh
   and of sshd, so ssh lanes lift only the per-channel window limit below. Separate TCP flows are
   the `tcp` transport's job (task 8.2).
