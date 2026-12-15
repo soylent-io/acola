@@ -143,8 +143,8 @@ All rows again at de51453, cold after `acola --forget` (buildkernel reuses kerne
 tree), with `push_files` presets: `**/Kconfig*` for Linux. For FreeBSD the presets are the
 patterns the hints above named: `contrib/bmake/**`, `contrib/llvm-project/llvm/include/**`,
 `…/llvm/lib/Transforms/**`, `…/llvm/lib/CodeGen/**`, `**/X86*`, `**/module*`, `sys/sys/**`,
-`**/net*` and `**/*.mk`. Totals are in BENCHMARKS.md's WAN acola push-hints column. Serial
-wait and hints in seconds:
+`**/net*` and `**/*.mk`. BENCHMARKS.md's WAN acola push-uncapped column takes the rows without
+`push_files` from this run. Serial wait and hints in seconds:
 
 | Row | total | serial wait | chained data waits | top hints (s saved, MB pushed) |
 |---|---:|---:|---|---|
@@ -312,8 +312,8 @@ column. The rows without `push_files` pushed listings only.
 
 Every corpus row over the WAN with `push_files = "**/*"`, client and agent 3f2e4cc, `--stats`
 on, each row cold (buildkernel reuses kernel-toolchain's tree). The agent's store was the
-default 4 GiB, so pushes could take up to 2 GiB. Totals are in BENCHMARKS.md's WAN acola push-all
-column. Pushed is what the client sent; read is how many pushed files the build read, and reads
+default 4 GiB, so pushes could take up to 2 GiB. BENCHMARKS.md's WAN acola push-all column now
+shows the store-size runs below. Pushed is what the client sent; read is how many pushed files the build read, and reads
 on demand are what it still asked for over the link:
 
 | Row | total | pushed | MB | dropped | read | never read | reads on demand | serial wait |
@@ -359,7 +359,7 @@ Every corpus row as in push everything, with client and agent 3845882: pushes ma
 whole store, and a full store evicts unread pushed files first. Each row ran next to the same
 row with 3f2e4cc, the order alternating from row to row (buildkernel stays with its
 kernel-toolchain). The store was the default 4 GiB. Totals are in BENCHMARKS.md's WAN acola
-store-size column; the 3f2e4cc column below is its pair from the same night:
+push-all column; the 3f2e4cc column below is its pair from the same night:
 
 | Row | 3f2e4cc | total | pushed | MB | dropped | read | never read | evicted | reads on demand | serial wait |
 |---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|
