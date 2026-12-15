@@ -40,7 +40,30 @@
 
 - Each ring reserves an entry buffer of `max_write` (1 MiB) per queue entry: possible CPUs ×
   depth 8 entries, reserved with `MAP_NORESERVE` and resident only as replies touch it. The
-  development host has 64 possible CPUs: up to 512 MiB per ring, resident as used.
+  development host has 64 possible CPUs: 512 MiB reserved, resident as used.
+
+### U4. Review of the fork (task 1.2)
+
+Read 2026-12-15 (`src/uring/`, the io_uring parts of `session.rs`, `reply.rs`, `request.rs`,
+`mount_options.rs` at 842615a). No unsound `unsafe` and no path that corrupts data was found:
+- Sound: entry memory is unmapped only once the kernel holds no entry, and a late reply holds
+  the ring alive; the kernel writes an entry only inside its ring thread's `io_uring_enter`
+  (`SINGLE_ISSUER`, `DEFER_TASKRUN`); a reply from another thread is handed to the ring thread,
+  one writer at a time; the commit id is the request's `unique`, so a stale or second reply is
+  dropped; requests are rebuilt as `in.len` − 40 − payload for the op header; replies too large
+  for an entry fail with EINVAL, never overflow; setup failures before the INIT reply fall back
+  to `/dev/fuse`; FORGET and INTERRUPT have their own `/dev/fuse` reader.
+- Hangs on rare paths: a REGISTER the kernel rejects after the INIT reply leaves the mount's
+  requests waiting; the agent already handles a FUSE session that ends during the build by
+  closing its descriptor, which aborts the connection, and killing the build (`agent.rs`).
+  A commit that fails to submit (EBUSY with a full queue) loses that entry and its request.
+- What acola relies on: each CPU's queue has 8 entries (`io_uring_queue_depth`), and a request
+  beyond them waits in the kernel on that queue. acola's deferred replies wait on the network
+  or the copy thread, never on a later FUSE request, so this throttles and cannot deadlock.
+  With `max_write` at 1 MiB, resident entry memory is at most online CPUs × 8 MiB. `forget`
+  may run beside other handlers even with one queue; `Fs` takes its lock for each.
+- To raise with the fork: the hang after a rejected REGISTER, the lost entry on a failed
+  commit, and two stale doc comments (notify replies, the ring count).
 
 ## Risks / Trade-offs
 
