@@ -1,5 +1,26 @@
 # FUSE requests: what reaches the agent per build
 
+## Native-protocol group 9 at a glance
+
+As of 2026-12-15; the measurements are in the sections below, the reasoning in native-protocol
+design.md D10 and D28.
+
+| Name | Subject | Status | Summary |
+|---|---|---|---|
+| 9.1 | FUSE dispatch on a 2-CPU build host; cloned `/dev/fuse` queues behind a setting | done | curl `make -j2`: 149k requests, ~1.9k/s, the agent under 1 s of CPU; 1 queue 78.9 s, 2 queues 77.2 s, within the spread; `fuse_queues` added, default 1 |
+| 9.2 | Passthrough for fetched and staged files, `splice`, FUSE over io_uring | open | io_uring: time to reply 31 → 10 s on `defconfig`, wall unchanged, compiled out until a `fuser` release has it (fuse-uring); passthrough needs `CAP_SYS_ADMIN` and open replies, which fuse-no-open removes; `fuser` 0.19 has no `splice` |
+| 9.3 | Lanes: `--lanes 4` over ssh and `tcp` | not started | — |
+| 9.4 | QUIC decision (D16) | not started | — |
+| 9.5 | overlayfs against staging (D23) | not started | — |
+| 9.6 | FUSE requests and handler time per opcode for each corpus project, cold and warm | done | open, flush and release of present files: 97–100% of requests on the C, C++ and kernel builds; led to FLUSH off and fuse-no-open |
+| 9.7 | seccomp interception of `openat` and `statx` | done, not prototyped | no lookups or attributes left to save; seccomp would send every `openat` to the agent |
+| 9.8 | `LD_PRELOAD` fast path | deferred | gain capped at ~3–5%; fuse-no-open took it without a preload library: `defconfig` −5.4%, `allmodconfig` −6.6% wall, Linux 4–5% over Local |
+| 9.9 | Dispatch saturation and NUMA placement on a many-core host | done | one queue does not saturate (115k requests/s, the agent at 43% of a CPU); more queues were slower on the agent's state lock; default 1; one NUMA node, placement not measurable |
+| 9.10 | fanotify pre-content events on tmpfs (root) | deferred | with 9.8 |
+| 9.11 | acola's own kernel file system (root) | deferred | with 9.8 |
+
+## Requests per build
+
 FUSE requests that reached the agent per corpus build over the LAN, from `--stats` (native-protocol
 task 9.6, fuse-dispatch task 1.3): commit 8b7da0d as client and agent, one `/dev/fuse` queue,
 2026-12-14. Each row ran cold after `acola --forget`, then warm straight after (`buildkernel`
