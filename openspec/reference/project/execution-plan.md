@@ -76,6 +76,7 @@ specs are read, not documents. So the order lives here, in `openspec/reference/`
 | S15 | Cluster mode | cluster-mode 1.1–4.2 | S14 | the smoke suite through the coordinator, on two servers on one Linux build host | 4.2 | — |
 | S16 | Container hosts: Docker, Podman and Kubernetes builders on demand | container-hosts 1.1–4.2 | S5; 4.1 also S12's E1 | the smoke suite through each launcher (4.2) | — | a cluster and namespace for group 3, and whether its pods can get `/dev/fuse` |
 | S17 | Windows client | windows-client 1.1–4.2 | S5; 4.1 also S13 | the smoke suite from Windows 11 | 3.1's corpus comparison, and 4.1 for persistent mode | a Windows 11 machine; until then the step waits, and blocks nothing |
+| S18 | Build at the client's path (`same_path`, on by default on Linux hosts) | same-path 1.1–5.3 | S5 | the smoke suite with the default (4.1); a SwiftPM package's resource bundles load in `swift test --skip-build` on a Mac client after a cross build (4.2) | — | — |
 | X | Checks across modes, and the README | project-requirements 1.1–2.1 | at the gates below | below | 1.4 (older profile) | — |
 
 Critical path: S1 → S2 → S3 → S5 → S6 → S7 → S13 → S14 → S15. S4 runs beside S3.
@@ -87,6 +88,9 @@ Critical path: S1 → S2 → S3 → S5 → S6 → S7 → S13 → S14 → S15. S4
 - After S5: S6 and S7 are the ssh path and go first. S8 and S9's measurements (9.1, 9.2) need
   only S5, so they run beside S6 and S7 when there is room, or when the ssh path waits.
 - S10's task 10.1 (`acola --install`) can be done any time after S5.
+- S18 (same path) needs only S5 and runs beside the others when there is room; it touches the
+  namespace script that overlay-mode (S9's 9.5) also changes, so the second of the two to land
+  orders the script (same-path design.md P5).
 - S11 (tools) and S12 (environments) need only S5 and run beside S6 and S7, after the ssh path's
   current step; S12's targets (4.1) come before S11's task 3.4, and its image provider (2.2)
   before S11's group 4.

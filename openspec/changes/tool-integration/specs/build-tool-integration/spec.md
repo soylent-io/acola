@@ -189,9 +189,8 @@ encrypted store cannot be set up, acola SHALL say so and use `output_store_fallb
 - **THEN** nothing of its output root remains on the host
 
 ### Requirement: Local paths in compilation databases
-A `compile_commands.json` that comes back SHALL name files by their local paths. On Linux hosts,
-`same_path = true` SHALL run the build with the tree at the same absolute path as on the local
-machine.
+A `compile_commands.json` that comes back SHALL name files by their local paths. On Linux hosts
+the build runs at the local machine's path by default (change same-path).
 
 #### Scenario: clangd after a remote CMake build
 - **WHEN** a CMake project configured with `CMAKE_EXPORT_COMPILE_COMMANDS=ON` builds through

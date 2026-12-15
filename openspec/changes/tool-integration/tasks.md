@@ -18,7 +18,7 @@ to a Linux build host (`openspec/config.yaml` maps these kinds to what is availa
 - [ ] 2.1 Presets (design.md T3) and `.acola` overrides; verify the "Cargo target directory" scenario and that each example's artifacts, and only those, come back
   - The model exists in `crates/acola-tools` (detection, rules, `.acola`, unit tests); not wired into the binary
 - [ ] 2.2 The output root and `ACOLA_OUTPUT` (T4), in-tree output directories from presets and `output_dirs`, push rules (pull rules: change pull-files), `--clean-output`, and the output stores of T10; verify the "Out-of-tree output kept" and "Encrypted output at rest" scenarios
-- [ ] 2.3 Paths (T5): `compile_commands.json` rewriting, and `same_path` on Linux if task 1.2 worked; verify the "clangd after a remote CMake build" scenario
+- [ ] 2.3 Paths (T5): `compile_commands.json` rewriting for builds at the host path (`same_path` itself: change same-path); verify the "clangd after a remote CMake build" scenario
 
 - [ ] 2.4 Presets for Meson, Zig, SwiftPM, sbt and Mix (T3), with an example each and toolchains from a build environment (build-environments E4); time the second corpus set (native-protocol design.md D27) locally on an older Intel Mac client and pin it; verify each example's artifacts, and only those, come back from the build host
 - [ ] 2.5 On a many-core RHEL CoreOS 9 build host, without root: the type of the file system holding the user's home and whether it offers fscrypt; on a host whose file system has `encrypt` on (an ext4 host once root runs `tune2fs -O encrypt`), the cost of encrypted against plain output directories on a Cargo build of `docs/examples/cargo` (counter: wall time); record both in design.md T10 with [v]

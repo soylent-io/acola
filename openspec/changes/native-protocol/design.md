@@ -1469,7 +1469,7 @@ has is a fast path behind this layer, never something the protocol depends on.
 |---|---|---|---|
 | FUSE | kernel FUSE, mounted in a user namespace (4.18+) | `fusefs`, `vfs.usermount=1` and access to `/dev/fuse` [?] task 11.3 | macFUSE with its FSKit backend (no kernel extension) or FUSE-T [?] task 11.3 |
 | Tree visible to | the build only (mount namespace) | the build's user (no `allow_other`) | the build's user (no `allow_other`) |
-| Mount path | `~/.acola/work/<tree id>/src` (D24) | same | same |
+| Mount path | `~/.acola/work/<tree id>/src` (D24); the build sees it at the client's path (change same-path) | `~/.acola/work/<tree id>/src` | same |
 | Output directories | bind mounts in the namespace | served by acola's file system from the host's disk | as FreeBSD |
 | Ending every process | PID namespace | `procctl(PROC_REAP_ACQUIRE)`, then `PROC_REAP_KILL` | process group, and descendants tracked from the agent [?] task 11.3 |
 | Fast paths | passthrough, FUSE over io_uring, cloned queues (D10, group 9) | none yet | none yet |
@@ -1536,8 +1536,12 @@ has is a fast path behind this layer, never something the protocol depends on.
   gets a new id. A root with an unknown file id whose path matches a registry entry whose own root
   is gone takes that entry over (a move across volumes, a restore).
 - On the host, `~/.acola/work/<tree id>/` holds what the tree keeps between sessions: the mount
-  point `src`, output directories, the metadata cache (D11) and the kept outputs (D25). The mount
+    point `src`, output directories, the metadata cache (D11) and the kept outputs (D25). The mount
   path is the same in every session, so absolute paths in outputs and in tools' caches stay valid.
+- Change same-path makes the build see the tree at the client's own path by default on Linux
+  hosts (`same_path`), bind-mounted from `src` in the build's namespace. Host state stays keyed by
+  tree id; the fixed host path above remains with `same_path = false` and where the host cannot do
+  it.
 - Host state of a tree unused for 30 days (default) is removed when the agent starts;
   `acola --forget [HOST]` removes it at once.
 - The registry is the file `trees` in the client's data directory (`~/Library/Application

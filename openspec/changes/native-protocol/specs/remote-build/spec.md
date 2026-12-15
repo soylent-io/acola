@@ -83,7 +83,8 @@ tree's `pull_files` name SHALL come back.
 
 ### Requirement: Tree identity
 acola SHALL identify a tree by an id kept on the local machine, not by its path, and SHALL mount
-it at the same path on the build host in every session. A tree moved within its volume SHALL keep
+it at the same path on the build host in every session; where the build sees the client's path
+(change same-path), only with `same_path = false`. A tree moved within its volume SHALL keep
 its id, and two different trees SHALL NOT share state on a host, even at the same path.
 
 #### Scenario: Moved tree

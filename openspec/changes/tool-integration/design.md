@@ -195,6 +195,8 @@ text. The setting `output_store` per host or tree picks the store:
   editors and clangd find the files. SARIF reports (T9) and JUnit XML, lcov and Cobertura test
   reports (T11) get the same rewrite. No other file is rewritten: rewriting bytes of arbitrary
   outputs would change them.
+- Change same-path designs `same_path` in full (on by default, the read-only view, refused paths,
+  fallback, path changes) and is its task 2.3 for the setting; the first sketch follows.
 - On Linux hosts, `same_path = true` mounts the tree at the local machine's path: the agent builds
   a private root of bind mounts of the host's top-level directories, adds the local path's missing
   parents on a tmpfs, and pivots into it, all inside the build's user and mount namespaces.
