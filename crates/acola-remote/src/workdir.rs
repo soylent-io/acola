@@ -97,6 +97,11 @@ enum Step {
 
 /// `<dir>/lock`, made if missing, never through a symlink.
 pub(crate) fn open_lock(dir: &Path) -> io::Result<File> {
+    open_lock_at(&dir.join(LOCK))
+}
+
+/// Opens the lock file `path`, made if missing.
+pub(crate) fn open_lock_at(path: &Path) -> io::Result<File> {
     fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -104,7 +109,7 @@ pub(crate) fn open_lock(dir: &Path) -> io::Result<File> {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(dir.join(LOCK))
+        .open(path)
 }
 
 /// `path` names `file` now; false if it names nothing.

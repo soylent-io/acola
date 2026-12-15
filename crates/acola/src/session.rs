@@ -339,6 +339,9 @@ struct Shared {
     output: Bounded<(Stream, Vec<u8>)>,
     /// The build's results, for the applier thread, in the order they arrived.
     apply: Bounded<Work>,
+    /// Results after this journal operation need no sync: the build ran without the overlay it
+    /// asked for (PLAIN, overlay-mode V5).
+    plain_after: Arc<AtomicU64>,
 }
 
 /// A result for the applier thread.
@@ -527,6 +530,7 @@ fn run_with(
         read_only: p.read_only,
         output: Bounded::new(OUTPUT_QUEUE),
         apply: Bounded::new(APPLY_QUEUE),
+        plain_after: Arc::new(AtomicU64::new(u64::MAX)),
     });
     // Ends when the queue is closed and drained; `written` disconnects then.
     let (done, written) = channel::<()>();
@@ -595,7 +599,7 @@ fn run_with(
     let durable = p.temp_log.is_some();
     let applier = Applier::new(p.tree.clone())
         .keep_setid(p.keep_setid)
-        .durable(p.temp_log.take());
+        .durable(p.temp_log.take(), shared.plain_after.clone());
     let (s, o) = (shared.clone(), out.clone());
     let stop_applying = applier.stopper();
     // Ends when the queue is closed and applied; `applied` disconnects then.
@@ -926,6 +930,7 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
                 lock(&s.state).lane_offer = Some((socket.to_string(), *token));
             }
         }
+        RemoteMsg::Plain(p) => s.plain_after.store(p.after, Ordering::Relaxed),
         RemoteMsg::Exit(e) => {
             let mut g = lock(&s.state);
             let stats = e

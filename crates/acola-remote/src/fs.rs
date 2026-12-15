@@ -781,6 +781,11 @@ impl Fs {
         self.lock().no_open
     }
 
+    /// The last journal operation sent so far.
+    pub fn journal_seq(&self) -> u64 {
+        self.lock().seq
+    }
+
     /// Where to send the files whose attributes and pages the kernel is to drop (N5).
     pub fn set_inval(&self, tx: std::sync::mpsc::Sender<Ino>) {
         self.lock().inval = Some(tx);

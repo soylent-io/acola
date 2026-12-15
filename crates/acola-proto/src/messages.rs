@@ -494,6 +494,11 @@ protocol! {
             offset: u64,
             bytes: &'a [u8],
         }
+        /// The build runs without the overlay it asked for (overlay-mode V1, V5): results after
+        /// journal operation `after` need not be synced before they are confirmed.
+        Plain {
+            after: u64,
+        }
         /// The build's end; sent after the last IO frame (D21).
         Exit<'a> {
             /// Exit code, if the build exited.
@@ -542,6 +547,7 @@ protocol! {
         0x05 BYE Bye(Bye) [U0] required;
         0x07 AUTH Auth(RemoteAuth) [U0] required;
         0x08 EXIT Exit(Exit<'a>) [U0] required;
+        0x09 PLAIN Plain(Plain) [U0] optional;
         0x10 IO Io(Io<'a>) [U1] required;
         0x11 GETDIR GetDir(GetDir<'a>) [U1] required;
         0x12 LOOKUP Lookup(Lookup<'a>) [U1] required;

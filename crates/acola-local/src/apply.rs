@@ -20,7 +20,7 @@ use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use acola_proto::{
     Applied, AppliedOutput, ApplyError, HashAnswer, Kind, LocalMsg, NodeRef, RemoteMsg,
@@ -340,10 +340,7 @@ pub struct Applier {
     stopped: Arc<AtomicBool>,
     /// Setuid and setgid in the build's modes are applied (`--keep-setid`).
     keep_setid: bool,
-    /// Durable applies (overlay-mode V5): each file synced before its rename, its directory
-    /// recorded in the log before a temporary file is made there (the set: those noted), the
-    /// volume flushed at the end.
-    durable: Option<std::sync::Mutex<(crate::templog::TempLog, HashSet<NodeRef>)>>,
+    durable: Option<Durable>,
     /// Directories given a mode without the owner's read, write or search permission: they keep
     /// all three until [`Applier::finish`], so files still on the way can be placed in them. The mode and
     /// the operation that set it.
@@ -357,6 +354,16 @@ pub struct Applier {
     /// Called after a read-only file was made writable, before it is opened to be rewritten.
     #[cfg(test)]
     pub(crate) on_writable: Option<Box<dyn Fn() + Send>>,
+}
+
+/// Durable applies (overlay-mode V5): each file synced before its rename, its directory recorded
+/// in the log before a temporary file is made there (the set: those noted), the volume flushed at
+/// the end once a file was synced.
+struct Durable {
+    log: std::sync::Mutex<(crate::templog::TempLog, HashSet<NodeRef>)>,
+    /// Files of later journal operations need no sync: the build ran without the overlay (PLAIN).
+    plain_after: Arc<AtomicU64>,
+    synced: AtomicBool,
 }
 
 impl Applier {
@@ -399,18 +406,38 @@ impl Applier {
         self
     }
 
-    /// Makes applies durable when given a log, recording temporary files' directories in it.
+    /// Makes applies durable when given a log, recording temporary files' directories in it;
+    /// files of journal operations after `plain_after` are not synced.
     #[must_use]
-    pub fn durable(mut self, log: Option<crate::templog::TempLog>) -> Applier {
-        self.durable = log.map(|l| std::sync::Mutex::new((l, HashSet::new())));
+    pub fn durable(
+        mut self,
+        log: Option<crate::templog::TempLog>,
+        plain_after: Arc<AtomicU64>,
+    ) -> Applier {
+        self.durable = log.map(|l| Durable {
+            log: std::sync::Mutex::new((l, HashSet::new())),
+            plain_after,
+            synced: AtomicBool::new(false),
+        });
         self
     }
 
-    /// Syncs `f` before it is renamed into place, when applies are durable.
-    fn sync(&self, f: &File) -> io::Result<()> {
-        match self.durable {
-            Some(_) => platform::sync_file(f.as_fd()),
-            None => Ok(()),
+    /// Whether a file was synced.
+    pub(crate) fn synced(&self) -> bool {
+        self.durable
+            .as_ref()
+            .is_some_and(|d| d.synced.load(Ordering::Relaxed))
+    }
+
+    /// Syncs `f`, of journal operation `seq`, before it is renamed into place, when that
+    /// result is to be durable.
+    fn sync(&self, f: &File, seq: u64) -> io::Result<()> {
+        match &self.durable {
+            Some(d) if seq <= d.plain_after.load(Ordering::Relaxed) => {
+                d.synced.store(true, Ordering::Relaxed);
+                platform::sync_file(f.as_fd())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -558,7 +585,7 @@ impl Applier {
         // Removing a temporary file needs its directory's write permission.
         self.discard_all();
         self.release_modes();
-        if self.durable.is_some()
+        if self.synced()
             && let Err(e) = platform::sync_volume(self.tree.root_fd())
         {
             self.failures.push(Failure {
@@ -689,8 +716,8 @@ impl Applier {
     /// A temporary file in directory `parent`.
     fn temp(&self, parent: NodeRef, content: u64) -> io::Result<Upload> {
         let dir = self.tree.dir_fd(parent)?;
-        if let Some(log) = &self.durable {
-            let mut g = log.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = &self.durable {
+            let mut g = d.log.lock().unwrap_or_else(|e| e.into_inner());
             let (log, noted) = &mut *g;
             if !noted.contains(&parent) {
                 log.note(&self.tree.path_bytes(parent)?)?;
@@ -1592,7 +1619,7 @@ impl Applier {
             drop(f.set_permissions(Permissions::from_mode(back)));
         })?;
         set_attrs(&f, p.truncate, Some(mode), p.atime, p.mtime)
-            .and_then(|()| self.sync(&f))
+            .and_then(|()| self.sync(&f, p.seq))
             .inspect_err(|_| drop(f.set_permissions(Permissions::from_mode(mode))))
             .at(path)?;
         platform::fstat(f.as_fd()).at(path)
@@ -1637,7 +1664,7 @@ impl Applier {
         let f = &up.file;
         let mode = p.mode.map(|m| self.allowed(m, Kind::File));
         set_attrs(f, p.truncate, mode, p.atime, p.mtime).at(path)?;
-        self.sync(f).at(path)?;
+        self.sync(f, p.seq).at(path)?;
         let dir = self.dir(parent)?;
         let replaces = p.replaced.contains(&(parent, name.into()));
         if replaces && self.changed_at(dir.as_fd(), name) {

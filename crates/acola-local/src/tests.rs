@@ -1391,6 +1391,29 @@ fn names(dir: &Path) -> Vec<String> {
     v
 }
 
+/// After PLAIN (overlay-mode V5), a refused overlay's results are applied without a sync.
+#[test]
+fn results_after_plain_are_not_synced() {
+    for (plain_after, synced) in [(u64::MAX, true), (2, true), (0, false)] {
+        let t = TempDir::new();
+        let data = TempDir::new();
+        let (log, _) =
+            crate::templog::TempLog::open(&data.path().join("pending"), t.path()).unwrap();
+        let tree = Arc::new(Tree::open(t.path()).unwrap());
+        let root = tree.root();
+        let mut a = Applier::new(tree.clone()).durable(
+            Some(log),
+            Arc::new(std::sync::atomic::AtomicU64::new(plain_after)),
+        );
+        a.journal(create(1, root, "out", 1));
+        a.journal(close(2, NodeRef(R | 1), 9, 2));
+        a.data(9, 0, b"hi");
+        assert_eq!(fs::read(t.path().join("out")).unwrap(), b"hi");
+        assert_eq!(a.synced(), synced, "plain after {plain_after}");
+        assert!(a.finish().is_empty());
+    }
+}
+
 #[test]
 fn output_appears_whole_with_mode_and_time() {
     let t = TempDir::new();

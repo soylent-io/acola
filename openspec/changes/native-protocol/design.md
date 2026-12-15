@@ -1976,6 +1976,7 @@ Remote → local:
 | CLOSE_WRITE | U3 | journal sequence, object, content id, size, BLAKE3 for ≥ 1 MiB |
 | WDATA | U4 | content id, offset, bytes |
 | EXIT | U0 | exit code or signal, statistics, new cache token; sent after the last IO frame |
+| PLAIN | U0 | the build runs without the overlay it asked for: results after the given journal operation need no sync (change overlay-mode V5); optional |
 | ACK, PING, PONG, BYE | U0 | as above |
 
 ## Expected costs on a WAN link (121 ms, ~6 MB/s)

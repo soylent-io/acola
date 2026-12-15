@@ -3,9 +3,10 @@
 
 use std::ffi::{CString, OsString};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, BufRead};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -24,11 +25,24 @@ fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
     }
 }
 
-/// A started build: the `unshare` process, whose process group holds the build, and the FUSE
-/// descriptor mounted inside its namespace.
+/// A started build: the `unshare` process, whose process group holds the build, the FUSE
+/// descriptor mounted inside its namespace, and the socket that says which mode it mounted.
 pub struct Build {
     pub child: Child,
     pub fuse: OwnedFd,
+    pub mode: UnixStream,
+}
+
+/// Whether the namespace script mounted the overlay, once it says so on `mode`; none when it
+/// ended or did not say within the socket's receive timeout, `launch`'s 60 s (overlay-mode V1).
+pub fn mounted_mode(mode: UnixStream) -> Option<bool> {
+    let mut line = String::new();
+    io::BufReader::new(mode).read_line(&mut line).ok()?;
+    match line.trim_end() {
+        "overlay" => Some(true),
+        "plain" => Some(false),
+        _ => None,
+    }
 }
 
 /// Starts the build in its namespaces. Its stdout and stderr are piped; the FUSE descriptor
@@ -122,7 +136,11 @@ pub fn launch(l: &Launch) -> io::Result<Build> {
         Err(e) => Err(e),
     };
     match fuse {
-        Ok(fuse) => Ok(Build { child, fuse }),
+        Ok(fuse) => Ok(Build {
+            child,
+            fuse,
+            mode: UnixStream::from(ours),
+        }),
         Err(e) => {
             let _ = child.kill();
             let _ = child.wait();

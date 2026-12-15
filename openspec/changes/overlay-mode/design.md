@@ -319,16 +319,32 @@ Where the first implementation differs from V1–V12; the decisions above stand 
 - A deletion the client still has as its base is sent; one already gone is dropped. A
   conflicting file goes to the client as `<name>.acola-build-<12 hex>`. A reconcile, unlike a
   live copy-back, keeps local children an opaque directory hid.
-- Not yet: D11's check of kept files changed locally since the last session (V6), dropping kept
-  entries without a local parent, dropping dormant file globs at a switch back (V12).
+- Host outputs are checked at a start in the mode that settles, once nothing is pending,
+  without D11's delta (a plain build never sees file globs): `overlay/kept` holds the client's version (kind, size, mtime) of each
+  kept file it also has. A kept file whose client version differs from the recorded one, or
+  has none recorded, goes; a host directory outside outputs that the client lacks goes with
+  everything below it. Dormant file globs (V12) are thus dropped at the switch back where a
+  plain build rebuilt them locally, and kept where it did not; a later host copy of a dropped file
+  stays until the client's changes again. A directory a glob matches is kept as it is, and so
+  is a parent of an output directory. Results still pending hold the check off. The count
+  goes to stderr and `--stats` (`overlay_kept_dropped`).
+- The namespace script removes whiteouts (character devices) from output directories as it
+  makes the bind mounts, when the last mount (`overlay/mounted`) was the overlay: at a switch
+  to plain mode and for a build refused the mode.
 - In the mode a directory host output is not created in the client's tree, as it is in plain
   mode (the smoke suite's "target/ stays remote" holds either way).
-- The agent asks for the mode before it knows whether the kernel grants it. The tree's lock is
-  kept exclusive for a build that asked; invalidations go out until the namespace script has
-  written which mode it got, and after that only if the mode is plain. The client applies
-  durably whenever `.acola` asks for the mode, even where the host refused it.
-- A plain session joins running plain sessions without waiting; an overlay session waiting for
-  the tree's lock can wait as long as plain builds of the tree overlap.
+- The agent asks for the mode before it knows whether the kernel grants it; the namespace
+  script says which mode it mounted on the socket that handed over the FUSE descriptor.
+  Invalidations go out until then, and after that only in plain mode. The client decides
+  durability from `.acola` before the session starts; a build refused the mode shares the
+  tree's lock from then on, and the agent sends the optional PLAIN with the last journal
+  operation of the start: later results need no sync (the reconciled ones before it still
+  do).
+- A plain session joins running plain sessions without waiting, unless a session waits for the
+  tree's lock exclusively: every such waiter holds `overlay/turn` meanwhile, and plain sessions
+  pass through `turn` shared first, so they queue behind it. A session turns its exclusive
+  lock shared only while it can hold `turn` shared, as flock's conversion would let a waiter in;
+  with a waiter it stays exclusive, so a waiting plain session keeps waiting until it ends.
 - The client sends BYE only when every result was applied: after a failure the agent keeps the
   session's marker and journal, and the next session reconciles.
 - The output directories of older agents (`output/`, `scratch/`) are removed at a session's

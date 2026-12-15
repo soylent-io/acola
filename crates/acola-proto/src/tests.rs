@@ -99,7 +99,7 @@ fn design_messages_present() {
                  APPLIED ERR ACK PING PONG BYE";
     let remote = "HELLO AUTH IO GETDIR LOOKUP GETATTR READ PROMOTE VALIDATE TOUCH HAVE DECLINE \
                   CREATE MKDIR SYMLINK LINK UNLINK RMDIR RENAME SETATTR CLOSE_WRITE WDATA EXIT \
-                  ACK PING PONG BYE";
+                  PLAIN ACK PING PONG BYE";
     for (names, table) in [(local, LocalMsg::MESSAGES), (remote, RemoteMsg::MESSAGES)] {
         let have: BTreeSet<_> = table.iter().map(|m| m.name).collect();
         let want: BTreeSet<_> = names.split_whitespace().collect();

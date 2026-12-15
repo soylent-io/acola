@@ -36,6 +36,14 @@ impl Paths {
     pub fn lock(&self) -> PathBuf {
         self.state().join("lock")
     }
+    /// Held by a session in the mode while it waits for the lock: plain ones queue behind it.
+    pub fn turn(&self) -> PathBuf {
+        self.state().join("turn")
+    }
+    /// The client's versions of kept files it has too, at the last start (V6).
+    pub fn kept(&self) -> PathBuf {
+        self.state().join("kept")
+    }
     /// Written by the namespace script: `overlay` or `plain`, the mode the build got.
     pub fn mounted(&self) -> PathBuf {
         self.state().join("mounted")
@@ -84,6 +92,14 @@ impl Keep {
     pub fn kept(&self, rel: &[u8]) -> bool {
         self.in_kept_dir(rel)
             || prefixes(rel).any(|a| self.globs.is_match(Path::new(OsStr::from_bytes(a))))
+    }
+
+    /// Whether an output directory is below `rel`.
+    fn above_kept_dir(&self, rel: &[u8]) -> bool {
+        self.dirs.iter().any(|d| {
+            d.strip_prefix(rel)
+                .is_some_and(|r| r.first() == Some(&b'/'))
+        })
     }
 
     /// Whether `rel` is in an output directory (not a file glob).
@@ -382,12 +398,18 @@ impl Started {
             ));
         }
         out.extend(r.lines());
+        if !self.kept_dropped.is_empty() {
+            out.push(format!(
+                "acola: {} host outputs dropped: changed here, or their directory removed here",
+                self.kept_dropped.len()
+            ));
+        }
         out
     }
 }
 
 /// The mode's counters for `--stats`: whether the build ran in it, its start and its copy-back.
-pub fn stats(mounted: bool, st: &Started, back: Option<&Report>) -> [(&'static str, u64); 6] {
+pub fn stats(mounted: bool, st: &Started, back: Option<&Report>) -> [(&'static str, u64); 7] {
     let r = &st.reconciled;
     let n = |v: usize| v as u64;
     [
@@ -400,6 +422,7 @@ pub fn stats(mounted: bool, st: &Started, back: Option<&Report>) -> [(&'static s
         ("overlay_reconciled", n(r.sent + r.dropped)),
         ("overlay_lost", n(st.lost.len())),
         ("overlay_power_loss", st.power_loss as u64),
+        ("overlay_kept_dropped", n(st.kept_dropped.len())),
     ]
 }
 
@@ -427,6 +450,8 @@ pub struct Started {
     pub lost: Vec<Vec<u8>>,
     /// The reconcile of what an interrupted session left.
     pub reconciled: Report,
+    /// Host outputs dropped: changed on the client, or their directory gone there (V6).
+    pub kept_dropped: Vec<Vec<u8>>,
 }
 
 /// The mode's host state for one session.
@@ -508,6 +533,11 @@ impl<'a, D: Disk> Host<'a, D> {
             // Where agents before the shared host state kept output directories.
             for old in ["output", "scratch"] {
                 d.remove_all(&self.paths.work.join(old))?;
+            }
+            // Host outputs are checked against the client's tree before the mode would show
+            // them; a plain build never sees file globs (V12).
+            if overlay {
+                out.kept_dropped = self.check_kept(client)?;
             }
         }
         if overlay {
@@ -699,6 +729,82 @@ impl<'a, D: Disk> Host<'a, D> {
         client.put(&aside, &moved, &p.meta)?;
         self.sent.insert(aside, p.meta.clone());
         Ok(())
+    }
+
+    /// Host outputs the client's tree no longer backs (V6, V12). A kept file the client has
+    /// too goes when the client's version changed since the last check, so a local file is not
+    /// hidden by an older host copy: plain builds' objects win over dormant file globs. A kept
+    /// entry goes when a directory above it is gone from the client. Results still pending hold
+    /// the check off: they keep their directories until they come back. Returns the entries
+    /// dropped.
+    fn check_kept(&self, client: &mut dyn Client) -> io::Result<Vec<Vec<u8>>> {
+        let d = self.disk;
+        let before = d.read(&self.paths.kept())?.unwrap_or_default();
+        let old = Journal::parse(&before).bases;
+        let mut c = Check {
+            old,
+            seen: Vec::new(),
+            drop: Vec::new(),
+        };
+        if !self.check_dir(client, b"", &mut c)? {
+            return Ok(Vec::new());
+        }
+        for rel in &c.drop {
+            d.remove_all(&self.paths.in_upper(rel))?;
+        }
+        if c.seen != before {
+            d.put(&self.paths.kept(), &c.seen)?;
+        }
+        if !c.drop.is_empty() {
+            d.sync(&self.paths.upper())?;
+        }
+        Ok(c.drop)
+    }
+
+    /// Walks `dir` for `check_kept`; false at a pending result.
+    fn check_dir(&self, client: &mut dyn Client, dir: &[u8], c: &mut Check) -> io::Result<bool> {
+        let d = self.disk;
+        let mut names = d.list(&self.paths.in_upper(dir))?;
+        names.sort();
+        for name in names {
+            let rel = join(dir, &name);
+            if self.keep.in_kept_dir(&rel) {
+                continue;
+            }
+            if self.keep.kept(&rel) {
+                // The client's version is recorded either way: once the host copy went, a
+                // later one the build makes wins until the client's changes again.
+                // A directory a glob matches is kept as it is: its mtime changes with any entry.
+                if let Some(now) = client
+                    .stat(&rel)?
+                    .filter(|s| s.kind != acola_proto::Kind::Dir)
+                {
+                    if c.old.get(&rel) != Some(&Base::Present(now)) {
+                        c.drop.push(rel.clone());
+                    }
+                    c.seen.extend(base_record(&rel, Base::Present(now)));
+                }
+                continue;
+            }
+            match d.meta(&self.paths.in_upper(&rel))?.map(|m| m.kind) {
+                None => {}
+                Some(Kind::Dir) => {
+                    // A parent of an output directory may exist only here: the mode does not
+                    // make output directories in the client's tree.
+                    let here = self.keep.above_kept_dir(&rel)
+                        || client
+                            .stat(&rel)?
+                            .is_some_and(|s| s.kind == acola_proto::Kind::Dir);
+                    if !here {
+                        c.drop.push(rel);
+                    } else if !self.check_dir(client, &rel, c)? {
+                        return Ok(false);
+                    }
+                }
+                Some(_) => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     /// The upper entries outside host outputs, parents before children. A whiteout never stays
@@ -963,33 +1069,76 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
+/// What `check_kept` found: the client's versions recorded last time, those of now, and the
+/// entries to drop.
+struct Check {
+    old: BTreeMap<Vec<u8>, Base>,
+    seen: Vec<u8>,
+    drop: Vec<Vec<u8>>,
+}
+
 /// Takes the tree's overlay lock (V8): exclusively, then shared for a plain session once its
 /// start is done. Says once on `waiting` when another session holds it.
 /// A plain session (`!overlay`) joins plain sessions that run without waiting: shared, and
-/// false, as their start settled the state already.
+/// false, as their start settled the state already; it does not join while a session in the
+/// mode waits.
 pub fn lock_tree(
     paths: &Paths,
     overlay: bool,
     waiting: impl FnOnce(),
 ) -> io::Result<(std::fs::File, bool)> {
-    use std::fs::TryLockError::{Error, WouldBlock};
+    use std::fs::{File, TryLockError};
+    let got = |r: Result<(), TryLockError>| match r {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(e)) => Err(e),
+    };
+    let mut waiting = Some(waiting);
+    // Takes `f`, shared or not, saying once on `waiting` if it has to wait.
+    let mut take = |f: &File, shared: bool| -> io::Result<()> {
+        let free = got(if shared {
+            f.try_lock_shared()
+        } else {
+            f.try_lock()
+        })?;
+        if !free {
+            if let Some(w) = waiting.take() {
+                w();
+            }
+            if shared { f.lock_shared() } else { f.lock() }?;
+        }
+        Ok(())
+    };
     RealDisk.mkdir_all(&paths.state())?;
     let f = crate::workdir::open_lock(&paths.state())?;
-    match f.try_lock() {
-        Ok(()) => return Ok((f, true)),
-        Err(WouldBlock) => {}
-        Err(Error(e)) => return Err(e),
-    }
+    // Every session waiting for the lock exclusively holds the turnstile meanwhile: plain
+    // sessions that come later queue behind it instead of joining the plain ones running, and
+    // `share_tree` lets no waiter in.
+    let turn = crate::workdir::open_lock_at(&paths.turn())?;
     if !overlay {
-        match f.try_lock_shared() {
-            Ok(()) => return Ok((f, false)),
-            Err(WouldBlock) => {}
-            Err(Error(e)) => return Err(e),
+        take(&turn, true)?;
+        if got(f.try_lock())? {
+            return Ok((f, true));
+        }
+        if got(f.try_lock_shared())? {
+            return Ok((f, false));
         }
     }
-    waiting();
-    f.lock()?;
+    take(&turn, false)?;
+    take(&f, false)?;
     Ok((f, true))
+}
+
+/// Turns the tree's lock `f`, held exclusive, shared (V8), unless a session waits for it: flock's
+/// conversion lets a waiter in between, which must not settle or mount beside a running build.
+/// Waiters hold the turnstile until they have the lock, and newcomers queue behind them.
+pub fn share_tree(paths: &Paths, f: &std::fs::File) -> io::Result<()> {
+    let turn = crate::workdir::open_lock_at(&paths.turn())?;
+    match turn.try_lock_shared() {
+        Ok(()) => f.lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(()),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 
 /// Removes the upper layer, the journal and any stale marker; the caller holds the tree's

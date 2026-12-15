@@ -18,8 +18,8 @@ use acola_link::lanes::{LaneSet, Router};
 use acola_link::{Error, Job, Result, WDataOut, codec};
 use acola_proto::hello::{OFFER, caps, cpu};
 use acola_proto::{
-    Class, Exit, HelloHead, Io, LocalMsg, Message, NodeRef, RemoteHello, RemoteMsg, Secret, SigNum,
-    Stat, Stream,
+    Class, Exit, HelloHead, Io, LocalMsg, Message, NodeRef, Plain, RemoteHello, RemoteMsg, Secret,
+    SigNum, Stat, Stream,
 };
 
 use crate::fs::{CopyThread, Fs, Upstream};
@@ -109,6 +109,8 @@ struct Shared {
     extra_closed: AtomicBool,
     extra_links: Mutex<Vec<(u32, Link)>>,
     lane_socket: OnceLock<LaneSocket>,
+    /// The client decodes PLAIN (D5).
+    client_plain: AtomicBool,
 }
 
 impl Shared {
@@ -270,6 +272,12 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
     match &msg {
         LocalMsg::Hello(hello) => {
             let agreed = acola_proto::hello::settle::<RemoteMsg>(&hello.head, hello.decodes)?;
+            let codes = acola_proto::hello::Codes::peer(
+                hello.decodes,
+                <RemoteMsg as acola_proto::hello::Outgoing>::PROTOCOL_1,
+            );
+            let plain = RemoteMsg::Plain(Plain { after: 0 }).ty();
+            s.client_plain.store(codes.has(plain), Ordering::Relaxed);
             let root = workdir::work_root(&opts.home);
             let (work, tree) = workdir::open_tree(&root, &hello.tree_id)?;
             let root = root.clone();
@@ -462,9 +470,10 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         say(h, &line);
     }
     if !want_overlay {
-        tree_lock.lock_shared()?;
+        overlay::share_tree(&paths, &tree_lock)?;
     }
-    let _ = std::fs::remove_file(paths.mounted());
+    // The start's results are the last ones that may need a sync (PLAIN).
+    let plain_after = fs.journal_seq();
     samepath::begin(&work, run.same_path, run.same_path_explicit)?;
 
     let launch = Launch {
@@ -503,31 +512,53 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let rings = 0;
     // Invalidations leave from a thread of their own: the kernel may hold the pages they drop
     // until a request is answered (fuse-no-open N5).
-    // In the overlay mode the kernel's view of the lower layer stays as it first cached it
-    // while mounted: no invalidations (V9). The namespace script says which mode the build got
-    // before the build starts; until then they go out.
     let notifier = session.notifier();
     let (inval, invals) = std::sync::mpsc::channel::<u64>();
     fs.set_inval(inval);
-    let mounted_file = paths.mounted();
+    let got = Arc::new(OnceLock::<bool>::new());
+    let inval_got = got.clone();
     thread::Builder::new()
         .name("acola-inval".into())
         .spawn(move || {
-            let mut held = None;
-            for ino in invals {
-                if held.is_none() {
-                    held = std::fs::read(&mounted_file)
-                        .ok()
-                        .map(|m| m.trim_ascii() == b"overlay");
-                }
-                if held != Some(true) {
-                    let _ = notifier.inval_inode(fuser::INodeNo(ino), 0, -1);
-                }
-            }
+            forward_invals(invals, &inval_got, |ino| {
+                let _ = notifier.inval_inode(fuser::INodeNo(ino), 0, -1);
+            })
         })?;
     let fuse = thread::Builder::new()
         .name("acola-fuse".into())
         .spawn(move || session.run())?;
+    // The namespace script says which mode it mounted once the FUSE session serves the
+    // overlay's lookups. A build refused the overlay runs as a plain one: it shares the tree's
+    // lock, and its results need no sync on the client (V1, V5, V8).
+    let mode_thread = {
+        let mode = build.mode;
+        let got = got.clone();
+        let refused = match want_overlay {
+            true => Some((
+                tree_lock.try_clone()?,
+                paths.clone(),
+                h.clone(),
+                s.client_plain.load(Ordering::Relaxed),
+            )),
+            false => None,
+        };
+        thread::Builder::new()
+            .name("acola-mode".into())
+            .spawn(move || {
+                let Some(mounted) = platform::mounted_mode(mode) else {
+                    return;
+                };
+                let _ = got.set(mounted);
+                if let Some((lock, paths, h, send)) = refused.filter(|_| !mounted) {
+                    let _ = overlay::share_tree(&paths, &lock);
+                    if send {
+                        h.send(Job::message(&RemoteMsg::Plain(Plain {
+                            after: plain_after,
+                        })));
+                    }
+                }
+            })?
+    };
     let pgid = build.child.id();
     {
         let mut g = s.signal.lock().unwrap();
@@ -589,8 +620,12 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         report(&fs, fuse_end(f.join()));
     }
     // The namespace has ended, and the overlay with it: its upper layer is the build's results
-    // (V3). With the link gone they wait for the next session's reconcile.
-    let mounted = std::fs::read(paths.mounted()).is_ok_and(|m| m.trim_ascii() == b"overlay");
+    // (V3). With the link gone they wait for the next session's reconcile. The script said which
+    // mode it mounted before the build started; if the line never came, its file says.
+    let _ = mode_thread.join();
+    let mounted = got.get().copied().unwrap_or_else(|| {
+        want_overlay && std::fs::read(paths.mounted()).is_ok_and(|m| m.trim_ascii() == b"overlay")
+    });
     let mut back = None;
     if mounted {
         let bases = |rel: &[u8]| fs.base_of(rel);
@@ -753,6 +788,21 @@ fn report(fs: &Fs, error: Option<String>) {
     }
 }
 
+/// Sends the invalidations `invals` brings to the kernel, except once the build got the overlay:
+/// its view of the lower layer stays as the kernel first cached it (V9). Until the namespace
+/// script says which mode it mounted, they go out.
+fn forward_invals(
+    invals: std::sync::mpsc::Receiver<u64>,
+    mounted: &OnceLock<bool>,
+    mut send: impl FnMut(u64),
+) {
+    for ino in invals {
+        if mounted.get() != Some(&true) {
+            send(ino);
+        }
+    }
+}
+
 /// Reads one of the build's output pipes into IO frames, while the queue has room.
 fn pump(
     h: &Handle,
@@ -806,7 +856,29 @@ pub fn drop_outputs(home: &Path, id: &str) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use acola_proto::{Attr, Kind, LocalHello, Secret};
+
+    #[test]
+    fn invalidations_are_held_once_the_build_got_the_overlay() {
+        let run = |mounted: Option<bool>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let got = OnceLock::new();
+            tx.send(1).unwrap();
+            if let Some(m) = mounted {
+                let _ = got.set(m);
+            }
+            tx.send(2).unwrap();
+            drop(tx);
+            let mut sent = Vec::new();
+            forward_invals(rx, &got, |ino| sent.push(ino));
+            sent
+        };
+        // Read after the mode is known: an overlay mount sends none, not even earlier ones.
+        assert_eq!(run(Some(true)), Vec::<u64>::new());
+        assert_eq!(run(Some(false)), [1, 2]);
+        assert_eq!(run(None), [1, 2]);
+    }
 
     #[test]
     fn fuse_queues_capped_at_the_cpus() {

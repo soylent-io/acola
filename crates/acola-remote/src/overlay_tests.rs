@@ -279,6 +279,8 @@ struct File {
 struct FakeClient {
     disk: FakeDisk,
     files: BTreeMap<Vec<u8>, File>,
+    /// Directories made by copy-backs; others exist while a file is below them.
+    dirs: std::collections::BTreeSet<Vec<u8>>,
     durable: BTreeMap<Vec<u8>, File>,
     /// Puts before the client dies.
     puts_left: Option<usize>,
@@ -317,6 +319,14 @@ impl FakeClient {
         self.durable.insert(p.as_bytes().to_vec(), f);
     }
 
+    /// Removes `rel` with everything below it.
+    fn remove_tree(&mut self, rel: &[u8]) {
+        let prefix = [rel, b"/"].concat();
+        let gone = |k: &Vec<u8>| k == rel || k.starts_with(&prefix);
+        self.files.retain(|k, _| !gone(k));
+        self.dirs.retain(|k| !gone(k));
+    }
+
     fn base(&self, p: &str) -> Base {
         match self.files.get(p.as_bytes()) {
             Some(f) => Base::Present(f.seen),
@@ -338,7 +348,15 @@ fn file(data: &[u8], mtime: i64) -> File {
 
 impl Client for FakeClient {
     fn stat(&mut self, rel: &[u8]) -> io::Result<Option<Seen>> {
-        Ok(self.files.get(rel).map(|f| f.seen))
+        let prefix = [rel, b"/"].concat();
+        let dir = || self.dirs.contains(rel) || self.files.keys().any(|k| k.starts_with(&prefix));
+        Ok(self.files.get(rel).map(|f| f.seen).or_else(|| {
+            dir().then_some(Seen {
+                kind: K::Dir,
+                size: 0,
+                mtime: 0,
+            })
+        }))
     }
 
     fn link_target(&mut self, rel: &[u8]) -> io::Result<Vec<u8>> {
@@ -354,8 +372,7 @@ impl Client for FakeClient {
         }
         match meta.kind {
             Kind::Whiteout => {
-                self.files
-                    .retain(|k, _| k != rel && !k.starts_with(&[rel, b"/"].concat()));
+                self.remove_tree(rel);
             }
             Kind::File | Kind::Symlink => {
                 let data = self.disk.data(upper).expect("upper file");
@@ -386,6 +403,7 @@ impl Client for FakeClient {
     }
 
     fn dir(&mut self, rel: &[u8], _mode: u32, only: Option<&[Vec<u8>]>) -> io::Result<()> {
+        self.dirs.insert(rel.to_vec());
         if let Some(only) = only {
             let prefix = [rel, b"/"].concat();
             self.files.retain(|k, _| {
@@ -947,4 +965,183 @@ fn an_unsupported_entry_is_dropped() {
     h.confirm().unwrap();
     assert!(!d.exists(&up("run/fifo")));
     assert!(!d.exists(&format!("{WORK}/overlay/journal")));
+}
+
+/// A clean build in the mode that leaves `objs` as host outputs (`**/*.o`).
+fn build_objects(d: &FakeDisk, c: &mut FakeClient, objs: &[(&str, &[u8])]) {
+    let mut h = Host::new(d, paths(), keep());
+    h.start(c, true, true).unwrap();
+    for (p, data) in objs {
+        d.build_write(&up(p), data);
+    }
+    h.copy_back(c, &|_| Base::Absent).unwrap();
+    c.bye();
+    h.confirm().unwrap();
+}
+
+/// D11's check without a delta (V6): a kept file the client has too goes once the client's
+/// version changed since the last start, so plain builds' objects win over dormant globs.
+#[test]
+fn a_kept_file_changed_here_is_dropped() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[("src/a.c", b"a"), ("src/b.c", b"b")]);
+    build_objects(
+        &d,
+        &mut c,
+        &[("src/a.o", b"host a"), ("src/b.o", b"host b")],
+    );
+    // A plain build writes a.o here.
+    c.edit("src/a.o", b"local a");
+    let mut h = Host::new(&d, paths(), keep());
+    let st = h.start(&mut c, true, true).unwrap();
+    assert_eq!(st.kept_dropped, [b"src/a.o".to_vec()]);
+    assert!(!d.exists(&up("src/a.o")) && d.exists(&up("src/b.o")));
+    // The build makes a.o again on the host; the local one is unchanged, so it stays.
+    d.build_write(&up("src/a.o"), b"host a2");
+    h.copy_back(&mut c, &|_| Base::Absent).unwrap();
+    c.bye();
+    h.confirm().unwrap();
+    let mut h = Host::new(&d, paths(), keep());
+    assert!(h.start(&mut c, true, true).unwrap().kept_dropped.is_empty());
+    assert!(d.exists(&up("src/a.o")));
+    c.bye();
+    h.confirm().unwrap();
+    // Changed here again: dropped again.
+    c.files.get_mut(&b"src/a.o"[..]).unwrap().seen.mtime += 1;
+    let mut h = Host::new(&d, paths(), keep());
+    assert_eq!(
+        h.start(&mut c, true, true).unwrap().kept_dropped,
+        [b"src/a.o".to_vec()]
+    );
+}
+
+/// A kept entry whose directory is gone from the client goes, so the overlay does not bring
+/// the directory back (V6).
+#[test]
+fn a_kept_entry_without_a_local_directory_goes() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[("drv/x/x.c", b"x"), ("drv/y/y.c", b"y")]);
+    build_objects(&d, &mut c, &[("drv/x/x.o", b"o"), ("drv/y/y.o", b"o")]);
+    c.remove_tree(b"drv/x");
+    let mut h = Host::new(&d, paths(), keep());
+    let st = h.start(&mut c, true, true).unwrap();
+    assert_eq!(st.kept_dropped, [b"drv/x".to_vec()]);
+    assert!(!d.exists(&up("drv/x")) && d.exists(&up("drv/y/y.o")));
+}
+
+/// Results still pending keep their directories: the check waits until they came back.
+#[test]
+fn pending_results_hold_off_the_kept_check() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[("drv/x/x.c", b"x")]);
+    build_objects(&d, &mut c, &[("drv/x/x.o", b"o")]);
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_write(&up("drv/x/new.txt"), b"n");
+    h.note_bases(&|_| Base::Absent).unwrap();
+    d.restart();
+    drop(h);
+    c.puts_left = Some(0);
+    c.remove_tree(b"drv/x");
+    let mut h = Host::new(&d, paths(), keep());
+    let st = h.start(&mut c, true, true).unwrap();
+    assert!(st.kept_dropped.is_empty());
+    assert!(d.exists(&up("drv/x/x.o")) && d.exists(&up("drv/x/new.txt")));
+}
+
+/// Two sessions of one tree (V8): plain ones share the lock; one in the mode waits for them
+/// with a message, and plain ones that come while it waits queue behind it.
+#[test]
+fn two_sessions_of_one_tree() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        work: dir.path().to_path_buf(),
+    };
+    let never = || panic!("no wait expected");
+    let (plain, settle) = lock_tree(&paths, false, never).unwrap();
+    assert!(settle);
+    plain.lock_shared().unwrap();
+    let (joined, settle) = lock_tree(&paths, false, never).unwrap();
+    assert!(
+        !settle,
+        "a plain session joins running ones without settling"
+    );
+
+    let (said_tx, said) = mpsc::channel();
+    let (got_tx, got) = mpsc::channel();
+    let p = paths.clone();
+    let overlay = std::thread::spawn(move || {
+        let (f, settle) = lock_tree(&p, true, || said_tx.send(()).unwrap()).unwrap();
+        got_tx.send(settle).unwrap();
+        // Holds the tree a while.
+        std::thread::sleep(Duration::from_millis(300));
+        drop(f);
+    });
+    said.recv_timeout(Duration::from_secs(5))
+        .expect("the waiting message");
+    let (late_tx, late) = mpsc::channel();
+    let p = paths.clone();
+    let later = std::thread::spawn(move || {
+        let (_f, settle) = lock_tree(&p, false, || {}).unwrap();
+        late_tx.send(settle).unwrap();
+    });
+    let short = Duration::from_millis(200);
+    assert!(
+        got.recv_timeout(short).is_err(),
+        "waits for the plain sessions"
+    );
+    assert!(
+        late.recv_timeout(short).is_err(),
+        "queues behind the waiting one"
+    );
+    drop((plain, joined));
+    assert!(got.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert!(
+        late.recv_timeout(short).is_err(),
+        "not while the mode holds the tree"
+    );
+    assert!(late.recv_timeout(Duration::from_secs(5)).unwrap());
+    overlay.join().unwrap();
+    later.join().unwrap();
+}
+
+/// A parent of an output directory, which only the host has, and a directory a glob matches,
+/// stay through the kept check.
+#[test]
+fn the_kept_check_keeps_output_parents_and_glob_directories() {
+    let d = FakeDisk::default();
+    let keep = || Keep::new(&[b"build/out".to_vec()], &[b"**/gen".to_vec()]).unwrap();
+    let mut c = FakeClient::with(&d, &[("src/gen/a.h", b"a")]);
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_write(&up("build/out/app"), b"elf");
+    d.build_write(&up("src/gen/b.h"), b"b");
+    c.bye();
+    h.confirm().unwrap();
+    c.edit("src/gen/c.h", b"c");
+    let mut h = Host::new(&d, paths(), keep());
+    let st = h.start(&mut c, true, true).unwrap();
+    assert!(st.kept_dropped.is_empty(), "{:?}", st.kept_dropped);
+    assert!(d.exists(&up("build/out/app")) && d.exists(&up("src/gen/b.h")));
+}
+
+/// A session in the mode waiting for the tree keeps a plain one's lock exclusive: flock's
+/// conversion would let the waiter in.
+#[test]
+fn the_lock_stays_exclusive_while_a_session_in_the_mode_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        work: dir.path().to_path_buf(),
+    };
+    let (f, _) = lock_tree(&paths, false, || {}).unwrap();
+    let turn = crate::workdir::open_lock_at(&paths.turn()).unwrap();
+    turn.lock().unwrap();
+    share_tree(&paths, &f).unwrap();
+    let probe = crate::workdir::open_lock(&paths.state()).unwrap();
+    assert!(probe.try_lock_shared().is_err(), "still exclusive");
+    drop(turn);
+    share_tree(&paths, &f).unwrap();
+    probe.try_lock_shared().expect("shared once nobody waits");
 }

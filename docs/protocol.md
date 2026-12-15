@@ -109,7 +109,7 @@ Strictly ordered within a direction. Within a class: shortest remaining first, t
 | C3 | yes | DIR, PLAN | predicted metadata: cheapest bytes, highest hit value |
 | C4 | yes | DATA | predicted data within the horizon (D12) |
 | C5 | yes |  | speculative: pushes below the confidence threshold, only into idle bandwidth; the predictor demotes C4 pushes here |
-| U0 |  | HELLO, ACK, PING, PONG, BYE, AUTH, EXIT | control |
+| U0 |  | HELLO, ACK, PING, PONG, BYE, AUTH, EXIT, PLAIN | control |
 | U1 |  | IO, GETDIR, LOOKUP, GETATTR, READ, PROMOTE, VALIDATE | demand: a process is blocked, or the user watches its output (D21) |
 | U2 |  | TOUCH, HAVE, DECLINE | hints: steer pushes; worthless when late, harmless when lost |
 | U3 | yes | CREATE, MKDIR, SYMLINK, LINK, UNLINK, RMDIR, RENAME, SETATTR, CLOSE_WRITE | journal: ordered, small |
@@ -240,13 +240,11 @@ Tagged fields:
 |---|---|---|---|
 | 1 | `umask` | u32 | The client's umask, which the build runs under; absent: the agent's own. |
 | 2 | `log_waits` | bool | Log the build's waits on the link and send them in EXIT (push hints); absent: none. |
-| 4 | `outputs` | list of bytes | In-tree output directories of `.acola`, resolved, relative to the tree root (overlay-mode V2); absent: none. |
-| 6 | `pull_files` | list of [`PullFile`](#pullfile) | `.acola`'s `pull_files`, in order (change pull-files): files of `outputs` that come back after the build; absent: none. |
-| 8 | `same_path` | bytes | The client's canonical tree root path, for the build to see the tree at (change same-path); absent: the host path. |
-| 9 | `same_path_explicit` | bool | `same_path` was set in `.acola` or `config.toml`, not taken by default. |
 | 3 | `overlay` | bool | `.acola` asks for the overlay mode (overlay-mode V1). Absent: a client before the mode, which sends no outputs either. |
 | 4 | `outputs` | list of bytes | In-tree output directories of `.acola`, resolved, relative to the tree root (overlay-mode V2); absent: none. |
 | 5 | `output_globs` | list of bytes | File globs of `.acola`'s `outputs` (overlay-mode V2); absent: none. |
+| 8 | `same_path` | bytes | The client's canonical tree root path, for the build to see the tree at (change same-path); absent: the host path. |
+| 9 | `same_path_explicit` | bool | `same_path` was set in `.acola` or `config.toml`, not taken by default. |
 
 ### 0x09 SIGNAL
 
@@ -383,6 +381,7 @@ Class C3, body `Plan`.
 | `0x05` | BYE | U0 | `Bye` | yes |
 | `0x07` | AUTH | U0 | `RemoteAuth` | yes |
 | `0x08` | EXIT | U0 | `Exit` | yes |
+| `0x09` | PLAIN | U0 | `Plain` | no |
 | `0x10` | IO | U1 | `Io` | yes |
 | `0x11` | GETDIR | U1 | `GetDir` | yes |
 | `0x12` | LOOKUP | U1 | `Lookup` | yes |
@@ -493,6 +492,16 @@ Tagged fields:
 | Tag | Field | Encoding | Notes |
 |---|---|---|---|
 | 1 | `waits` | list of [`Wait`](#wait) | The build's waits on the link, in start order, for push hints. |
+
+### 0x09 PLAIN
+
+The build runs without the overlay it asked for (overlay-mode V1, V5): results after journal operation `after` need not be synced before they are confirmed.
+
+Class U0, body `Plain`.
+
+| Field | Encoding | Notes |
+|---|---|---|
+| `after` | u64 |  |
 
 ### 0x10 IO
 
@@ -774,15 +783,6 @@ An environment variable for RUN.
 | `name` | bytes |  |
 | `value` | bytes |  |
 
-### PullFile
-
-An entry of `.acola`'s `pull_files` for RUN (change pull-files P2).
-
-| Field | Encoding | Notes |
-|---|---|---|
-| `pattern` | bytes | A glob relative to the tree root; `!` first excludes. |
-| `kind` | [`PullKind`](#pullkind) |  |
-
 ### LaneJoin
 
 A lane joining an existing session (D17).
@@ -961,17 +961,6 @@ An output stream of the build (D21). 0 stays free for stdin.
 |---|---|---|
 | 1 | Stdout |  |
 | 2 | Stderr |  |
-
-### PullKind
-
-Which files of a `pull_files` entry come back (change pull-files P2).
-
-| Value | Name | Notes |
-|---|---|---|
-| 1 | Any |  |
-| 2 | Executable | An execute bit or `.exe`, not a library. |
-| 3 | Library | `.so`, `.so.N`, `.dylib`, `.dll`, `.a`, `.lib`, `.rlib`. |
-| 4 | Artifact | An executable or a library. |
 
 ### SigNum
 
