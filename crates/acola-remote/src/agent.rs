@@ -285,7 +285,6 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let fuse_fs = crate::fuse::Fuse::new(fs.clone());
     let fuse_skipped = fuse_fs.skipped.clone();
     let fuse_meter = fuse_fs.meter.clone();
-    let no_open = fuse_fs.no_open.clone();
     let queues = s.fuse_queues.get().copied().unwrap_or(1);
     let mut config = fuser::Config::default();
     config.n_threads = Some(queues);
@@ -417,7 +416,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     list.extend(fuse_meter.list());
     list.push(("fuse_queues", queues as u64));
     list.push(("fuse_uring_rings", rings as u64));
-    list.push(("fuse_no_open", no_open.load(Ordering::Relaxed) as u64));
+    list.push(("fuse_no_open", fs.no_open() as u64));
     // One entry per FUSE option the kernel did not grant; an older client ignores them.
     let skipped: Vec<String> = fuse_skipped
         .lock()

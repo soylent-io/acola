@@ -5,7 +5,6 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use acola_proto::{Kind, NAME_MAX};
@@ -40,8 +39,6 @@ pub struct Fuse {
     pub skipped: Arc<std::sync::Mutex<Vec<String>>>,
     /// Requests per opcode, for `--stats`.
     pub meter: Arc<Meter>,
-    /// The kernel opens files itself: OPEN is answered ENOSYS (fuse-no-open N1).
-    pub no_open: Arc<AtomicBool>,
 }
 
 impl Fuse {
@@ -50,7 +47,6 @@ impl Fuse {
             fs,
             skipped: Arc::default(),
             meter: Arc::default(),
-            no_open: Arc::default(),
         }
     }
 }
@@ -110,8 +106,8 @@ fn time_or_now(t: Option<TimeOrNow>) -> Option<i64> {
 
 /// The options to ask for: all of `OPTIONS` but `ATOMIC_O_TRUNC` where the kernel opens files
 /// itself, as it would skip the truncation it believes OPEN did (N1).
-fn wanted(offered: InitFlags) -> InitFlags {
-    if offered.contains(InitFlags::FUSE_NO_OPEN_SUPPORT) {
+fn wanted(no_open: bool) -> InitFlags {
+    if no_open {
         OPTIONS - InitFlags::FUSE_ATOMIC_O_TRUNC
     } else {
         OPTIONS
@@ -136,9 +132,8 @@ fn skipped(wanted: InitFlags, granted: InitFlags, limits: &[(&str, Option<u32>)]
 impl Filesystem for Fuse {
     fn init(&mut self, _req: &Request, cfg: &mut KernelConfig) -> std::io::Result<()> {
         let offered = cfg.capabilities();
-        let wanted = wanted(offered);
         let no_open = offered.contains(InitFlags::FUSE_NO_OPEN_SUPPORT);
-        self.no_open.store(no_open, Ordering::Relaxed);
+        let wanted = wanted(no_open);
         self.fs.set_no_open(no_open);
         let mut ask = wanted & offered;
         if let Err(refused) = cfg.add_capabilities(ask) {
@@ -356,7 +351,7 @@ impl Filesystem for Fuse {
         reply: ReplyOpen,
     ) {
         let t = self.meter.start(Op::Open);
-        if self.no_open.load(Ordering::Relaxed) {
+        if self.fs.no_open() {
             // The kernel opens the file itself from now on, with handle 0 and no RELEASE.
             return reply.error(FuseErrno::ENOSYS);
         }
@@ -551,8 +546,6 @@ impl Filesystem for Fuse {
         let Some(items) = self.fs.readdir(fh.0) else {
             return reply.error(FuseErrno::EBADF);
         };
-        // The kernel takes a lookup of each entry but `.` and `..` (N6).
-        let mut taken = Vec::new();
         for (i, it) in items.iter().enumerate().skip(offset as usize) {
             let Some(attr) = self.fs.entry_now(ino.0, it) else {
                 continue;
@@ -566,13 +559,13 @@ impl Filesystem for Fuse {
                 &a,
                 Generation(0),
             ) {
+                // No room: the kernel did not take it.
+                if !matches!(&*it.name, b"." | b"..") {
+                    self.fs.forget(attr.ino, 1);
+                }
                 break;
             }
-            if !matches!(&*it.name, b"." | b"..") {
-                taken.push(attr.ino);
-            }
         }
-        self.fs.looked_up(&taken);
         reply.ok();
     }
 
@@ -684,10 +677,7 @@ mod tests {
         );
         assert!(skipped(OPTIONS, OPTIONS, &[("max_write", None)]).is_empty());
         // Where the kernel opens files itself, no ATOMIC_O_TRUNC, and none missed.
-        let no_open = InitFlags::FUSE_NO_OPEN_SUPPORT | OPTIONS;
-        assert!(!wanted(no_open).contains(InitFlags::FUSE_ATOMIC_O_TRUNC));
-        assert_eq!(wanted(OPTIONS), OPTIONS);
-        let granted = wanted(no_open);
-        assert!(skipped(wanted(no_open), granted, &[]).is_empty());
+        assert!(!wanted(true).contains(InitFlags::FUSE_ATOMIC_O_TRUNC));
+        assert_eq!(wanted(false), OPTIONS);
     }
 }

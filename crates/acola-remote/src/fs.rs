@@ -282,6 +282,15 @@ struct Staged {
     frozen: bool,
 }
 
+impl Staged {
+    /// No handle writes it: its upload is due [`UPLOAD_DELAY`] after `now` (N3).
+    fn idle(&mut self, now: Instant) {
+        if self.writers == 0 {
+            self.closed = Some(now);
+        }
+    }
+}
+
 struct Node {
     r: NodeRef,
     kind: Kind,
@@ -319,9 +328,11 @@ struct Node {
 }
 
 impl Node {
-    /// Without names, handles or the kernel's lookups: nothing can reach its content.
-    fn is_unused(&self) -> bool {
-        self.names.is_empty() && self.opens == 0 && self.lookups == 0
+    /// Drops the staged content once nothing can reach it: no names, handles or lookups.
+    fn drop_if_unused(&mut self) {
+        if self.names.is_empty() && self.opens == 0 && self.lookups == 0 {
+            self.staged = None;
+        }
     }
 
     fn attr(&self, ino: Ino) -> Attr {
@@ -549,8 +560,6 @@ fn io_errno(e: io::Error) -> Errno {
     e.raw_os_error().unwrap_or(libc::EIO)
 }
 
-/// Answers with the time it waited counted as a stall of metadata (a listing) or data; an
-/// answer to a message from the local side waited on the link, and is logged for `log`.
 /// Counts the kernel's lookup of the entry an answer gives it (N6).
 fn counted<T: 'static>(done: Then<T>, ino: fn(&T) -> Option<Ino>) -> Then<T> {
     Box::new(move |s: &mut State, r| {
@@ -561,6 +570,8 @@ fn counted<T: 'static>(done: Then<T>, ino: fn(&T) -> Option<Ino>) -> Then<T> {
     })
 }
 
+/// Answers with the time it waited counted as a stall of metadata (a listing) or data; an
+/// answer to a message from the local side waited on the link, and is logged for `log`.
 fn timed<T: 'static>(kind: ItemKind, log: Option<Ino>, done: Done<T>) -> Then<T> {
     let start = Instant::now();
     Box::new(move |s: &mut State, r| {
@@ -753,14 +764,6 @@ impl Fs {
         self.with(|s, up| s.lookup(up, parent, name, done));
     }
 
-    /// The kernel took entries for `inos` from a READDIRPLUS (N6).
-    pub fn looked_up(&self, inos: &[Ino]) {
-        let mut s = self.lock();
-        for &ino in inos {
-            s.looked_up(ino);
-        }
-    }
-
     /// The kernel dropped `n` lookups of `ino` (FORGET).
     pub fn forget(&self, ino: Ino, n: u64) {
         self.lock().forgotten(ino, n);
@@ -769,6 +772,10 @@ impl Fs {
     /// The kernel opens files itself from now on: CREATE gives handle 0 (N1).
     pub fn set_no_open(&self, on: bool) {
         self.lock().no_open = on;
+    }
+
+    pub fn no_open(&self) -> bool {
+        self.lock().no_open
     }
 
     /// Where to send the files whose attributes and pages the kernel is to drop (N5).
@@ -801,13 +808,17 @@ impl Fs {
     /// What `name` in `dir` is now, for READDIRPLUS: a snapshot's entries are from its
     /// opendir, and the kernel would take an older size over the build's later writes. None
     /// for a name gone since; `.` and `..` are `item`'s object.
+    /// The kernel takes a lookup of each entry but `.` and `..`: counted here, and taken
+    /// back with [`Fs::forget`] for one the reply had no room for (N6).
     pub fn entry_now(&self, dir: Ino, item: &DirItem) -> Option<Attr> {
-        let s = self.lock();
+        let mut s = self.lock();
         let ino = match &*item.name {
-            b"." | b".." => item.attr.ino,
+            b"." | b".." => return s.attr(item.attr.ino).ok(),
             name => s.child(dir, name)?,
         };
-        s.attr(ino).ok()
+        let a = s.attr(ino).ok()?;
+        s.looked_up(ino);
+        Some(a)
     }
 
     pub fn releasedir(&self, fh: u64) {
@@ -1606,15 +1617,16 @@ impl State {
                 }
                 done(self, Ok(Opened { fh, direct_io }))
             }
-            Ok(Writable::Wait) => {
-                self.copy_wait
-                    .entry(ino)
-                    .or_default()
-                    .push(Box::new(move |s, up| {
-                        s.open(up, ino, write, truncate, append, done)
-                    }))
-            }
+            Ok(Writable::Wait) => self.after_copy(
+                ino,
+                Box::new(move |s, up| s.open(up, ino, write, truncate, append, done)),
+            ),
         }
+    }
+
+    /// Runs `retry` once `ino`'s copy (up, or of a frozen file) ends.
+    fn after_copy(&mut self, ino: Ino, retry: Retry) {
+        self.copy_wait.entry(ino).or_default().push(retry);
     }
 
     /// The staging file the build writes `ino`'s content to: made empty with `size` 0, or
@@ -1838,13 +1850,9 @@ impl State {
         n.opens = n.opens.saturating_sub(1);
         if let Some(st) = n.staged.as_mut().filter(|_| write) {
             st.writers = st.writers.saturating_sub(1);
-            if st.writers == 0 {
-                st.closed = Some(now);
-            }
+            st.idle(now);
         }
-        if n.is_unused() {
-            n.staged = None;
-        }
+        n.drop_if_unused();
     }
 
     fn looked_up(&mut self, ino: Ino) {
@@ -1858,9 +1866,7 @@ impl State {
     fn forgotten(&mut self, ino: Ino, by: u64) {
         if let Some(n) = self.nodes.get_mut(&ino) {
             n.lookups = n.lookups.saturating_sub(by);
-            if n.is_unused() {
-                n.staged = None;
-            }
+            n.drop_if_unused();
         }
     }
 
@@ -1899,13 +1905,10 @@ impl State {
         if self.copies.get(&ino).is_some_and(|c| c.failed.is_none()) {
             // Content being copied up: read it once it is staged. A failed copy's waiters read
             // the local content instead of waiting for the next copy.
-            return self
-                .copy_wait
-                .entry(ino)
-                .or_default()
-                .push(Box::new(move |s, up| {
-                    s.read(up, ino, offset, size, first, done)
-                }));
+            return self.after_copy(
+                ino,
+                Box::new(move |s, up| s.read(up, ino, offset, size, first, done)),
+            );
         }
         let (version, file_size) = (n.version, n.size);
         let end = offset.saturating_add(size).min(file_size);
@@ -2051,13 +2054,10 @@ impl State {
             Ok(Writable::Ready(file)) => file,
             Ok(Writable::Wait) => {
                 let data = data.to_vec();
-                return self
-                    .copy_wait
-                    .entry(ino)
-                    .or_default()
-                    .push(Box::new(move |s, up| {
-                        s.write_ino(up, ino, offset, append, &data, done)
-                    }));
+                return self.after_copy(
+                    ino,
+                    Box::new(move |s, up| s.write_ino(up, ino, offset, append, &data, done)),
+                );
             }
             Err(e) => return done(self, Err(e)),
         };
@@ -2069,9 +2069,7 @@ impl State {
         }
         self.wrote(ino, at, data.len());
         let st = self.nodes.get_mut(&ino).unwrap().staged.as_mut().unwrap();
-        if st.writers == 0 {
-            st.closed = Some(Instant::now());
-        }
+        st.idle(Instant::now());
         done(self, Ok(data.len() as u32));
         if stale && let Some(tx) = &self.inval {
             let _ = tx.send(ino);
@@ -2188,8 +2186,8 @@ impl State {
     /// An object without names: its uploads go, and its staged content unless the kernel still
     /// holds it open.
     fn forget(&mut self, ino: Ino) {
-        if let Some(n) = self.nodes.get_mut(&ino).filter(|n| n.is_unused()) {
-            n.staged = None;
+        if let Some(n) = self.nodes.get_mut(&ino) {
+            n.drop_if_unused();
         }
         let before = self.uploads.len();
         self.uploads.retain(|u| u.object != ino);
@@ -2234,7 +2232,7 @@ impl State {
             // Where the kernel opens files itself it sends no RELEASE for CREATE's handle
             // either: the file is written with handle 0, as one it opened (N2).
             if no_open {
-                st.closed = Some(Instant::now());
+                st.idle(Instant::now());
             } else {
                 st.writers = 1;
             }
@@ -2598,10 +2596,7 @@ impl State {
                 Err(e) => return done(self, Err(e)),
                 Ok(Writable::Wait) => {
                     return self
-                        .copy_wait
-                        .entry(ino)
-                        .or_default()
-                        .push(Box::new(move |s, up| s.setattr(up, ino, set, done)));
+                        .after_copy(ino, Box::new(move |s, up| s.setattr(up, ino, set, done)));
                 }
                 Ok(Writable::Ready(file)) => {
                     if let Err(e) = file.set_len(size) {
@@ -2611,10 +2606,7 @@ impl State {
                     let n = self.nodes.get_mut(&ino).unwrap();
                     // The kernel takes the size of a truncation's reply.
                     (n.size, n.diverged) = (size, false);
-                    let st = n.staged.as_mut().unwrap();
-                    if st.writers == 0 {
-                        st.closed = Some(Instant::now());
-                    }
+                    n.staged.as_mut().unwrap().idle(Instant::now());
                 }
             }
         }

@@ -1133,8 +1133,7 @@ fn an_open_waiting_for_the_thaw_copy_of_a_file_unlinked_meanwhile_gets_the_copy(
     t.fs.release(fh);
     t.fs.forget(o, u64::MAX);
     assert!(t.fs.take_due(true).is_empty(), "no name to journal");
-    let left = std::fs::read_dir(t.fs.staging_dir()).unwrap().count();
-    assert_eq!(left, 0, "the frozen file and the copy are gone");
+    assert_eq!(staged_files(&t), 0, "the frozen file and the copy are gone");
 }
 
 #[test]
@@ -1637,6 +1636,14 @@ fn write_ino(
     rx
 }
 
+fn truncate(t: &T, ino: u64) {
+    let set = SetAttrs {
+        size: Some(0),
+        ..SetAttrs::default()
+    };
+    op(|d| t.fs.setattr(ino, set, d)).unwrap();
+}
+
 fn staged_files(t: &T) -> usize {
     std::fs::read_dir(t.staging.dir()).unwrap().count()
 }
@@ -1664,11 +1671,7 @@ fn a_truncation_then_writes_without_a_handle_fetch_nothing() {
     let t = setup();
     listed(&t, &[(b"f", 12, Kind::File, 4000)]);
     let f = ino(&t, ROOT, "f");
-    let set = SetAttrs {
-        size: Some(0),
-        ..SetAttrs::default()
-    };
-    op(|d| t.fs.setattr(f, set, d)).unwrap();
+    truncate(&t, f);
     assert_eq!(now(&write_ino(&t, f, 0, false, b"new")), Ok(3));
     assert!(t.up.take().is_empty(), "none of the old content");
     let (done, read) = answer();
@@ -1683,11 +1686,7 @@ fn a_file_written_without_a_handle_is_journaled_after_its_last_write() {
     let t = setup();
     listed(&t, &[(b"f", 12, Kind::File, 0)]);
     let f = ino(&t, ROOT, "f");
-    let set = SetAttrs {
-        size: Some(0),
-        ..SetAttrs::default()
-    };
-    op(|d| t.fs.setattr(f, set, d)).unwrap();
+    truncate(&t, f);
     now(&write_ino(&t, f, 0, false, b"a")).unwrap();
     assert!(t.fs.take_due(false).is_empty(), "written just now");
     std::thread::sleep(crate::fs::UPLOAD_DELAY / 2);
@@ -1751,9 +1750,9 @@ fn every_entry_counts_a_lookup_until_forgotten() {
     listed(&t, &[]);
     let (o, fh) = write_file(&t, "o", b"x");
     t.fs.release(fh);
-    // Two more entries: a LOOKUP and a READDIRPLUS.
+    // Two more entries.
     assert_eq!(ino(&t, ROOT, "o"), o);
-    t.fs.looked_up(&[o]);
+    assert_eq!(ino(&t, ROOT, "o"), o);
     op(|d| t.fs.unlink(ROOT, b"o", false, d)).unwrap();
     t.fs.forget(o, 2);
     assert_eq!(staged_files(&t), 1, "one lookup left");
