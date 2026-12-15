@@ -1,0 +1,15 @@
+# Tasks
+
+Needs native-protocol task 9.12's finding (design.md Context). Unit tests on each side; the smoke
+suite and a refusal check against a Linux build host; rate runs from a client to a Linux build
+host over a LAN link and a WAN link.
+
+## 1. Lanes over ssh
+
+- [ ] 1.1 Settings and protocol (design.md L1, L2): `--lanes`, `lanes` per host, LocalHello's `lanes`, RemoteHello's `lane_socket` and `lane_token`, `LANES` offered; verify with settings and wire-compatibility tests (an older peer ignores the new fields)
+- [ ] 1.2 Lane socket and stub (L3, L5): the agent's socket directory checks, stale socket removal, the accept thread telling stubs from CONNECT, `acola-agent lane`; verify with acola-remote unit tests: a lane with a wrong token or none is closed, a stub's descriptors carry a lane, a refused directory turns lanes off, stale sockets go and live ones stay
+- [ ] 1.3 Forwarding and fallback (L4, L5): `-O forward`, the 10 s first-frame wait, the stub after a refused forward or a failed first lane, lane 0 alone after a failed stub, `-O cancel`, the forwards file and its stale entries; verify with acola-link unit tests on the decision and the forwards file, and an acola test that a lane closed before its first frame falls back
+- [ ] 1.4 Routing and the end (L6, L7): the lane sets, room checks, EXIT after the extra lanes close, the client waiting for their ends; verify with an in-process session test over socket pairs with 3 extra lanes: the results equal one lane's, C4 and U4 bytes only on lanes 1–3
+- [ ] 1.5 Statistics (L8); verify with a stats line test
+- [ ] 1.6 Functional checks against a Linux build host: the smoke suite with `--lanes 4`; a user-level sshd with `AllowStreamLocalForwarding no` on a high port, where `--lanes 4` runs on the stub with the same results; after each, no forward in the master and no socket file on either side
+- [ ] 1.7 Rate: one lane against `--lanes 4` over a LAN link and over a WAN link, a large upload and a large push (counter: wall time, MB/s on the bulk lanes); record in native-protocol design.md D4 and close native-protocol task 9.3's ssh part

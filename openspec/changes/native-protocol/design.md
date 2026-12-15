@@ -219,11 +219,11 @@ background and in predicted order (D12).
     104-byte macOS limit; acola checks the whole path's length as it does the master's. Each lane is a `connect()` to `<local>`: the master opens a new
     `direct-streamlocal@openssh.com` channel and sshd connects it to the agent's socket.
   - Cleanup: at the session's end the client runs `ssh -O cancel -L <local>:<remote>` and removes
-    `<local>`, and the agent removes its socket. After a crash, the next start removes stale
-    sockets on both sides: a socket file in acola's directories that refuses `connect()`
-    (ECONNREFUSED) belongs to no live session. A master that is still running keeps a forward
-    from a crashed session until it exits: acola lists each forward's paths in a file next to
-    the master's socket and cancels those of sessions that are gone.
+    `<local>`, and the agent removes its socket. After a crash, the agent's next start removes
+    socket files of its own that refuse `connect()` (ECONNREFUSED). A master that is still
+    running keeps a forward from a crashed session, and listens on `<local>` for it, so a
+    connect tells nothing there: the client lists each forward with its process id in a file
+    next to the master's socket, and cancels those whose process is gone (change ssh-lanes L4).
 - Detection: `-O forward -L` sets up only the local listener; sshd sees the forward only when a
   lane opens its channel. So the `-O forward` exit status (255, with the master's message on
   stderr) reports only local failures, such as a path in use or too long. Refusal shows when the
@@ -234,16 +234,23 @@ background and in predicted order (D12).
   failure the client cancels the forward and opens the lanes with the stub below; the build does
   not fail, and with the stub failing too it runs on lane 0 alone.
 - Fallback, the stub: each lane is another ssh session on the master, running
-  `acola-agent --lane <session> <token>`, which connects to the agent's lane socket, presents the
-  token, hands its stdin and stdout over with SCM_RIGHTS, and exits. sshd keeps a session's
-  channel open while another process holds its output pipe (why `ssh host 'cmd &'` hangs), so
-  output from the build host keeps flowing. Input may not: OpenSSH's `session.c` marks the
-  channel's write side failed when the session's process exits, which would drop data to the
-  build host and EOF on it. Task 9.12 checks both directions, EOF and close on the OpenSSH versions
-  of the 2-CPU and many-core hosts; if input stops after the exit, the stub stays alive until the
-  lane closes, as the first plan had it, and this point records which [?] task 9.12.
-- `--stats` and `acola --explain` name the lane mechanism that ran (`streamlocal`, `stub`,
-  `tcp`, or none) and, after a fallback, why.
+  `acola-agent lane <socket>`, which connects to the agent's lane socket and hands its stdin and
+  stdout over with SCM_RIGHTS; the lane then presents the token in CONNECT, as a streamlocal lane
+  does. The stub stays alive until the agent drops its connection at the lane's end [v] (task
+  9.12, 2026-12-15, `tests/checks/ssh-stub-lane` from the Intel Mac client's OpenSSH 10.5p1
+  through a master to the development host and the 2-CPU VM, both OpenSSH 10.2p1):
+  - with the stub gone, output from the build host still flows, but input stops at once: the
+    process holding the descriptors reads EOF as the stub exits, and the client's data is
+    dropped. OpenSSH's `session.c` marks the channel's write side failed when the session's
+    process exits; 8.9p1 and 9.9p1 have the same code;
+  - with the stub alive, 4 MiB cross each way after the handover, the client's EOF reaches the
+    build host, and the channel closes once the stub exits. A closed output reaches the client
+    only then: sshd forwards no EOF from a session whose process lives (`ssh host 'exec 1>&-;
+    sleep 4'` gives EOF after 4 s). So the agent ends a stub lane by dropping the stub's
+    connection.
+- `--stats` names the lane mechanism that ran (`streamlocal`, `stub`, `tcp`, or none) and,
+  after a fallback, why; so will `acola --explain`. The design of lanes over ssh is change
+  ssh-lanes.
 - Channels on one master share its TCP flow, its congestion window and the cipher process of ssh
   and of sshd, so ssh lanes lift only the per-channel window limit below. Separate TCP flows are
   the `tcp` transport's job (task 8.2).
