@@ -59,9 +59,8 @@ output_store = "encrypted"          # disk | encrypted | tmpfs
 output_store_fallback = "disk"
 presets = ["cargo"]                 # replaces detection
 output_dirs = ["out", { dir = "obj", var = "OBJDIR" }]
-returns = ["*.bin", { pattern = "bin/*", kind = "executable" }]  # relative to out/
-keep = ["tmp/**"]
-fetch = [{ from = "linux/arch/x86/boot/bzImage", to = "out/" }]
+pull_files = ["out/*.bin", { pattern = "out/bin/*", kind = "executable" }]  # from the tree root
+keep = ["out/tmp/**"]
 push = [{ from = "kernel.config", to = "linux/.config" }]
 vars = { CFLAGS = "-O2" }
 breadth = false                     # no listings pushed ahead (native-protocol D12)
@@ -75,11 +74,10 @@ enabled = false
 
 - The project config is `.acola` (TOML, no extension) in the tree root. It replaced
   `.acola.toml`, and the plain list `.acola-scratch` became the top-level `output_dirs`. Those
-  directories take the top-level `returns` and `keep` like any other rule: with no top-level
-  `returns`, nothing of theirs comes back. A file comes back by the rules of the innermost
-  output directory holding it, so a directory listed inside a preset's (`target/tools` inside
-  `target/`) keeps its own rules; a directory named by several rules takes any of theirs. This
-  replaces `.acola-scratch`'s sealed rule.
+  directories take the top-level `pull_files` and `keep`: with no `pull_files`, nothing of
+  theirs comes back. Patterns are relative to the tree root, as `push_files` (change pull-files,
+  P2); the top-level rules apply to every output directory, a preset's to its own. This replaces
+  `.acola-scratch`'s sealed rule.
 - A tree's `scratch/` on the host becomes its `output/` at the next build, so warm state stays. A
   tree with `.acola-scratch` or `.acola.toml` but no `.acola` builds with a warning naming `.acola`.
 
@@ -97,17 +95,17 @@ enabled = false
 | Python (uv, pip, Poetry, Hatch, PDM; maturin, scikit-build-core, setuptools extensions) | `pyproject.toml`, `setup.py` | `.venv/`, `build/`, `.tox/`, `.nox/`, `.pytest_cache/`; bytecode under the output root through `PYTHONPYCACHEPREFIX` | `dist/` (wheels, sdists) | `~/.cache/uv`, `~/.cache/pip` |
 | Meson | `meson.build` | the build directory (`build/`, `builddir/`), `subprojects/packagecache/` | executables, libraries, `compile_commands.json` (T5) | — |
 | Zig | `build.zig` | `.zig-cache/` | `zig-out/` | `~/.cache/zig` |
-| SwiftPM | `Package.swift` | `.build/` | products named in `fetch` (default: the executables of `.build/release/` and `.build/debug/`) | `~/.cache/org.swift.swiftpm` |
+| SwiftPM | `Package.swift` | `.build/` | products named in `pull_files` (default: the executables of `.build/release/` and `.build/debug/`) | `~/.cache/org.swift.swiftpm` |
 | sbt (Scala) | `build.sbt` | `target/` and `project/target/` in each module | `*.jar` in `target/scala-*/` | `~/.ivy2`, `~/.cache/coursier`, `~/.sbt` |
 | Mix (Elixir), rebar3 (Erlang) | `mix.exs`, `rebar.config` | `_build/`, `deps/` | releases in `_build/<env>/rel/` | `~/.hex`, `~/.mix`, `~/.cache/rebar3` |
-| Linux kernel | `Kbuild` and `MAINTAINERS` | `$ACOLA_OUTPUT/linux` as `KBUILD_OUTPUT` | the images named in `fetch` (default: `arch/*/boot/*Image`) | — |
-| FreeBSD src | `Makefile.inc1` and `sys/conf` | `$ACOLA_OUTPUT/obj` as `MAKEOBJDIRPREFIX` | the files named in `fetch` | — |
+| Linux kernel | `Kbuild` and `MAINTAINERS` | `$ACOLA_OUTPUT/linux` as `KBUILD_OUTPUT` | `arch/*/boot/*Image` (open: change pull-files pulls only from in-tree output directories, so the object directory moves into the tree) | — |
+| FreeBSD src | `Makefile.inc1` and `sys/conf` | `$ACOLA_OUTPUT/obj` as `MAKEOBJDIRPREFIX` | the kernel (open, as for Linux) | — |
 
 - Presets that point a tool at the output root do it through variables the tool reads
   (`KBUILD_OUTPUT`, `MAKEOBJDIRPREFIX`), never by changing its command line.
 - Host caches are the host user's own (`~/.cargo/registry`, `~/.m2`); they are not tree content
   and are shared by the user's trees, as on a local machine.
-- Several presets can apply (a Cargo workspace with a `Makefile`); their output directories and fetch
+- Several presets can apply (a Cargo workspace with a `Makefile`); their output directories and pull
   rules add up.
 - .NET: MSBuild's worker nodes and the Roslyn compiler server (`VBCSCompiler`) outlive a build. In
   one-shot mode the preset sets `MSBUILDDISABLENODEREUSE=1` and `UseSharedCompilation=false`
@@ -123,8 +121,8 @@ enabled = false
 - Without a preset yet, configured in `.acola` until users ask for one: Android (Gradle with
   the Android SDK from a build environment), Haskell (cabal's `dist-newstyle/`, stack's
   `.stack-work/`), OCaml (dune's `_build/`), Dart and Flutter (`.dart_tool/`, `build/`), and Bazel
-  (unchanged; its output base is in the host user's cache, so outputs come back through fetch
-  rules).
+  (unchanged; its output base is in the host user's cache, so nothing of it comes back unless the
+  output base is placed in the tree).
 
 ### T4. The persistent output root
 
@@ -135,10 +133,10 @@ enabled = false
   place in the tree (native-protocol D23). Out-of-tree outputs (a kernel's output directory,
   FreeBSD's object tree, a CMake `-B` directory outside the tree) go under it by preset or by the
   user's variables.
-- Fetch rules copy chosen files from the output root into the local tree after the build, before acola
-  exits, as other results are (native-protocol D13):
-  `fetch = [{ from = "linux/arch/x86/boot/bzImage", to = "out/" }]`, paths relative to the
-  output root. A fetched file that did not change since the last fetch is not sent again.
+- Out-of-tree outputs have no tree path, so `pull_files` cannot name them (change pull-files,
+  P1, which replaced `fetch` rules): a preset whose files are wanted locally places its output
+  directory in the tree instead, where a local build would leave it, and pulls from there.
+  Open for the kernel and FreeBSD presets.
 - `acola --clean-output [HOST]` empties a tree's output root.
 
 ### T10. Where output directories are stored
@@ -225,7 +223,7 @@ text. The setting `output_store` per host or tree picks the store:
 - Linux kernel: `make` with `KBUILD_OUTPUT` under the output root, so the source tree stays clean (Kbuild
   refuses an out-of-tree build when the source tree has a `.config`). The configuration lives in
   the output directory: `make defconfig`, `make olddefconfig` with a `.config` copied there by a
-  fetch rule in reverse (`push = [{ from = "kernel.config", to = "linux/.config" }]`), or a
+  pull rule in reverse (`push = [{ from = "kernel.config", to = "linux/.config" }]`), or a
   `KCONFIG_CONFIG` file in the tree. Cross builds use `ARCH` and `CROSS_COMPILE` or `LLVM=1` from a
   build environment (build-environments E5).
 - FreeBSD: on a FreeBSD host, `make buildworld buildkernel` with `MAKEOBJDIRPREFIX` under the output root. On
@@ -239,10 +237,10 @@ text. The setting `output_store` per host or tree picks the store:
 ### T7. `acola init` and `--explain`
 
 - `acola init` detects presets and writes a commented `.acola` with the host, output directory,
-  fetch, test (T11) and environment entries that apply, each commented out where the default is
+  pull, test (T11) and environment entries that apply, each commented out where the default is
   right.
 - `acola --explain [HOST] [-- CMD]` prints, for the build it would run: the tree root and id,
-  presets, output directories and fetch rules, the environment (build-environments), and which shim or
+  presets, output directories and pull rules, the environment (build-environments), and which shim or
   command runs. When CMD is a test stage (T11), it also prints the target the tests will run for,
   any override or fallback, and where each report will land.
 
@@ -298,7 +296,7 @@ is whether the host can run the test binaries. Usually it can, because the host'
 builds for the host and nobody sets a target.
 
 **The test stage in presets.** Each preset (T3) names the commands that run its tests and the
-reports they write. acola uses the list for three things: report fetching and path rewriting,
+reports they write. acola uses the list for three things: pulling reports back and path rewriting,
 the target check below, and `--explain`. Any other command runs as a build does.
 
 | Preset | Test stage | Reports in output directories that come back |
@@ -330,11 +328,11 @@ the target check below, and `--explain`. Any other command runs as a build does.
   - Anything else at a report path (HTML, JaCoCo XML, text, JSON) comes back unrewritten.
 
   `[test] reports` adds globs relative to the tree root, as `{ path, format }`. Report paths
-  under an output directory come back like fetched files (T4), and the rest come back as any output
+  under an output directory come back like pulled files (T4), and the rest come back as any output
   does.
 - Build-only forms (`cargo test --no-run`, `go test -c`) keep any pinned target, with neither
   override nor fallback, since they run nothing.
-- The output and the exit code pass through as they do for builds (native-protocol D21). Fetch
+- The output and the exit code pass through as they do for builds (native-protocol D21). Pull
   rules, and so the reports, run whatever the exit code, since reports matter most when tests
   fail. acola still exits with the command's code. Snapshot files the tool writes in the tree
   (insta's `.snap.new`, Jest's `__snapshots__/`) come back as any output does.
@@ -396,7 +394,7 @@ the target check below, and `--explain`. Any other command runs as a build does.
 
   | Tool | Override |
   |---|---|
-  | Cargo | `CARGO_BUILD_TARGET=<host triple>`, which beats `build.target` in config files [v] below; outputs go to `target/<host triple>/`, which the Cargo fetch rules leave out for that run (T3), since they do not run on the client |
+  | Cargo | `CARGO_BUILD_TARGET=<host triple>`, which beats `build.target` in config files [v] below; outputs go to `target/<host triple>/`, which the Cargo pull rules leave out for that run (T3), since they do not run on the client |
   | Go | `GOOS` and `GOARCH` set to `go env GOHOSTOS GOHOSTARCH`, which beats the `go env -w` file. `GOARM`, `GOAMD64`, `CC` and `CGO_ENABLED` are unset in the variables; values from the `go env -w` file stay, and the override line names them |
   | .NET | `-p:RuntimeIdentifier=<host rid>` added to `dotnet test`: a global property, which beats one set in a project file, while a variable does not. Whether it works on a solution as well as on a project is [?] task 3.4 |
   | CMake | the one exception to "variables only": acola configures a second build directory under the output root with the original cache entries minus `CMAKE_TOOLCHAIN_FILE`, `CMAKE_SYSTEM_NAME`, `CMAKE_SYSTEM_PROCESSOR`, `CMAKE_SYSTEM_VERSION`, `CMAKE_CROSSCOMPILING_EMULATOR`, `CMAKE_FIND_ROOT_PATH*` and the compiler and sysroot entries, builds there, and runs `ctest --test-dir` there, even for a plain `ctest`; the override line says so. Reports come from that directory and land where they would from the original build directory. With vcpkg, its toolchain file stays, the chainloaded one goes, and `VCPKG_TARGET_TRIPLET` becomes the host's triplet |
@@ -504,7 +502,7 @@ lib.rs.
   `cargo acola`: cold build, `target/` stays remote, the incremental build compiles only the
   edited crate. smoke.sh's other checks run `make`, `go` and `sh`, which `cargo acola` cannot;
   smoke.sh itself passed with this change's client and agent.)
-- It has no logic of its own beyond that: presets, output directories and fetch rules are the
+- It has no logic of its own beyond that: presets, output directories and pull rules are the
   `acola` client's (T3), so `cargo acola build` and `acola HOST -- cargo build` do the same.
 - Unlike the `cargo` shim (T2), it needs no PATH change and no `ACOLA=1`: the subcommand itself
   is the switch.
@@ -562,7 +560,7 @@ lib.rs.
 
 ## Migration Plan
 
-- After native-protocol's M1: presets, shims, output directories, fetch, checks and scans, unit tests,
+- After native-protocol's M1: presets, shims, output directories, pull rules, checks and scans, unit tests,
   `init`, `--explain`, examples (groups 1–3). Task 1.4 needs only the prototype.
 - After M4 and build-environments' image provider: large trees (group 4).
 

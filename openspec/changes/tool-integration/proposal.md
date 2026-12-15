@@ -23,7 +23,7 @@ case, out-of-tree output directories, and tens of thousands of files read per bu
   back, which caches live in the host user's home.
 - A persistent output root per tree on the host (`$ACOLA_OUTPUT`), for in-tree output
   directories and for out-of-tree outputs such as a kernel's `O=` directory or FreeBSD's
-  `MAKEOBJDIRPREFIX`, with rules that fetch chosen artifacts back.
+  `MAKEOBJDIRPREFIX`, with rules that pull chosen artifacts back (`pull_files`, change pull-files).
 - Local paths in outputs that name files (`compile_commands.json`), and on Linux hosts an option to
   mount the tree at the same path as on the local machine.
 - Large trees: the Linux kernel, FreeBSD's buildworld and buildkernel (on a FreeBSD host, or
@@ -43,7 +43,7 @@ case, out-of-tree output directories, and tens of thousands of files read per bu
 ### New Capabilities
 
 - `build-tool-integration`: unmodified builds of popular tools, the shim switch, the Cargo subcommand, presets, the
-  persistent output directories, artifact fetching, paths in outputs, unit tests on the build
+  persistent output directories, artifact pulling, paths in outputs, unit tests on the build
   host, and large source trees.
 
 ### Modified Capabilities
@@ -52,7 +52,7 @@ None: the capabilities this builds on are not archived yet.
 
 ## Impact
 
-- Code: presets, shims, `acola init` and `--explain` in the client; the output root, fetch rules
+- Code: presets, shims, `acola init` and `--explain` in the client; the output root, pull rules
   and the same-path mount in the agent.
 - Users: nothing to change in projects; an optional `.acola`.
 - Hosts: the tools themselves come from the host or from a build environment (change

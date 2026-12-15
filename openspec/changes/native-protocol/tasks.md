@@ -70,7 +70,7 @@ When this change is archived, its open group-11 tasks move to
 - [ ] 6.5 Local Linux: VALIDATE bulk check; verify on a Linux checkout that an edit between runs is seen and the check shows in the statistics
 - [ ] 6.6 Kept outputs (design.md D25): encrypted output store per tree, NodeRef and version in APPLIED, reads served from it while the local file is unchanged, caps and `keep_outputs`; verify the result-writeback "Kept outputs" scenarios, and record the default caps from the corpus's output sizes
 - [ ] 6.7 M2 gate, from an older Intel Mac client to a many-core Linux build host over a WAN link: on every corpus project, a second unchanged run sends no directory requests for directories the first run used, and an incremental build after one edited source sends no output content back down (counters: directory requests, bytes down); record in design.md
-- [ ] 6.8 Returns from output directories (design.md D25): files of output directories that `returns` names come back at their own paths and stay on the host; planned as change output-returns; verify by that change's tasks, its smoke-suite checks passing on a Linux build host
+- [ ] 6.8 Returns from output directories (design.md D25): files of output directories that `pull_files` names come back and stay on the host; planned as change pull-files; verify by that change's tasks, its smoke-suite checks passing on a Linux build host
 
 ## 7. Predictive push (M3, M4)
 

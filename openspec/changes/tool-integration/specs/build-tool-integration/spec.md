@@ -166,13 +166,12 @@ to override every preset entry, and `acola --explain` SHALL show what applies.
 
 ### Requirement: Persistent output root
 Each tree SHALL have one output root on the build host, given to the build as
-`ACOLA_OUTPUT`, kept between sessions until the tree's host state expires. Fetch rules SHALL copy
-named files from it into the local tree before acola exits.
+`ACOLA_OUTPUT`, kept between sessions until the tree's host state expires.
 
 #### Scenario: Out-of-tree output kept
 - **WHEN** a build writes its objects under `$ACOLA_OUTPUT/obj`, and the same build runs again
   with no changes
-- **THEN** the second run finds the objects up to date, and fetched files are not sent again
+- **THEN** the second run finds the objects up to date, and nothing of the output root is sent to the client
 
 ### Requirement: Output store
 The output root SHALL be stored on disk, encrypted on disk with a key derived from the tree key
@@ -208,7 +207,7 @@ made directly on the host.
 #### Scenario: Kernel image
 - **WHEN** `make defconfig bzImage` runs through acola in a Linux kernel tree on a case-sensitive
   volume, with `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_USER` and `KBUILD_BUILD_HOST` fixed
-- **THEN** the fetched `bzImage` is byte-identical to one built directly on the host from the same
+- **THEN** the pulled `bzImage` is byte-identical to one built directly on the host from the same
   commit and settings
 
 #### Scenario: Case-insensitive volume
@@ -223,7 +222,7 @@ output root and installs only into a staging root.
 #### Scenario: Kernel from a Linux host
 - **WHEN** `tools/build/make.py TARGET=amd64 TARGET_ARCH=amd64 buildkernel` runs through acola
   against the build host in a FreeBSD source tree
-- **THEN** the build succeeds, and the fetched `kernel` file is a FreeBSD amd64 kernel
+- **THEN** the build succeeds, and the pulled `kernel` file is a FreeBSD amd64 kernel
 
 ### Requirement: Easy start
 `acola init` SHALL write a `.acola` for the detected tools with every entry explained, and

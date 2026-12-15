@@ -1,0 +1,275 @@
+# Design: Pull files from output directories
+
+## Context
+
+- Output directories (native-protocol D23, D24) are bind mounts in the build's namespace from
+  the tree's directory on the host's disk; the build's writes there never reach acola's FUSE
+  file system, so the agent sees no close and nothing comes back. Locally they are empty
+  directories [v] 2026-12-15, the smoke suite's "target/ stays remote" checks and
+  `crates/acola-remote/src/platform/ns.sh`.
+- `returns`, `keep` and `kind` are parsed from `.acola` and preset rules, and
+  `Plan::comes_back(rel, executable)` decides whether a written file comes back: by the rules of
+  the innermost output directory holding it, patterns relative to that directory, `keep`
+  excluded [v] 2026-12-15, by reading `crates/acola-tools/src/plan.rs` and its tests. No agent or
+  client code calls it [v] 2026-12-15, by search on main and on overlay-mode's branch.
+- `returns` patterns and `push_files` are compiled by the same function (`plan::glob_set`,
+  globset with `literal_separator`): `**` crosses directories, `*`, `?`, `[...]` and `{a,b}`
+  stay within one name [v] as above. `push_files` is relative to the tree root and takes a
+  pattern that names a directory as naming every file below it; `comes_back` matches file paths
+  only [v] as above.
+- `fetch` (tool-integration T4) copies files named by path relative to the output root to a
+  local path after the build; parsed, used only by the kernel preset's default, by no build yet
+  [v] as above.
+- Results (D13): CREATE and CLOSE_WRITE in the journal, WDATA uploads 100 ms after the last
+  close, BLAKE3 in CLOSE_WRITE for files of 1 MiB or more so the client keeps an equal file
+  (`hashed` in APPLIED), apply by temporary file and rename, conflicts with local edits kept and
+  set aside as `NAME.acola-build-ID` with exit 70. APPLIED reports each output's local version
+  after the apply (D25).
+- overlay-mode (implemented on its own branch, V13) keeps host outputs at their tree paths in
+  `~/.acola/work/<tree id>/upper/` in both modes (V12), carries `outputs` in RUN, and copies
+  back by replaying the upper layer's entries into the FUSE file system's write path, so D13's
+  journal and uploads carry them. Its V2 says a file that `returns` names comes back and also
+  stays in the upper layer; its V3 plans an inotify watcher on the upper layer (task 3.3).
+- SwiftPM: `swift test --skip-build` on macOS runs the test bundle
+  `.build/<triple>/debug/<Package>PackageTests.xctest` and the resource bundles
+  `.build/<triple>/debug/<Package>_<Target>.bundle` beside it; `.build/debug` is a symlink to
+  the triple's directory. Which other files under `.build` it reads before running (build
+  description, workspace state) [?] task 6.1.
+- SwiftPM's generated resource bundle accessor (`Bundle.module`) looks for the bundle beside the
+  main bundle and then at the absolute path where the build put it. For an `.xctest` run by
+  `xctest` the first lookup misses, so a bundle built at the host's mount path is not found on
+  the client [?] task 6.1.
+
+## Goals / Non-Goals
+
+- Goals: chosen files of output directories come back at their own paths; heavy intermediates
+  stay on the host; a file is not sent again while unchanged; removed outputs do not leave stale
+  local copies acola put there; one pattern model with `push_files` and overlay-mode.
+- Non-goals: rewriting host paths baked into pulled files (the planned change that builds at
+  the client's path); pulling empty directories; keeping hard links between pulled files (each name comes back as a
+  file).
+
+## Decisions
+
+### P1. The name: `pull_files`
+
+- `pull_files` replaces `returns` in `.acola` and presets. It pairs with `push_files`: push
+  sends contents from the client to the host ahead of the build, pull brings outputs from the
+  host back; both name the direction from the client. Same pattern rules, same anchor (P2).
+- Not `copy_back`: overlay-mode's copy-back moves results off the host (they leave the upper
+  layer once the client confirms), while a pulled file is copied and stays on the host for
+  incremental builds.
+- Not `returns`: its patterns were relative to each output directory, so the natural
+  `.build/*/debug/*.xctest` matched nothing. The setting has no users yet (nothing reads it), so
+  the rename costs only the parser, the presets and the designs that name it. A `.acola` with
+  `returns` fails with an error naming `pull_files`, as every unknown key fails.
+- acola stands in for a local build: a pulled file is where the same build run locally would
+  have left it, and nothing else. What uses it afterwards (copying it to `dist/`, packaging,
+  `swift test --skip-build`) runs locally, outside the build, after acola exits; the build
+  command does not change for acola.
+- So no `to`, and `fetch` goes: a file lands only at its own path, and no two patterns land on
+  one local path. `fetch` existed only because tool-integration's kernel and FreeBSD presets
+  move the object directory out of the tree, under the output root (`KBUILD_OUTPUT`,
+  `MAKEOBJDIRPREFIX`), where a file has no local path. A local build would leave it at
+  `$KBUILD_OUTPUT` or in the tree; with the object directory in the tree as an output
+  directory (`make O=build`, `output_dirs = ["build"]`, `pull_files =
+  ["build/arch/*/boot/*Image"]`), or a plain in-tree build in the overlay mode, the image comes
+  back at that path with no fetch. Out-of-tree output directories are not pulled from.
+  `.acola` with `fetch` fails with an error naming `pull_files`. `push` (a file copied into the
+  output root before the build) is unchanged.
+- The words: an output directory (or, in the overlay mode, a host output) stays on the host;
+  `pull_files` names files of it that also come back; copy-back is overlay-mode's moving of
+  everything else. A file is never both pending copy-back and pulled.
+
+### P2. Patterns
+
+- Compiled with `plan::glob_set` and matched against the path from the tree root, exactly as
+  `push_files`: `**` crosses directories; `*`, `?`, `[...]` and `{a,b}` stay within one name; a
+  pattern that names a directory names every file below it, so `.build/*/debug/*.xctest` takes
+  the whole bundle.
+- Entries are `"glob"` or `{ pattern = "glob", kind = "executable" | "library" | "artifact" |
+  "any" }`, `kind` tested on each file; `keep` excludes, as today, now also from the tree root.
+- Only files in output directories are pulled; elsewhere everything the build writes comes back
+  anyway. A pattern that can match nothing inside an output directory (`dist/*` with
+  `output_dirs = ["target"]`) is a warning when `.acola` is checked.
+- Which rules apply: the tree's own `pull_files` apply to every output directory, the presets'
+  included (`pull_files = ["target/release/app"]` with the Cargo preset); a preset's apply to its
+  own output directories. Presets write their patterns from the tree root: Maven's
+  `**/target/*.{jar,war,ear}`, Cargo's `target/{release,debug}/*` and
+  `target/*/{release,debug}/*` (executables and libraries).
+- No `pull_files`, no pulls: today's behaviour.
+
+```toml
+# SwiftPM, cross-built for macOS
+output_dirs = [".build"]
+pull_files = [".build/debug", ".build/*/debug/*.xctest", ".build/*/debug/*.bundle",
+              { pattern = ".build/*/debug/*", kind = "executable" }]
+
+# Cargo
+output_dirs = ["target"]
+pull_files = [{ pattern = "target/release/*", kind = "executable" }]
+
+# Maven, in each module
+output_dirs = [{ marker = "pom.xml", dir = "target" }]
+pull_files = ["**/target/*.jar"]
+```
+
+### P3. Where pulled files land
+
+- At the same path relative to the tree root in the client's tree; missing parent directories
+  are created. The rest of the output directory stays as it is locally (empty, or holding
+  earlier pulls).
+- The build never sees the local copies: in plain mode the bind mount hides the local directory,
+  in the overlay mode the directory host output is opaque. So a pull does not change what the
+  build reads, and the breadth walk and `push_files` keep skipping output directories (D12).
+- Files keep the build's mode (without setuid and setgid, as D13) and mtime; symlinks come back
+  as symlinks with their target unchanged. A symlink whose target is absolute and inside the
+  build's mount path is sent with a warning naming it: it resolves only on the host, unless the
+  tree builds at the client's path (P10).
+- Pulled files are not added to D25's kept outputs: the host already has them in the output
+  directory, and the build never reads them through acola's file system.
+
+### P4. When they are sent
+
+- End scan, on every build host: after the build exits and before EXIT, the agent walks each
+  in-tree output directory, skipping subdirectories no pattern can reach (a pattern's leading components
+  matched name by name; `**` reaches everything below), and pulls each matching file that
+  differs from the manifest (P5). This scan is the truth: everything else is an early start.
+- Streaming, on Linux build hosts: the agent watches output directories with inotify
+  (`IN_CLOSE_WRITE`, `IN_MOVED_TO`, `IN_CREATE` for new directories, added before the directory
+  is listed), only directories a pattern can reach, and pulls a matching file 100 ms after its
+  last close or move, as D13 uploads; a later close pulls it again. This is the upper-layer
+  watcher of overlay-mode V3 (task 3.3) pointed at `upper/` in both modes (V12): one watcher,
+  built once, by whichever change gets there first. A watch limit or queue overflow leaves
+  everything to the end scan. Behind the remote platform layer (D23); other hosts have the end
+  scan only.
+- acola exits after the last pulled file is applied, as for other results (D13). A build ended
+  by a signal is scanned too: its files come back as they are, as a killed local build leaves
+  them. A lost connection pulls nothing more; the next build's scan sends what the manifest does
+  not record as applied.
+- Removals (P7) happen only at the end scan, never from the watcher: linkers and SwiftPM replace
+  files by writing a new one and renaming, and a streamed removal would delete a local copy that
+  is about to come back.
+
+### P5. Not sending unchanged files
+
+- The agent keeps a manifest per tree at `~/.acola/work/<tree id>/pull/manifest`, outside
+  `upper/` so that neither mode's layer holds it: per pulled path, the host file's key (device,
+  inode, size, mtime and ctime in nanoseconds), its content id (BLAKE3), and the client's version
+  after the apply as APPLIED reported it (D25).
+- A matching file is skipped when its host key equals the manifest's and the client's current
+  version equals the recorded one. The agent gets the client's version by a lookup through its
+  own file system, as overlay-mode V13 does; D11's metadata cache answers most of them without a
+  round trip.
+- A file whose host key changed is hashed; with the same content id and the client's version
+  unchanged it is skipped and only its key updated (a relink that wrote identical bytes).
+- Otherwise it is pulled. A file of 1 MiB or more carries its BLAKE3 in CLOSE_WRITE, so a client
+  that already has the content (a local copy restored by hand, a manifest lost) keeps it without
+  WDATA (D13).
+- The manifest is replaced by temporary file and rename after the session's last APPLIED; a
+  missing or unreadable manifest is empty, which costs one resend of small files and a hash
+  check of large ones. It goes with the tree's host state (expiry, `--forget`).
+- Rejected: content hashes alone. Hashing every matching file at every build reads all of them
+  (a large test bundle at each run); the host key skips the unchanged ones without reading.
+
+### P6. How they travel
+
+- A pulled file is replayed into the agent's result path as a new result (CREATE or a write over
+  the existing node, then CLOSE_WRITE and WDATA), as overlay-mode V13 replays copy-back. No new
+  message: the journal, uploads, hash check, apply, conflict rules and APPLIED are D13's.
+- The content is snapshotted into the session's staging first: a reflink (`FICLONE`) where the
+  host's file system has it, else a copy. Plain-mode sessions of one tree run side by side (D23),
+  and another session can rewrite the file while it uploads; staging's copy cannot change under
+  the hash in CLOSE_WRITE. The cost is one copy of the pulled bytes on the host's disk.
+- The base for the conflict check (D13) is the client's version from P5's lookup: a local file
+  changed after that lookup and before the apply is kept, the build's file goes beside it as
+  `NAME.acola-build-ID`, and acola exits 70. A local copy changed between builds is replaced, as
+  any build output replaces what was there before.
+- RUN carries the tree's pull rules, as overlay-mode V13's RUN carries `outputs`, so presets
+  (tool-integration T3) feed it later without another source. A capability bit (D5) says the
+  agent pulls files; with an agent that lacks it and a non-empty `pull_files`, the client stops
+  before the build and names `acola --install`, rather than build without the files.
+
+### P7. Files removed on the host
+
+- At the end scan, a manifest entry whose host file is gone, or no longer matches (another
+  kind), is removed locally with an UNLINK when the client's current version equals the version
+  the manifest recorded after its apply; the client's D13 checks still apply. A local copy that
+  differs (the user changed it) stays, with one line on stderr; its entry is dropped.
+- Directories below the output directory that the removals leave empty are removed; the output
+  directory itself stays.
+- A pattern taken out of `pull_files`, an output directory taken out of `output_dirs`, or host
+  state removed (expiry, `--forget`, overlay-mode's `--drop-outputs`) drops the entries without
+  touching local files: they are no longer acola's, and a later build that pulls the same bytes
+  keeps them by the hash check.
+
+### P8. The overlay mode
+
+- `outputs` (alias `output_dirs`) says what stays on the host; `pull_files` says which of those
+  files also come back. A pulled file stays in the upper layer, is never in overlay-mode's
+  journal of pending copy-back, and is never removed from the upper layer on confirmation. Only
+  the manifest (P5) records it. overlay-mode's V2 and V3 name `returns` for this and follow the
+  rename.
+- Files kept by a file glob (`"**/*.o"`) are host outputs too, and `pull_files` matches them
+  from the tree root like any other.
+- One walk at the end: overlay-mode's scan of the upper layer (V3) also visits host outputs that
+  a pattern can reach, with P4's pruning; one watcher (P4).
+- overlay-mode V6 drops a kept file whose path the client reports changed since the last
+  session. A pulled file's local copy is created by acola, so before calling a path changed that
+  check compares the client's version with the manifest's: equal means not a local change.
+  Without this, every pull would make the next build rebuild the pulled file. V6's check is not
+  implemented yet (V13); this rule belongs in it.
+- The client's durable apply in the mode (V5, V13) applies to pulled files too: they go through
+  the same applier. An interrupted pull needs no reconcile: the host copy stays, and the next end
+  scan sends it again.
+- In the mode a directory host output is not created in the client's tree (V13); pulling a file
+  below it creates the directories on the way.
+- Plain mode and the mode share the manifest and the upper directory, so switching modes needs
+  nothing here.
+
+### P9. Statistics
+
+- `--stats` gets a line `pulled: N sent (M MB), N unchanged, N kept by hash, N removed, N left
+  (changed locally)`, and `--trace-out` one line per pulled or removed path.
+
+### P10. Host paths baked into pulled files
+
+- A pulled file can hold absolute paths of the build host: SwiftPM's resource bundle accessor
+  falls back to the bundle's build path, executables have rpaths and debug info with the mount
+  path, symlinks may point at it. `pull_files` copies bytes and never rewrites them, so such
+  files fail or misbehave on the client: an `.xctest` whose code uses `Bundle.module` does not
+  find its resources [?] task 6.1.
+- The planned change that builds at the client's path makes the build's mount path the client's
+  path, so these paths resolve on the client too. Pulled test bundles that use resources need
+  that change; `docs/usage.md` says so. This change depends on it for nothing else: the manifest
+  and patterns are relative to the tree root, so they hold at either mount path.
+
+### P11. Hand-over to tool-integration
+
+- Presets' `returns` (T3: Cargo, CMake, Maven, ...) become `pull_files` from the tree root and
+  take effect with this change; tool-integration's design and tasks name `pull_files` now. Its
+  kernel and FreeBSD presets would put their object directory in the tree to pull images (P1);
+  that change decides. T3's SwiftPM row can take the executables, test bundles and
+  resource bundles at their own paths. That change decides its presets' patterns.
+
+## Risks / Trade-offs
+
+- [Lookups of the client's version cost round trips over a WAN link] → D11's cache answers
+  most; the rest go in one batch at the end scan. Task 5.2 counts them.
+- [A broad pattern such as `target/**` pulls a whole output directory] → `--stats` shows the
+  bytes; the same as leaving the directory out of `output_dirs`.
+- [inotify watch limits on a large output directory] → only directories a pattern can reach are
+  watched; overflow falls back to the end scan, with the same results.
+- [The staging copy doubles disk writes for pulled bytes] → only pulled files, at disk speed;
+  reflink removes it where the file system has it.
+- [A stale local copy left after the host state expired] → acola no longer knows it put it
+  there, so it stays; a rebuild pulls the current file over it.
+- [Root-relative presets need `**/target/...` for per-module directories] → `**` reaches every
+  module; the walk's pruning still skips subtrees outside output directories.
+
+## Verification
+
+- Unit tests with fakes (filesystem, clock, watcher, link): pattern matching with directory
+  patterns and kinds, the walk's pruning, the manifest's skip rules, replay as results, the
+  removal rules, the overlay-mode exclusions; the smoke suite with a Cargo tree and a make tree;
+  a SwiftPM check from a Mac client.
