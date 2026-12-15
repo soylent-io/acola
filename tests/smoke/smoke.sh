@@ -82,8 +82,8 @@ for d in $trees; do
 done
 ws=$tmp/smoke
 want='hello from build.rs from derive(Smoke)'
-# Build, copy the binary into the tree, run it from there.
-build='cargo build && mkdir -p dist && cp target/debug/smoke dist/ && ./dist/smoke'
+# Build and run; pull_files brings target/debug/smoke back to the tree.
+build='cargo build && ./target/debug/smoke'
 
 # --- Smoke workspace -------------------------------------------------------
 
@@ -98,10 +98,14 @@ if [ "$rc" -eq 0 ] && [ "$s" -lt 60 ]; then ok "cold build (${s}s)"; else
 fi
 
 out=$(tail -1 "$tmp/cold.log")
-if elf "$ws/dist/smoke" && [ "$out" = "$want" ]; then ok "artifacts in the local tree"; else
-	fail "artifacts in the local tree" "output: $out"
+check "the build runs (output: $out)" test "$out" = "$want"
+if $proto; then
+	skip "pull_files" "prototype: no pull_files"
+else
+	check "pull_files: the executable in the local tree" elf "$ws/target/debug/smoke"
+	check "pull_files: nothing else of target/ is local" \
+		test "$(cd "$ws/target" && find . ! -type d)" = ./debug/smoke
 fi
-check "target/ stays remote" test -z "$(ls -A "$ws/target")"
 
 sleep 1 # mtimes: the edit must be newer than the last build
 sed 's/"{} {}"/"{} {}!"/' "$ws/app/src/main.rs" >"$tmp/main.rs"
@@ -113,6 +117,15 @@ out=$(tail -1 "$tmp/incr.log")
 if [ "$compiled" = "smoke-app " ] && [ "$out" = "$want!" ]; then
 	ok "incremental build rebuilds only the edited crate"
 else fail "incremental build rebuilds only the edited crate" "compiled: $compiled; output: $out"; fi
+
+if ! $proto; then
+	run smoke --stats "$host" sh -c "$build" >"$tmp/again.log" 2>&1
+	pulled=$(sed -n 's/^ *\(pulled:.*\)/\1/p' "$tmp/again.log")
+	check "pull_files: an unchanged build pulls nothing ($pulled)" \
+		sh -c 'case $1 in "pulled: 0 sent (0.0 MB), 1 unchanged"*) ;; *) exit 1 ;; esac' - "$pulled"
+	run smoke "$host" rm target/debug/smoke
+	check "pull_files: removed on the host, removed locally" test ! -e "$ws/target/debug/smoke"
+fi
 
 if $proto; then
 	skip "separate stdout and stderr" "prototype: the build's stdout goes to stderr, stdout carries SFTP"
@@ -207,9 +220,14 @@ hello_c_checks() {
 }
 
 output_checks() {
+	$proto || printf '%s\n' 'output_dirs = ["obj", "bin"]' \
+		'pull_files = [{ pattern = "bin/app", kind = "executable" }]' >"$tmp/output-c/.acola"
 	run output-c "$host" sh -c 'make && make' >"$tmp/output.log" 2>&1
 	check "output dirs: build and incremental rebuild" grep -q "is up to date" "$tmp/output.log"
 	check "output dir objects stay remote" test -z "$(ls -A "$tmp/output-c/obj")"
+	if $proto; then skip "pull_files: bin/app" "prototype: no pull_files"; else
+		check "pull_files: bin/app is local" elf "$tmp/output-c/bin/app"
+	fi
 }
 
 go_checks() {

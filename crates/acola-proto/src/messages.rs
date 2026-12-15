@@ -39,6 +39,16 @@ protocol! {
             Stdout = 1,
             Stderr = 2,
         }
+        /// Which files of a `pull_files` entry come back (change pull-files P2).
+        PullKind {
+            Any = 1,
+            /// An execute bit or `.exe`, not a library.
+            Executable = 2,
+            /// `.so`, `.so.N`, `.dylib`, `.dll`, `.a`, `.lib`, `.rlib`.
+            Library = 3,
+            /// An executable or a library.
+            Artifact = 4,
+        }
         /// A signal for the build's process group (D21), by its POSIX number.
         SigNum {
             Hup = 1,
@@ -83,6 +93,12 @@ protocol! {
         EnvVar<'a> {
             name: &'a [u8],
             value: &'a [u8],
+        }
+        /// An entry of `.acola`'s `pull_files` for RUN (change pull-files P2).
+        PullFile<'a> {
+            /// A glob relative to the tree root; `!` first excludes.
+            pattern: &'a [u8],
+            kind: PullKind,
         }
         /// A lane joining an existing session (D17).
         LaneJoin {
@@ -255,6 +271,12 @@ protocol! {
                                     /// Log the build's waits on the link and send them in EXIT (push hints); absent:
             /// none.
             2 => log_waits: bool,
+            /// In-tree output directories of `.acola`, resolved, relative to the tree root
+            /// (overlay-mode V2); absent: none.
+            4 => outputs: Vec<&'a [u8]>,
+            /// `.acola`'s `pull_files`, in order (change pull-files): files of `outputs` that
+            /// come back after the build; absent: none.
+            6 => pull_files: Vec<PullFile<'a>>,
             /// The client's canonical tree root path, for the build to see the tree at (change
             /// same-path); absent: the host path.
             8 => same_path: &'a [u8],

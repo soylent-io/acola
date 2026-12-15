@@ -118,7 +118,8 @@ pull_files = [".build/debug", ".build/*/debug/*.xctest", ".build/*/debug/*.bundl
 
 # Cargo
 output_dirs = ["target"]
-pull_files = [{ pattern = "target/release/*", kind = "executable" }]
+pull_files = [{ pattern = "target/release/*", kind = "executable" },
+              "!target/release/{deps,build,incremental,.fingerprint,examples}"]
 
 # Maven, in each module
 output_dirs = [{ marker = "pom.xml", dir = "target" }]
@@ -261,6 +262,24 @@ pull_files = ["**/target/*.jar"]
   take effect with this change; tool-integration's design and tasks name `pull_files` now. Its
   kernel and FreeBSD presets install into the tree instead (P1). T3's SwiftPM row can take the executables, test bundles and
   resource bundles at their own paths. That change decides its presets' patterns.
+
+### As implemented
+
+- P4: end scan only. Streaming waits for overlay-mode's watcher (its task 3.3).
+- P5: a file is skipped when the client's file, looked up through the agent's file system, has
+  the host file's size, mtime and permission bits; the pull sets the mtime, and the client
+  applies it. No host key or content id: nothing is hashed. The manifest (size, mode, mtime and
+  symlink target per path, as sent) serves removals only, and is written at the end of the scan.
+  A client file system with coarser mtimes than nanoseconds (FAT, HFS+) gets every file again
+  at each build.
+- P6: the content goes in through the file system's writes, which stage it: that is the
+  snapshot, without reflink. No capability bit: an agent without pulls refuses a `.acola` with
+  `pull_files` (an unknown key) before the build. RUN takes `outputs` (tag 4, overlay-mode's)
+  and `pull_files` (tag 6).
+- P7: a local copy is acola's when it has the manifest's size, mtime and permission bits.
+- P9: the line has `failed` and no `kept by hash`; `--trace-out` has no pull lines yet.
+- Presets' patterns stay relative to their own output directories, so they follow an overridden
+  `output_dirs`; the tree's are from the tree root.
 
 ## Risks / Trade-offs
 

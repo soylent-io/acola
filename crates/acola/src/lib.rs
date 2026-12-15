@@ -458,10 +458,15 @@ fn run_build(
     // The agent reports an invalid `push_files`; here it only means none. The hints leave out
     // what it names even with the walk off.
     let push_files = tree_config.push_files().ok().flatten();
-    let output_dirs = match breadth {
-        0 => Vec::new(),
-        _ => tree_output_dirs(&root, &tree_config).unwrap_or_default(),
+    // The walk skips the output directories; pull_files names files in them.
+    let plan = match (breadth, tree_config.pull_files.is_empty()) {
+        (0, true) => None,
+        _ => acola_tools::Plan::without_presets(&root, &tree_config).ok(),
     };
+    for p in plan.iter().flat_map(|p| p.pull_rules().idle()) {
+        eprintln!("acola: pull_files `{p}` names nothing in an output directory");
+    }
+    let output_dirs = plan.map(|p| p.output_dirs).unwrap_or_default();
     let env = std::env::vars_os()
         .filter(|(k, _)| {
             k.to_str()
@@ -497,8 +502,9 @@ fn run_build(
         push_files: push_files
             .clone()
             .filter(|_| breadth > 0)
-            .map(|m| -> acola_local::breadth::Matcher { Arc::new(move |p: &Path| m.matches(p)) }),
+            .map(|m| -> acola_local::breadth::Matcher { Arc::new(Pushed(m)) }),
         log_waits,
+        pull_files: tree_config.pull_files.clone(),
         store_size,
         fuse_queues,
         lanes,
@@ -706,6 +712,19 @@ fn drop_reasons(stat: impl Fn(&str) -> u64) -> String {
     }
 }
 
+/// `push_files` for the walk.
+struct Pushed(acola_tools::PushFiles);
+
+impl acola_local::breadth::Named for Pushed {
+    fn last(&self, path: &Path, above: Option<usize>) -> Option<usize> {
+        self.0.last(path, above)
+    }
+
+    fn names(&self, last: Option<usize>) -> bool {
+        self.0.names(last)
+    }
+}
+
 /// `--stats` (D15), for stderr after the build's output.
 fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
     let stat = |name: &str| o.stat(name);
@@ -783,6 +802,7 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
         o.failures.len(),
         stat("errors")
     ));
+    lines.extend(pull_line(&o.stats));
     lines.extend(fuse_line(&o.stats));
     lines.push(format!(
         "same_path: {}",
@@ -810,6 +830,22 @@ fn same_path_got(stats: &[(String, u64)]) -> Option<&str> {
     stats
         .iter()
         .find_map(|(n, _)| n.strip_prefix(acola_proto::SAME_PATH))
+}
+
+/// The `--stats` line for `pull_files` (change pull-files P9); none when the agent pulled
+/// nothing for this build.
+fn pull_line(stats: &[(String, u64)]) -> Option<String> {
+    let get = |name: &str| stats.iter().find(|(n, _)| n == name).map(|&(_, v)| v);
+    let sent = get("pull_sent")?;
+    let stat = |name: &str| get(name).unwrap_or(0);
+    Some(format!(
+        "pulled: {sent} sent ({:.1} MB), {} unchanged, {} removed, {} left (changed locally), {} failed",
+        stat("pull_bytes") as f64 / 1e6,
+        stat("pull_unchanged"),
+        stat("pull_removed"),
+        stat("pull_left"),
+        stat("pull_failed")
+    ))
 }
 
 /// The `--stats` line for the FUSE options the agent's kernel did not grant, if any: the agent
@@ -1133,7 +1169,8 @@ pub fn main() -> ExitCode {
 mod tests {
     use super::{
         Duration, Instant, agent_candidates, breadth_threads, client_path, drop_reasons,
-        exit_or_kill, fuse_line, fuse_queues, fuse_requests_line, install_command, store_size,
+        exit_or_kill, fuse_line, fuse_queues, fuse_requests_line, install_command, pull_line,
+        store_size,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1170,6 +1207,24 @@ mod tests {
         } else {
             assert!(client_path(&other).is_err());
         }
+    }
+
+    #[test]
+    fn the_pull_line_shows_only_after_a_pull() {
+        assert_eq!(pull_line(&[("uploads".into(), 3)]), None);
+        let stats: Vec<(String, u64)> = [
+            ("pull_sent", 2),
+            ("pull_bytes", 4_500_000),
+            ("pull_unchanged", 7),
+            ("pull_left", 1),
+        ]
+        .into_iter()
+        .map(|(n, v)| (n.into(), v))
+        .collect();
+        assert_eq!(
+            pull_line(&stats).unwrap(),
+            "pulled: 2 sent (4.5 MB), 7 unchanged, 0 removed, 1 left (changed locally), 0 failed"
+        );
     }
 
     #[test]

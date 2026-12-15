@@ -1,0 +1,351 @@
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+
+use super::*;
+
+/// The client's tree in memory.
+#[derive(Default)]
+struct Fake {
+    objs: BTreeMap<Vec<u8>, Obj>,
+    /// Paths written or removed, in order.
+    log: Vec<String>,
+    /// Writes of files fail.
+    fail_puts: bool,
+}
+
+fn attr(kind: Kind, mode: u32, size: u64, mtime: i64) -> Attr {
+    Attr {
+        ino: 0,
+        kind,
+        mode,
+        size,
+        atime: mtime,
+        mtime,
+        ctime: mtime,
+        nlink: 1,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Obj {
+    File {
+        mode: u32,
+        mtime: i64,
+        data: Vec<u8>,
+    },
+    Link(Vec<u8>),
+    Dir,
+}
+
+impl Fake {
+    fn parents(&mut self, rel: &[u8]) {
+        let p = Path::new(std::ffi::OsStr::from_bytes(rel));
+        for a in p.ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()) {
+            self.objs
+                .entry(a.as_os_str().as_bytes().to_vec())
+                .or_insert(Obj::Dir);
+        }
+    }
+
+    fn file(&self, rel: &str) -> Option<&[u8]> {
+        match self.objs.get(rel.as_bytes()) {
+            Some(Obj::File { data, .. }) => Some(data),
+            _ => None,
+        }
+    }
+
+    fn take_log(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.log)
+    }
+}
+
+impl Client for Fake {
+    fn stat(&mut self, rel: &[u8]) -> io::Result<Option<Attr>> {
+        Ok(self.objs.get(rel).map(|o| match o {
+            Obj::File { mode, mtime, data } => attr(Kind::File, *mode, data.len() as u64, *mtime),
+            Obj::Link(_) => attr(Kind::Symlink, 0o777, 0, 0),
+            Obj::Dir => attr(Kind::Dir, 0o755, 0, 0),
+        }))
+    }
+
+    fn link_target(&mut self, rel: &[u8]) -> io::Result<Vec<u8>> {
+        match self.objs.get(rel) {
+            Some(Obj::Link(t)) => Ok(t.clone()),
+            _ => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        }
+    }
+
+    fn put_file(&mut self, rel: &[u8], host: &Path, mode: u32, mtime: i64) -> io::Result<()> {
+        if self.fail_puts {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        self.parents(rel);
+        let data = fs::read(host)?;
+        self.objs
+            .insert(rel.to_vec(), Obj::File { mode, mtime, data });
+        self.log.push(format!("put {}", show(rel)));
+        Ok(())
+    }
+
+    fn put_symlink(&mut self, rel: &[u8], target: &[u8]) -> io::Result<()> {
+        self.parents(rel);
+        self.objs.insert(rel.to_vec(), Obj::Link(target.to_vec()));
+        self.log.push(format!("link {}", show(rel)));
+        Ok(())
+    }
+
+    fn remove(&mut self, rel: &[u8]) -> io::Result<()> {
+        self.objs.remove(rel);
+        self.log.push(format!("rm {}", show(rel)));
+        Ok(())
+    }
+
+    fn remove_dir_if_empty(&mut self, rel: &[u8]) -> io::Result<bool> {
+        let mut below = rel.to_vec();
+        below.push(b'/');
+        if self.objs.keys().any(|k| k.starts_with(&below)) {
+            return Ok(false);
+        }
+        self.objs.remove(rel);
+        self.log.push(format!("rmdir {}", show(rel)));
+        Ok(true)
+    }
+}
+
+/// A build host's tree directory with the output directories `dirs`.
+struct Host {
+    work: tempfile::TempDir,
+    dirs: Vec<PathBuf>,
+}
+
+impl Host {
+    fn new(dirs: &[&str]) -> Host {
+        let work = tempfile::tempdir().unwrap();
+        let dirs: Vec<PathBuf> = dirs.iter().map(PathBuf::from).collect();
+        for d in &dirs {
+            fs::create_dir_all(host_dir(work.path(), d)).unwrap();
+        }
+        Host { work, dirs }
+    }
+
+    /// Writes `rel` (relative to the tree root, in an output directory) on the host.
+    fn write(&self, rel: &str, data: &str, mode: u32) {
+        let p = self.path(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, data).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        host_dir(self.work.path(), Path::new(rel))
+    }
+
+    fn rules(&self, toml: &str) -> PullRules {
+        let c = acola_tools::Config::parse(toml).unwrap();
+        PullRules::new(&self.dirs, &c.pull_files).unwrap()
+    }
+
+    fn pull(&self, rules: &PullRules, client: &mut Fake) -> (Counts, Vec<String>) {
+        let mut warnings = Vec::new();
+        let c = pull(self.work.path(), rules, client, &mut |w| warnings.push(w));
+        (c, warnings)
+    }
+}
+
+const CARGO: &str =
+    r#"pull_files = [{ pattern = "target/*/*", kind = "executable" }, "!target/*/deps"]"#;
+
+#[test]
+fn pulls_what_the_patterns_name_and_nothing_twice() {
+    // Scenarios "Cargo executable" and "Second build".
+    let h = Host::new(&["target"]);
+    h.write("target/debug/app", "elf", 0o755);
+    h.write("target/debug/app.d", "deps", 0o644);
+    h.write("target/debug/deps/app-0123", "elf", 0o755);
+    h.write("target/debug/build/x/out/gen.rs", "rs", 0o644);
+    let rules = h.rules(CARGO);
+    let mut c = Fake::default();
+    let (n, w) = h.pull(&rules, &mut c);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(c.take_log(), ["put target/debug/app"]);
+    assert_eq!(c.file("target/debug/app"), Some(&b"elf"[..]));
+    assert_eq!((n.sent, n.bytes, n.unchanged), (1, 3, 0));
+
+    let (n, _) = h.pull(&rules, &mut c);
+    assert!(c.take_log().is_empty());
+    assert_eq!((n.sent, n.unchanged), (0, 1));
+
+    // A rewrite is sent again; so is a local copy the user deleted.
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    h.write("target/debug/app", "elf2", 0o755);
+    h.pull(&rules, &mut c);
+    assert_eq!(c.file("target/debug/app"), Some(&b"elf2"[..]));
+    c.objs.remove(&b"target/debug/app"[..]);
+    let (n, _) = h.pull(&rules, &mut c);
+    assert_eq!(n.sent, 1);
+    assert_eq!(c.file("target/debug/app"), Some(&b"elf2"[..]));
+}
+
+#[test]
+fn a_directory_pattern_takes_the_bundle_and_a_symlink_stays_one() {
+    let h = Host::new(&[".build"]);
+    let t = ".build/x86_64-apple-macosx/debug";
+    h.write(
+        &format!("{t}/PkgTests.xctest/Contents/MacOS/PkgTests"),
+        "m",
+        0o755,
+    );
+    h.write(
+        &format!("{t}/PkgTests.xctest/Contents/Info.plist"),
+        "p",
+        0o644,
+    );
+    h.write(&format!("{t}/Pkg.build/main.swift.o"), "o", 0o644);
+    std::os::unix::fs::symlink("x86_64-apple-macosx/debug", h.path(".build/debug")).unwrap();
+    // Not reached by any pattern: the scan never lists it.
+    h.write(".build/checkouts/dep/locked/x", "x", 0o644);
+    let locked = h.path(".build/checkouts/dep/locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o0)).unwrap();
+    let rules = h.rules(r#"pull_files = [".build/debug", ".build/*/debug/*.xctest"]"#);
+    let mut c = Fake::default();
+    let (n, w) = h.pull(&rules, &mut c);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(
+        c.take_log(),
+        [
+            "link .build/debug",
+            "put .build/x86_64-apple-macosx/debug/PkgTests.xctest/Contents/Info.plist",
+            "put .build/x86_64-apple-macosx/debug/PkgTests.xctest/Contents/MacOS/PkgTests",
+        ]
+    );
+    assert_eq!(n.sent, 3);
+    let (n, _) = h.pull(&rules, &mut c);
+    assert_eq!((n.sent, n.unchanged), (0, 3));
+}
+
+#[test]
+fn removals_follow_the_build_while_the_local_copy_is_acolas() {
+    // Scenarios "Build removes an output", "Local copy changed" and "Pattern taken out".
+    let h = Host::new(&["target"]);
+    h.write("target/release/sub/a", "a", 0o755);
+    h.write("target/release/b", "b", 0o755);
+    h.write("target/release/c", "c", 0o755);
+    let rules = h.rules(r#"pull_files = ["target/release"]"#);
+    let mut c = Fake::default();
+    h.pull(&rules, &mut c);
+    c.take_log();
+
+    fs::remove_file(h.path("target/release/sub/a")).unwrap();
+    fs::remove_file(h.path("target/release/b")).unwrap();
+    // The user changed the local copy of `b`.
+    c.objs.insert(
+        b"target/release/b".to_vec(),
+        Obj::File {
+            mode: 0o755,
+            mtime: 1,
+            data: b"mine".to_vec(),
+        },
+    );
+    let (n, w) = h.pull(&rules, &mut c);
+    assert_eq!(
+        c.take_log(),
+        ["rm target/release/sub/a", "rmdir target/release/sub"]
+    );
+    assert_eq!((n.removed, n.left, n.unchanged), (1, 1, 1));
+    assert_eq!(c.file("target/release/b"), Some(&b"mine"[..]));
+    assert!(w.len() == 1 && w[0].contains("target/release/b"), "{w:?}");
+    // The output directory itself stays.
+    assert!(c.objs.contains_key(&b"target/release"[..]));
+
+    // `b` is forgotten: nothing more is said about it.
+    let (n, w) = h.pull(&rules, &mut c);
+    assert_eq!((n.left, w.len()), (0, 0));
+
+    // A pattern taken out leaves what it pulled.
+    let none = h.rules(r#"pull_files = ["target/debug"]"#);
+    fs::remove_file(h.path("target/release/c")).unwrap();
+    let (n, _) = h.pull(&none, &mut c);
+    assert_eq!(n.removed, 0);
+    assert_eq!(c.file("target/release/c"), Some(&b"c"[..]));
+}
+
+#[test]
+fn a_torn_manifest_costs_no_resend() {
+    let h = Host::new(&["target"]);
+    h.write("target/release/app", "elf", 0o755);
+    let rules = h.rules(r#"pull_files = ["target/release/app"]"#);
+    let mut c = Fake::default();
+    h.pull(&rules, &mut c);
+    fs::write(manifest_path(h.work.path()), "F 1 2\n").unwrap();
+    let (n, w) = h.pull(&rules, &mut c);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!((n.sent, n.unchanged), (0, 1));
+    assert_eq!(
+        read_manifest(&manifest_path(h.work.path())).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn a_failed_put_is_counted_and_tried_again() {
+    let h = Host::new(&["target"]);
+    h.write("target/release/app", "elf", 0o755);
+    let rules = h.rules(r#"pull_files = ["target/release/app"]"#);
+    let mut c = Fake {
+        fail_puts: true,
+        ..Fake::default()
+    };
+    let (n, w) = h.pull(&rules, &mut c);
+    assert_eq!((n.sent, n.failed), (0, 1));
+    assert!(w[0].contains("target/release/app"), "{w:?}");
+    c.fail_puts = false;
+    let (n, _) = h.pull(&rules, &mut c);
+    assert_eq!(n.sent, 1);
+}
+
+#[test]
+fn manifest_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("pull/manifest");
+    let mut m = Manifest::new();
+    m.insert(
+        b"a b/\n".to_vec(),
+        Entry::File {
+            mode: 0o755,
+            size: 3,
+            mtime: -1,
+        },
+    );
+    m.insert(b"l".to_vec(), Entry::Symlink(b"../x y".to_vec()));
+    write_manifest(&p, &m).unwrap();
+    assert_eq!(read_manifest(&p).unwrap(), m);
+}
+
+#[test]
+fn an_unreadable_directory_leaves_the_rest_and_the_manifest() {
+    // Permissions do not hold for root.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let h = Host::new(&["target"]);
+    h.write("target/release/a", "a", 0o755);
+    h.write("target/release/sub/b", "b", 0o755);
+    h.write("target/release/z", "z", 0o755);
+    let rules = h.rules(r#"pull_files = ["target/release"]"#);
+    let mut c = Fake::default();
+    h.pull(&rules, &mut c);
+    c.take_log();
+    let sub = h.path("target/release/sub");
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o0)).unwrap();
+    h.write("target/release/z", "zz", 0o755);
+    let (n, w) = h.pull(&rules, &mut c);
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(w.len() == 1 && w[0].contains("target/release/sub"), "{w:?}");
+    assert_eq!(c.take_log(), ["put target/release/z"]);
+    assert_eq!((n.sent, n.removed), (1, 0));
+    // `sub/b` stays acola's: removed on the host, it goes here too.
+    fs::remove_file(h.path("target/release/sub/b")).unwrap();
+    let (n, _) = h.pull(&rules, &mut c);
+    assert_eq!(n.removed, 1);
+}

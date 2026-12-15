@@ -240,6 +240,8 @@ Tagged fields:
 |---|---|---|---|
 | 1 | `umask` | u32 | The client's umask, which the build runs under; absent: the agent's own. |
 | 2 | `log_waits` | bool | Log the build's waits on the link and send them in EXIT (push hints); absent: none. |
+| 4 | `outputs` | list of bytes | In-tree output directories of `.acola`, resolved, relative to the tree root (overlay-mode V2); absent: none. |
+| 6 | `pull_files` | list of [`PullFile`](#pullfile) | `.acola`'s `pull_files`, in order (change pull-files): files of `outputs` that come back after the build; absent: none. |
 | 8 | `same_path` | bytes | The client's canonical tree root path, for the build to see the tree at (change same-path); absent: the host path. |
 | 9 | `same_path_explicit` | bool | `same_path` was set in `.acola` or `config.toml`, not taken by default. |
 
@@ -769,6 +771,15 @@ An environment variable for RUN.
 | `name` | bytes |  |
 | `value` | bytes |  |
 
+### PullFile
+
+An entry of `.acola`'s `pull_files` for RUN (change pull-files P2).
+
+| Field | Encoding | Notes |
+|---|---|---|
+| `pattern` | bytes | A glob relative to the tree root; `!` first excludes. |
+| `kind` | [`PullKind`](#pullkind) |  |
+
 ### LaneJoin
 
 A lane joining an existing session (D17).
@@ -947,6 +958,17 @@ An output stream of the build (D21). 0 stays free for stdin.
 |---|---|---|
 | 1 | Stdout |  |
 | 2 | Stderr |  |
+
+### PullKind
+
+Which files of a `pull_files` entry come back (change pull-files P2).
+
+| Value | Name | Notes |
+|---|---|---|
+| 1 | Any |  |
+| 2 | Executable | An execute bit or `.exe`, not a library. |
+| 3 | Library | `.so`, `.so.N`, `.dylib`, `.dll`, `.a`, `.lib`, `.rlib`. |
+| 4 | Artifact | An executable or a library. |
 
 ### SigNum
 

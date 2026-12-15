@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use globset::{Candidate, Glob, GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 
 use crate::config::{self, Config, Error, Settings};
-use crate::preset::{self, Kind, OutputDir, Preset, Rules, Transfer, Var};
+use crate::preset::{self, OutputDir, Preset, Pull, Rules, Transfer, Var};
+use crate::pull::PullRules;
 
 /// How the agent runs builds; some variables apply in one-shot mode only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,29 +24,19 @@ pub struct Plan {
     pub output_dirs: Vec<PathBuf>,
     /// Directories under the output root and the variable that names each.
     pub out_of_tree: Vec<(String, String)>,
-    pub fetch: Vec<Transfer>,
     pub push: Vec<Transfer>,
     pub tools: Vec<String>,
     pub host_caches: Vec<String>,
     pub settings: Settings,
     vars: BTreeMap<String, Var>,
-    /// Each output directory and the indexes into `rule_sets` of the rules naming it.
-    owners: HashMap<PathBuf, BTreeSet<usize>>,
-    /// Return and keep rules per preset, then the tree's own.
-    rule_sets: Vec<RuleSet>,
-}
-
-#[derive(Debug)]
-struct RuleSet {
-    returns: GlobSet,
-    kinds: Vec<Kind>,
-    keep: GlobSet,
+    /// What comes back from the output directories.
+    pulls: PullRules,
 }
 
 /// Directories the scan for module markers never enters.
 const VCS: &[&str] = &[".git", ".hg", ".svn"];
 
-fn glob(pattern: &str) -> Result<Glob, Error> {
+pub(crate) fn glob(pattern: &str) -> Result<Glob, Error> {
     GlobBuilder::new(pattern)
         .literal_separator(true)
         .build()
@@ -160,16 +151,7 @@ impl Plan {
         output_dirs.sort();
         output_dirs.dedup_by(|inner, outer| inner.starts_with(&*outer));
 
-        let rule_sets = groups
-            .iter()
-            .map(|g| {
-                Ok(RuleSet {
-                    returns: glob_set(g.returns.iter().map(|r| r.pattern.as_str()))?,
-                    kinds: g.returns.iter().map(|r| r.kind).collect(),
-                    keep: glob_set(g.keep.iter().map(String::as_str))?,
-                })
-            })
-            .collect::<Result<_, Error>>()?;
+        let pulls = pull_rules(&groups, &owners)?;
         let flat = |f: fn(&Rules) -> &Vec<String>| {
             let mut v: Vec<String> = groups.iter().flat_map(f).cloned().collect();
             let mut seen = std::collections::HashSet::new();
@@ -180,49 +162,30 @@ impl Plan {
         Ok(Plan {
             tools: flat(|g| &g.tools),
             host_caches: flat(|g| &g.host_caches),
-            fetch: groups
-                .iter()
-                .flat_map(|g| g.fetch.iter().cloned())
-                .collect(),
             presets,
             output_dirs,
             out_of_tree,
             push: config.push.clone(),
             settings: config.settings(host),
             vars,
-            owners,
-            rule_sets,
+            pulls,
         })
-    }
-
-    /// The innermost output directory holding `rel`, and the rules naming it.
-    fn owner<'a>(&'a self, rel: &'a Path) -> Option<(&'a Path, &'a BTreeSet<usize>)> {
-        rel.ancestors()
-            .find_map(|a| self.owners.get(a).map(|o| (a, o)))
     }
 
     /// Whether `rel` (relative to the tree root) is in an output directory.
     pub fn is_output_dir(&self, rel: &Path) -> bool {
-        self.owner(rel).is_some()
+        self.pulls.dir_of(rel).is_some()
     }
 
     /// Whether a file the build wrote at `rel` comes back to the local tree. Outside output
-    /// directories every file does; inside, only what a return rule of the innermost directory
-    /// holding it takes: a directory listed inside another keeps its own rules.
+    /// directories every file does; inside, only what `pull_files` names there.
     pub fn comes_back(&self, rel: &Path, executable: bool) -> bool {
-        let Some((dir, owner)) = self.owner(rel) else {
-            return true;
-        };
-        let inner = Candidate::new(rel.strip_prefix(dir).unwrap_or(rel));
-        owner.iter().any(|&i| {
-            let set = &self.rule_sets[i];
-            !set.keep.is_match_candidate(&inner)
-                && set
-                    .returns
-                    .matches_candidate(&inner)
-                    .into_iter()
-                    .any(|r| kind_matches(set.kinds[r], rel, executable))
-        })
+        !self.is_output_dir(rel) || self.pulls.pulls(rel, executable)
+    }
+
+    /// What comes back from the output directories.
+    pub fn pull_rules(&self) -> &PullRules {
+        &self.pulls
     }
 
     /// The variables for a build, with `{output}`, `{mount}` and `{local}` filled in.
@@ -304,16 +267,46 @@ fn scan(
     }
 }
 
-fn kind_matches(kind: Kind, rel: &Path, executable: bool) -> bool {
-    let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let ext = rel.extension().and_then(|e| e.to_str()).unwrap_or_default();
-    let library =
-        matches!(ext, "so" | "dylib" | "dll" | "a" | "lib" | "rlib") || name.contains(".so.");
-    let exe = ext == "exe" || (executable && !library);
-    match kind {
-        Kind::Any => true,
-        Kind::Executable => exe,
-        Kind::Library => library,
-        Kind::Artifact => exe || library,
+/// The pull rules of every group, in order (presets, then the tree's): a preset's apply to its
+/// own output directories, with its built-in patterns put below each of them; the tree's apply
+/// to every output directory.
+fn pull_rules(
+    groups: &[Rules],
+    owners: &HashMap<PathBuf, BTreeSet<usize>>,
+) -> Result<PullRules, Error> {
+    let tree = groups.len() - 1;
+    let mut dirs: Vec<&PathBuf> = owners.keys().collect();
+    dirs.sort();
+    let mut entries: Vec<Pull> = Vec::new();
+    // For each entry, the output directories it applies to; None: all of them.
+    let mut only: Vec<Option<&PathBuf>> = Vec::new();
+    let mut group_of: Vec<usize> = Vec::new();
+    for (i, g) in groups.iter().enumerate() {
+        for &d in dirs.iter().filter(|d| owners[**d].contains(&i)) {
+            let prefix = globset::escape(&d.to_string_lossy());
+            for p in &g.dir_pulls {
+                entries.push(Pull {
+                    pattern: format!("{prefix}/{}", p.pattern),
+                    ..p.clone()
+                });
+                only.push(Some(d));
+                group_of.push(i);
+            }
+        }
+        for p in &g.pull_files {
+            entries.push(p.clone());
+            only.push(None);
+            group_of.push(i);
+        }
     }
+    let on = |d: &PathBuf| -> Vec<bool> {
+        (0..entries.len())
+            .map(|e| {
+                let g = group_of[e];
+                (g == tree || owners[d].contains(&g)) && only[e].is_none_or(|o| o == d)
+            })
+            .collect()
+    };
+    let with: Vec<(PathBuf, Vec<bool>)> = dirs.iter().map(|&d| (d.clone(), on(d))).collect();
+    PullRules::with(with, &entries)
 }

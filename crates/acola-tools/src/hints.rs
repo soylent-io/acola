@@ -227,10 +227,10 @@ fn candidates(path: &str) -> Vec<Candidate<'_>> {
 }
 
 /// Whether `push_files` names a path or a directory above it, remembering each directory's
-/// answer.
+/// deciding entry.
 struct Named<'a> {
     pushed: Option<&'a PushFiles>,
-    dirs: HashMap<&'a str, bool>,
+    dirs: HashMap<&'a str, Option<usize>>,
 }
 
 impl<'a> Named<'a> {
@@ -245,14 +245,20 @@ impl<'a> Named<'a> {
         let Some(p) = self.pushed else {
             return false;
         };
-        p.matches(Path::new(path)) || dir_name(path).0.is_some_and(|d| self.dir(d))
+        p.names(self.last(p, path))
     }
 
-    fn dir(&mut self, dir: &'a str) -> bool {
+    /// The last entry that names `path` or a directory above it.
+    fn last(&mut self, p: &PushFiles, path: &'a str) -> Option<usize> {
+        let above = dir_name(path).0.and_then(|d| self.dir(p, d));
+        p.last(Path::new(path), above)
+    }
+
+    fn dir(&mut self, p: &PushFiles, dir: &'a str) -> Option<usize> {
         if let Some(&n) = self.dirs.get(dir) {
             return n;
         }
-        let n = self.path(dir);
+        let n = self.last(p, dir);
         self.dirs.insert(dir, n);
         n
     }

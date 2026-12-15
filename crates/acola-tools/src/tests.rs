@@ -289,6 +289,12 @@ fn meson_zig_swift_sbt_mix() {
     let p = plan(&tree(&["Package.swift"]));
     assert_eq!(p.output_dirs, paths(&[".build"]));
     assert!(back(&p, ".build/release/tool", true));
+    assert!(back(&p, ".build/x86_64-unknown-linux-gnu/debug/tool", true));
+    assert!(!back(
+        &p,
+        ".build/x86_64-unknown-linux-gnu/debug/Pkg.build/main.o",
+        false
+    ));
     assert!(!back(&p, ".build/release/tool.swiftmodule", false));
     assert!(!back(&p, ".build/checkouts/dep/Package.swift", false));
 
@@ -331,20 +337,12 @@ fn kernel_and_freebsd_out_of_tree() {
         p.vars(Mode::OneShot, "/s", "/m", "/l"),
         [("KBUILD_OUTPUT".into(), "/s/linux".into())]
     );
-    assert_eq!(
-        p.fetch,
-        [Transfer {
-            from: "linux/arch/*/boot/*Image".into(),
-            to: "".into()
-        }]
-    );
 
     let p = plan(&tree(&["Makefile.inc1", "sys/conf/", "Makefile"]));
     assert_eq!(
         p.vars(Mode::OneShot, "/s", "/m", "/l"),
         [("MAKEOBJDIRPREFIX".into(), "/s/obj".into())]
     );
-    assert!(p.fetch.is_empty());
 }
 
 const FULL: &str = r#"
@@ -354,9 +352,7 @@ output_store = "encrypted"
 output_store_fallback = "tmpfs"
 presets = ["cargo", "make"]
 output_dirs = ["out", { dir = "obj", var = "OBJDIR" }, { marker = "Cargo.toml", dir = "gen" }]
-returns = ["*.bin", { pattern = "bin/*", kind = "executable" }]
-keep = ["bin/tmp*"]
-fetch = [{ from = "obj/kernel", to = "out/" }]
+pull_files = ["out/*.bin", { pattern = "out/bin/*", kind = "executable" }, "!out/bin/tmp*"]
 push = [{ from = "kernel.config", to = "linux/.config" }]
 vars = { CFLAGS = "-O2" }
 breadth = false
@@ -393,14 +389,17 @@ fn config_parses() {
             dir: "gen".into()
         }
     );
-    assert_eq!(c.returns[1].kind, Kind::Executable);
+    assert_eq!(c.pull_files[1].kind, Kind::Executable);
     assert_eq!(
-        c.returns[0],
-        Return {
-            pattern: "*.bin".into(),
-            kind: Kind::Any
+        c.pull_files[0],
+        Pull {
+            pattern: "out/*.bin".into(),
+            kind: Kind::Any,
+            exclude: false
         }
     );
+    assert!(c.pull_files[2].exclude);
+    assert_eq!(c.pull_files[2].text(), "!out/bin/tmp*");
     assert_eq!(c.push[0].to, "linux/.config");
     assert!(c.env.is_some());
     assert_eq!(c.breadth, Some(false));
@@ -425,19 +424,12 @@ fn config_parses() {
     assert!(back(&p, "out/bin/tool", true));
     assert!(!back(&p, "out/bin/readme", false));
     assert!(!back(&p, "out/bin/tmp1", true));
-    // Top-level returns apply to the top-level output directories only.
+    // The tree's patterns are from the tree root.
     assert!(!back(&p, "target/x.bin", false));
     assert!(!back(&p, "out/o/x.o", false));
     let vars = p.vars(Mode::OneShot, "/s", "/m", "/l");
     assert!(vars.contains(&("OBJDIR".into(), "/s/obj".into())));
     assert!(vars.contains(&("CFLAGS".into(), "-O2".into())));
-    assert_eq!(
-        p.fetch,
-        [Transfer {
-            from: "obj/kernel".into(),
-            to: "out/".into()
-        }]
-    );
 }
 
 #[test]
@@ -450,16 +442,20 @@ fn config_rejects() {
         "output_dirs = [\"../up\"]",
         "output_dirs = [\"/abs\"]",
         "output_dirs = [{ dir = \"o\", var = \"A=B\" }]",
-        "fetch = [{ from = \"/etc/passwd\", to = \"x\" }]",
+        "push = [{ from = \"/etc/passwd\", to = \"x\" }]",
         "push = [{ from = \"a\", to = \"../../x\" }]",
-        "fetch = [{ from = \"a\", to = \"b\", mode = 1 }]",
-        "returns = [\"../x\"]",
+        "push = [{ from = \"a\", to = \"b\", mode = 1 }]",
+        "pull_files = [\"../x\"]",
+        "pull_files = [\"!/abs\"]",
+        "pull_files = [{ pattern = \"!x\", kind = \"executable\" }]",
+        "pull_files = [{ pattern = \"x\", kind = \"binary\" }]",
+        "pull_files = [\"a[b\"]",
         "output_dirs = [\".\"]",
         "vars = { \"A=B\" = \"1\" }",
         "[preset.cargo]\nvars = { \"\" = \"1\" }",
         "output_dirs = [\"*/build\"]",
         "output_dirs = [{ marker = \"app/pom.xml\", dir = \"target\" }]",
-        "fetch = [{ from = \"./\" }]",
+        "push = [{ from = \"./\" }]",
         "output_store = \"ramdisk\"",
         "output_store_fallback = \"encrypted\"",
         "same_path = \"yes\"",
@@ -477,8 +473,7 @@ fn overrides() {
         &t,
         r#"
 [preset.cargo]
-returns = [{ pattern = "*/app", kind = "executable" }]
-keep = []
+pull_files = [{ pattern = "target/*/app", kind = "executable" }]
 vars = { CARGO_INCREMENTAL = "0" }
 tools = ["cargo", "rustc"]
 
@@ -497,7 +492,7 @@ enabled = true
 }
 
 #[test]
-fn top_level_output_dirs_take_top_level_returns() {
+fn top_level_output_dirs_take_the_presets_pulls_too() {
     let t = tree(&["Cargo.toml"]);
     let p = plan_with(
         &t,
@@ -548,7 +543,7 @@ fn examples_detected() {
 }
 
 #[test]
-fn returns_follow_overridden_output_dirs() {
+fn preset_pulls_follow_overridden_output_dirs() {
     let t = tree(&["CMakeLists.txt"]);
     let p = plan_with(&t, "[preset.cmake]\noutput_dirs = [\"out\"]");
     assert_eq!(p.output_dirs, paths(&["out"]));
@@ -696,8 +691,10 @@ fn push_files_patterns() {
     ] {
         assert!(m.matches(Path::new(p)), "{p}");
     }
+    // A pattern that names a directory names every file below it.
+    assert!(m.matches(Path::new("Kconfig/x")));
     // `*` and `?` stay within one name.
-    for p in ["Kconfig/x", "scripts/kcx", "a/b/x.mk", "xKconfig"] {
+    for p in ["scripts/kcx", "a/b/x.mk", "xKconfig"] {
         assert!(!m.matches(Path::new(p)), "{p}");
     }
     assert!(Config::default().push_files().unwrap().is_none());
@@ -1054,5 +1051,131 @@ mod hints {
             hints,
             "push_files hints: listing waits dominate (5.7 s serial): turn breadth on"
         );
+    }
+}
+
+#[test]
+fn old_keys_name_their_replacement() {
+    for (bad, want) in [
+        ("returns = [\"*.bin\"]", "`returns` is now `pull_files`"),
+        ("keep = [\"tmp/**\"]", "`keep` is now a `!` entry"),
+        ("fetch = [{ from = \"a\" }]", "`fetch` is gone"),
+        (
+            "[preset.cargo]\nreturns = []",
+            "`returns` is now `pull_files`",
+        ),
+    ] {
+        let e = Config::parse(bad).unwrap_err();
+        assert!(e.0.contains(want), "{bad}: {e}");
+    }
+}
+
+fn rules(dirs: &[&str], toml: &str) -> PullRules {
+    let c = Config::parse(toml).unwrap();
+    PullRules::new(&paths(dirs), &c.pull_files).unwrap()
+}
+
+#[test]
+fn pull_files_name_bundles_and_exclude_in_order() {
+    // Scenarios "Test bundle" and "Exclusion".
+    let r = rules(
+        &[".build", "build"],
+        r#"pull_files = [".build/*/debug/*.xctest", { pattern = "build/**", kind = "artifact" },
+            "!build/**/CMakeFiles", "build/CMakeFiles/keep.so"]"#,
+    );
+    let pulls = |rel: &str, exe| r.pulls(Path::new(rel), exe);
+    let t = ".build/x86_64-apple-macosx/debug";
+    assert!(pulls(
+        &format!("{t}/PkgTests.xctest/Contents/MacOS/PkgTests"),
+        false
+    ));
+    assert!(pulls(
+        &format!("{t}/PkgTests.xctest/Contents/Info.plist"),
+        false
+    ));
+    assert!(!pulls(&format!("{t}/Pkg.build/main.swift.o"), false));
+    assert!(pulls("build/app", true));
+    assert!(pulls("build/lib/libgreet.so.1", false));
+    assert!(!pulls("build/app.o", false));
+    assert!(!pulls("build/CMakeFiles/a.out", true));
+    assert!(!pulls("build/sub/CMakeFiles/x/a.so", false));
+    // A later positive entry takes a file back.
+    assert!(pulls("build/CMakeFiles/keep.so", false));
+    // Only files in output directories.
+    assert!(!pulls("src/app", true));
+}
+
+#[test]
+fn pull_rules_say_what_the_scan_can_skip() {
+    let r = rules(
+        &[".build", "target"],
+        r#"pull_files = [".build/*/debug/*.xctest", "!target/**", "target/release/app"]"#,
+    );
+    let reaches = |rel: &str| r.reaches(Path::new(rel));
+    assert!(reaches(".build"));
+    assert!(reaches(".build/x86_64-apple-macosx"));
+    assert!(reaches(".build/x86_64-apple-macosx/debug"));
+    assert!(reaches(".build/x86_64-apple-macosx/debug/T.xctest"));
+    assert!(reaches(
+        ".build/x86_64-apple-macosx/debug/T.xctest/Contents"
+    ));
+    assert!(!reaches(".build/x86_64-apple-macosx/release"));
+    assert!(reaches(".build/checkouts"));
+    assert!(!reaches(".build/checkouts/dep"));
+    assert!(reaches("target/release"));
+    assert!(!reaches("target/debug"));
+    // Braces around a `/` are not split: no pruning.
+    let r = rules(&["out"], r#"pull_files = ["out/{a/b,c}"]"#);
+    assert!(r.reaches(Path::new("out/zzz")));
+    let r = rules(&["out"], r#"pull_files = ["**/*.jar"]"#);
+    assert!(r.reaches(Path::new("out/a/b/c")));
+    // Nothing positive: the scan has nothing to look for.
+    let r = rules(&["out"], r#"pull_files = ["!out/x"]"#);
+    assert!(!r.reaches(Path::new("out")));
+}
+
+#[test]
+fn push_files_exclusions() {
+    let c = Config::parse(r#"push_files = ["arch", "!arch/*/boot", "arch/x86/boot/Makefile"]"#)
+        .unwrap();
+    let m = c.push_files().unwrap().unwrap();
+    let named = |p: &str| m.matches(Path::new(p));
+    assert!(named("arch/x86/Kconfig"));
+    assert!(!named("arch/x86/boot/tools/build.c"));
+    assert!(named("arch/x86/boot/Makefile"));
+    assert!(!named("kernel/Kconfig"));
+}
+
+#[test]
+fn a_pattern_outside_the_output_dirs_is_idle() {
+    let c = Config::parse(
+        r#"pull_files = ["target/release/app", "dist/app", "**/*.jar", "!dist/x", "target"]"#,
+    )
+    .unwrap();
+    let r = PullRules::new(&paths(&["target"]), &c.pull_files).unwrap();
+    assert_eq!(r.idle(), ["dist/app"]);
+}
+
+#[test]
+fn a_bad_pull_entry_is_named() {
+    let e = Config::parse(r#"pull_files = [{ pattern = "x", knd = "executable" }]"#).unwrap_err();
+    assert!(e.0.contains("unknown field `knd`"), "{e}");
+    let e = Config::parse(r#"pull_files = [{ pattern = "x", kind = "binary" }]"#).unwrap_err();
+    assert!(e.0.contains("unknown variant `binary`"), "{e}");
+}
+
+#[test]
+fn usage_examples_parse() {
+    // Every `.acola` example of docs/usage.md (the TOML blocks but the host configuration's).
+    let usage = include_str!("../../../docs/usage.md");
+    let blocks: Vec<&str> = (usage.split("```toml\n").skip(1))
+        .map(|b| b.split("```").next().unwrap())
+        .filter(|b| !b.starts_with("[hosts"))
+        .collect();
+    assert!(blocks.iter().any(|b| b.contains("pull_files")));
+    for b in blocks {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join(".acola"), b).unwrap();
+        Plan::load(dir.path(), None).unwrap_or_else(|e| panic!("{b}: {e}"));
     }
 }

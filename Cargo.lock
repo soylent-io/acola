@@ -52,6 +52,7 @@ version = "26.12.3"
 dependencies = [
  "acola-link",
  "acola-proto",
+ "acola-tools",
  "blake3",
  "fuser",
  "libc",

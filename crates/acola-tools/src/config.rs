@@ -1,5 +1,6 @@
-//! The `.acola` model (TOML, in the tree root): output directories, fetch and push rules,
-//! preset overrides and the output store (tool-integration design.md T3, T4, T10).
+//! The `.acola` model (TOML, in the tree root): output directories, pull and push rules,
+//! preset overrides and the output store (tool-integration design.md T3, T4, T10; change
+//! pull-files).
 //!
 //! ```toml
 //! host = "buildhost"
@@ -7,13 +8,11 @@
 //! output_store_fallback = "disk"
 //! presets = ["cargo"]                 # replaces detection
 //! output_dirs = ["out", { dir = "obj", var = "OBJDIR" }]
-//! returns = ["*.bin", { pattern = "bin/*", kind = "executable" }]  # relative to `out/`
-//! keep = ["tmp/**"]
-//! fetch = [{ from = "linux/arch/x86/boot/bzImage", to = "out/" }]
+//! pull_files = ["out/*.bin", { pattern = "out/bin/*", kind = "executable" }, "!out/tmp"]
 //! push = [{ from = "kernel.config", to = "linux/.config" }]
 //! vars = { CFLAGS = "-O2" }
 //! breadth = false                     # no listings pushed ahead (native-protocol D12)
-//! push_files = ["**/Kconfig*"]        # contents pushed with their listing (D12, source 6)
+//! push_files = ["**/Kconfig*", "!scripts/**"]  # contents pushed with their listing (D12)
 //!
 //! [preset.cargo]                       # each key replaces the preset's own; vars merge
 //! output_dirs = ["target", "target-alt"]
@@ -26,10 +25,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path};
 
-use globset::GlobSet;
 use serde::Deserialize;
 
-use crate::preset::{OutputDir, Preset, Return, Rules, Transfer, Var};
+use crate::preset::{OutputDir, Preset, Pull, Rules, Transfer, Var};
+use crate::pull::{Patterns, PullRules};
 
 /// The project config in the tree root.
 pub const FILE: &str = ".acola";
@@ -54,15 +53,13 @@ pub struct Config {
     pub output_store_fallback: Option<Store>,
     /// When set, these presets apply instead of the detected ones.
     pub presets: Option<Vec<String>>,
-    /// Added to the presets' output directories; `returns` and `keep` apply to these.
+    /// Added to the presets' output directories.
     #[serde(default)]
     pub output_dirs: Vec<OutputDir>,
+    /// Files of output directories that come back, relative to the tree root; they apply to
+    /// every output directory, the presets' too (change pull-files P2).
     #[serde(default)]
-    pub returns: Vec<Return>,
-    #[serde(default)]
-    pub keep: Vec<String>,
-    #[serde(default)]
-    pub fetch: Vec<Transfer>,
+    pub pull_files: Vec<Pull>,
     #[serde(default)]
     pub push: Vec<Transfer>,
     /// Variables for the build, overriding the presets'.
@@ -76,14 +73,28 @@ pub struct Config {
     /// `false`: the client pushes no listings ahead of the build (native-protocol D12).
     pub breadth: Option<bool>,
     /// Files whose contents the client pushes with their listing (D12, source 6): patterns
-    /// relative to the tree root; one that names a directory names every file below it.
+    /// relative to the tree root, `!` first excluding; one that names a directory names every
+    /// file below it.
     #[serde(default)]
     pub push_files: Vec<String>,
 }
 
+/// Keys `.acola` no longer takes, and what replaced them: added to the unknown key's error.
+const OLD_KEYS: [(&str, &str); 3] = [
+    (
+        "returns",
+        "`returns` is now `pull_files`, with patterns from the tree root",
+    ),
+    ("keep", "`keep` is now a `!` entry of `pull_files`"),
+    (
+        "fetch",
+        "`fetch` is gone: `pull_files` names files of in-tree output directories, which come \
+         back at their own paths",
+    ),
+];
+
 /// Replaces items of one preset's rules; an absent key keeps the preset's default. `vars`
-/// merge by name. Keys do not follow each other: `fetch` paths name output directories, so a
-/// new `output_dirs` may need a new `fetch` too.
+/// merge by name. `pull_files` here are relative to the tree root and replace the preset's.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PresetOverride {
@@ -91,28 +102,38 @@ pub struct PresetOverride {
     pub enabled: Option<bool>,
     pub tools: Option<Vec<String>>,
     pub output_dirs: Option<Vec<OutputDir>>,
-    pub returns: Option<Vec<Return>>,
-    pub keep: Option<Vec<String>>,
-    pub fetch: Option<Vec<Transfer>>,
+    pub pull_files: Option<Vec<Pull>>,
     pub host_caches: Option<Vec<String>>,
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
 }
 
-/// `push_files` compiled: `**` crosses directories, `*`, `?` and `[...]` stay within one name.
+/// `push_files` compiled ([`Patterns`]).
 #[derive(Clone, Debug)]
-pub struct PushFiles(GlobSet);
+pub struct PushFiles(Patterns);
 
 impl PushFiles {
-    /// Whether a pattern matches `path`, relative to the tree root. Files below a matched
-    /// directory are the caller's to include.
+    /// Whether `path`, relative to the tree root, is named: by the last entry that names it or
+    /// a directory above it.
     pub fn matches(&self, path: &Path) -> bool {
-        self.0.is_match(path)
+        self.0.matches(path)
+    }
+
+    /// The last entry that names `path` itself, not a directory above it; `above`: the one
+    /// that names the directory `path` is in, or one above it. Walks keep `above` per directory
+    /// rather than match every directory above each file.
+    pub fn last(&self, path: &Path, above: Option<usize>) -> Option<usize> {
+        self.0.last_here(path).max(above)
+    }
+
+    /// Whether the entry `last` returned names its path: true unless it excludes.
+    pub fn names(&self, last: Option<usize>) -> bool {
+        last.is_some_and(|i| !self.0.excludes(i))
     }
 
     /// One pattern compiled, as `push_files` would compile it.
     pub(crate) fn of(pattern: &str) -> Result<PushFiles, Error> {
-        crate::plan::glob_set([pattern]).map(PushFiles)
+        Patterns::new([entry(pattern)]).map(PushFiles)
     }
 }
 
@@ -164,7 +185,10 @@ impl PresetOverride {
         macro_rules! replace {
             ($($f:ident),*) => { $(if let Some(v) = &self.$f { r.$f = v.clone(); })* };
         }
-        replace!(tools, output_dirs, returns, keep, fetch, host_caches);
+        replace!(tools, output_dirs, pull_files, host_caches);
+        if self.pull_files.is_some() {
+            r.dir_pulls.clear();
+        }
         merge_vars(&mut r.vars, user_vars(&self.vars));
     }
 }
@@ -172,7 +196,16 @@ impl PresetOverride {
 impl Config {
     /// Parses and checks a `.acola`.
     pub fn parse(text: &str) -> Result<Config, Error> {
-        let c: Config = toml::from_str(text).map_err(|e| Error(format!("{FILE}: {e}")))?;
+        let c: Config = toml::from_str(text).map_err(|e| {
+            let e = e.to_string();
+            match OLD_KEYS
+                .iter()
+                .find(|(k, _)| e.contains(&format!("unknown field `{k}`")))
+            {
+                Some((_, why)) => Error(format!("{FILE}: {why}")),
+                None => Error(format!("{FILE}: {e}")),
+            }
+        })?;
         c.check()?;
         Ok(c)
     }
@@ -195,9 +228,7 @@ impl Config {
     pub fn rules(&self) -> Rules {
         Rules {
             output_dirs: self.output_dirs.clone(),
-            returns: self.returns.clone(),
-            keep: self.keep.clone(),
-            fetch: self.fetch.clone(),
+            pull_files: self.pull_files.clone(),
             vars: user_vars(&self.vars).collect(),
             ..Rules::default()
         }
@@ -217,15 +248,18 @@ impl Config {
         for name in self.vars.keys().chain(override_vars) {
             var_name(name)?;
         }
-        check_rules(&self.output_dirs, &self.returns, &self.keep, &self.fetch)?;
-        check_rules(&[], &[], &[], &self.push)?;
+        check_rules(&self.output_dirs, &self.pull_files)?;
+        for t in &self.push {
+            relative("from", &t.from)?;
+            if !t.to.is_empty() {
+                relative("to", &t.to)?;
+            }
+        }
         self.push_files()?;
         for o in self.preset.values() {
             check_rules(
                 o.output_dirs.as_deref().unwrap_or_default(),
-                o.returns.as_deref().unwrap_or_default(),
-                o.keep.as_deref().unwrap_or_default(),
-                o.fetch.as_deref().unwrap_or_default(),
+                o.pull_files.as_deref().unwrap_or_default(),
             )?;
         }
         Ok(())
@@ -237,10 +271,9 @@ impl Config {
             return Ok(None);
         }
         for p in &self.push_files {
-            relative("push_files", p)?;
+            relative("push_files", p.strip_prefix('!').unwrap_or(p))?;
         }
-        crate::plan::glob_set(self.push_files.iter().map(String::as_str))
-            .map(|set| Some(PushFiles(set)))
+        Patterns::new(self.push_files.iter().map(|p| entry(p))).map(|p| Some(PushFiles(p)))
     }
 
     /// The tree's settings over the host's.
@@ -255,12 +288,7 @@ impl Config {
     }
 }
 
-fn check_rules(
-    output_dirs: &[OutputDir],
-    returns: &[Return],
-    keep: &[String],
-    transfers: &[Transfer],
-) -> Result<(), Error> {
+fn check_rules(output_dirs: &[OutputDir], pulls: &[Pull]) -> Result<(), Error> {
     for s in output_dirs {
         match s {
             OutputDir::InTree(p) => {
@@ -289,16 +317,18 @@ fn check_rules(
             }
         }
     }
-    for p in returns.iter().map(|r| &r.pattern).chain(keep) {
-        relative("pattern", p)?;
+    for p in pulls {
+        relative("pull_files", &p.pattern)?;
     }
-    for t in transfers {
-        relative("from", &t.from)?;
-        if !t.to.is_empty() {
-            relative("to", &t.to)?;
-        }
+    PullRules::new(&[], pulls).map(drop)
+}
+
+/// A `push_files` entry: its glob, and whether it excludes (`!` first).
+fn entry(text: &str) -> (&str, bool) {
+    match text.strip_prefix('!') {
+        Some(p) => (p, true),
+        None => (text, false),
     }
-    Ok(())
 }
 
 /// A name that can be set in an environment.

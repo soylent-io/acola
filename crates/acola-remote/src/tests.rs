@@ -1801,3 +1801,67 @@ fn a_file_created_where_the_kernel_opens_files_itself_has_no_handle() {
         "journaled after the last write"
     );
 }
+
+// ---- pull-files: the pull through the file system ----
+
+#[test]
+fn a_pull_comes_back_as_results_and_goes_when_the_build_removes_it() {
+    pull_through_the_file_system(false);
+    pull_through_the_file_system(true);
+}
+
+fn pull_through_the_file_system(no_open: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let t = setup();
+    t.fs.set_no_open(no_open);
+    listed(&t, &[(b"target", 3, Kind::Dir, 0)]);
+    dir_page(&t.fs, None, NodeRef(3), &[]);
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("output/target/debug/app");
+    std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+    std::fs::write(&app, b"elf").unwrap();
+    std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let c = acola_tools::Config::parse(r#"pull_files = ["target/debug/app"]"#).unwrap();
+    let rules = acola_tools::PullRules::new(&["target".into()], &c.pull_files).unwrap();
+    let stopped = || false;
+    let pull = || {
+        let mut client = crate::pull::FsClient::new(&t.fs, &stopped);
+        crate::pull::pull(work.path(), &rules, &mut client, &mut |w| panic!("{w}"))
+    };
+
+    let n = pull();
+    assert_eq!((n.sent, n.bytes), (1, 3));
+    uploads(&t);
+    let sent = names(&t.up.take());
+    for m in ["MKDIR", "CREATE", "CLOSE_WRITE"] {
+        assert!(sent.contains(&m), "{sent:?}");
+    }
+    assert_eq!(
+        t.up.wdata
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|w| w.2)
+            .sum::<usize>(),
+        3
+    );
+    let target = ino(&t, ROOT, "target");
+    let debug = ino(&t, target, "debug");
+    let a = now(&lookup(&t.fs, debug, "app")).unwrap().unwrap();
+    assert_eq!((a.size, a.mode & 0o777), (3, 0o755));
+    assert_eq!(
+        a.mtime,
+        acola_proto::wire_time(std::fs::metadata(&app).unwrap().modified().unwrap())
+    );
+
+    // Unchanged: nothing goes.
+    let n = pull();
+    assert_eq!((n.sent, n.unchanged), (0, 1));
+    assert!(t.up.take().is_empty());
+
+    // Removed on the host: removed here, with the directory it leaves empty.
+    std::fs::remove_file(&app).unwrap();
+    let n = pull();
+    assert_eq!(n.removed, 1);
+    assert_eq!(now(&lookup(&t.fs, target, "debug")).unwrap(), None);
+}

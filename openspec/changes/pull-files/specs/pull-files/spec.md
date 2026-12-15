@@ -8,7 +8,8 @@ nothing of them SHALL come back.
 
 #### Scenario: Cargo executable
 - **WHEN** `.acola` has `output_dirs = ["target"]` and
-  `pull_files = [{ pattern = "target/debug/*", kind = "executable" }]`, and `cargo build` runs
+  `pull_files = [{ pattern = "target/debug/*", kind = "executable" },
+  "!target/debug/{deps,build,incremental,.fingerprint,examples}"]`, and `cargo build` runs
 - **THEN** the local `target/debug/` holds the built executables and nothing else, the local
   `target/` holds nothing else, and a second build on the host compiles nothing
 

@@ -1208,10 +1208,10 @@ fn breadth_threads_push_every_listing_once_after_its_parent() {
 
 // ---- 7.9 file push ----
 
-/// Names `Kconfig*` files at any depth, and the directory `docs`.
+/// Names `Kconfig*` files at any depth, and everything in the directory `docs`.
 fn kconfig() -> breadth::Matcher {
     Arc::new(|p: &Path| {
-        p == Path::new("docs")
+        p.starts_with("docs")
             || p.file_name()
                 .is_some_and(|n| n.as_bytes().starts_with(b"Kconfig"))
     })

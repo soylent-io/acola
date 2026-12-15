@@ -171,12 +171,46 @@ in-tree entries: paths, globs in the last component and `{ marker, dir }` (which
 tree through the mount before each build); presets are not wired in yet. An invalid `.acola`
 fails the build with its error.
 
-| Ecosystem | Output directories | Final output back to the tree |
+| Ecosystem | Output directories | `pull_files` |
 |---|---|---|
-| Rust | `target` | `cp target/release/x dist/` |
-| C/C++ | `obj` | `bin/` |
-| Maven/Gradle | `target` / `build`, `.gradle` | `cp target/*.jar dist/` |
-| npm/TS | `node_modules`, `.next/cache` | `dist/` |
+| Rust | `target` | as below |
+| C/C++ | `obj`, `bin` | `bin` |
+| Maven/Gradle | `target` / `build`, `.gradle` | `target/*.jar` / `build/libs` |
+| SwiftPM | `.build` | `.build/*/debug/*.xctest` |
+| npm/TS | `node_modules`, `.next/cache` | none: `dist/` is not an output directory |
+
+`pull_files` names the files of output directories that come back to the tree after the build,
+at their own paths, as if the build had run locally:
+
+```toml
+output_dirs = ["target"]
+pull_files = [
+  { pattern = "target/*/*", kind = "executable" },
+  # Cargo's own directories: a pattern that names a directory names what is below it
+  "!target/*/{deps,build,incremental,.fingerprint,examples}",
+]
+```
+
+- Patterns are globs from the tree root, as in `push_files`: `**` crosses directories, `*`, `?`,
+  `[...]` and `{a,b}` stay within one name. A pattern that names a directory names every file
+  below it, so a bundle such as `Tests.xctest` comes back whole.
+- `kind` takes a pattern's files of one kind only: `executable` (an execute bit or `.exe`, not a
+  library), `library` (`.so`, `.so.N`, `.dylib`, `.dll`, `.a`, `.lib`, `.rlib`) or `artifact`
+  (either). Without it, any file.
+- An entry starting with `!` excludes, as in `.gitignore`: the last entry that names a file, or a
+  directory above it, decides. `push_files` takes `!` too.
+- Only files in output directories come back; acola warns of a pattern that names nothing there.
+  Symlinks come back as symlinks.
+- Files are made again by the agent once the build has exited, and applied as any other result:
+  a local file changed during the build is kept and the build's goes beside it (exit 70). A file
+  the client already has with the same size, mtime and permissions is not sent again.
+- A pulled file the build removed is removed locally while the local copy is still the one that
+  came back; one the user changed stays, with a line on stderr.
+- Files are copied as they are: absolute paths of the build host in them (rpaths, debug info,
+  SwiftPM's resource bundle paths) do not hold on the client.
+- Copying elsewhere, packaging or installing is the local side's job, after acola: kernel and
+  FreeBSD installs go into an in-tree directory (`INSTALL_PATH`, `DESTDIR`) that `pull_files`
+  names.
 
 ### Host state
 
@@ -193,7 +227,8 @@ acola --forget buildhost
 
 `--stats` prints after the build's output: transport and cipher, round-trip time and rate, the
 time the build waited on the network (metadata and data), requests and misses, content-store
-hits, listings and files pushed ahead of the build (and how many pushed files the build read), results sent and skipped, the FUSE options the build host's kernel did not grant (a line
+hits, listings and files pushed ahead of the build (and how many pushed files the build read), results sent and skipped, files of
+`pull_files` sent, unchanged, removed, left and failed (a line only when the tree has some), the FUSE options the build host's kernel did not grant (a line
 only when there are some), the FUSE requests that reached the agent per opcode with the time to
 their replies, largest first (summed over requests, so parallel requests can exceed the wall time
 printed beside it), and messages and bytes per priority class each way.

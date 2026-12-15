@@ -45,7 +45,7 @@ pub enum OutputDir {
     OutOfTree { dir: String, var: String },
 }
 
-/// Which files a return rule takes.
+/// Which files a pull rule takes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -60,37 +60,75 @@ pub enum Kind {
     Artifact,
 }
 
-/// Files under an output directory that come back to the local tree. The pattern is a glob
-/// relative to each output directory of the same rules (a preset's, or the top level of
-/// `.acola`); `*` does not cross `/`. In `.acola` either `"glob"` or
-/// `{ pattern = "glob", kind = "executable" }`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(from = "ReturnToml")]
-pub struct Return {
+/// An entry of `pull_files` (change pull-files P2): a glob relative to the tree root, `!`
+/// first for an exclusion. In `.acola` either `"glob"` or
+/// `{ pattern = "glob", kind = "executable" }`; an exclusion takes no `kind`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pull {
+    /// Without the `!`.
     pub pattern: String,
     pub kind: Kind,
+    pub exclude: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ReturnToml {
-    Pattern(String),
-    WithKind {
-        pattern: String,
-        #[serde(default)]
-        kind: Kind,
-    },
-}
-
-impl From<ReturnToml> for Return {
-    fn from(r: ReturnToml) -> Return {
-        match r {
-            ReturnToml::Pattern(pattern) => Return {
-                pattern,
-                kind: Kind::Any,
-            },
-            ReturnToml::WithKind { pattern, kind } => Return { pattern, kind },
+impl Pull {
+    /// The entry as `.acola` writes it.
+    pub fn text(&self) -> String {
+        match self.exclude {
+            true => format!("!{}", self.pattern),
+            false => self.pattern.clone(),
         }
+    }
+
+    /// An entry from its text, `!` first for an exclusion, which takes no kind but `any`.
+    pub fn parse(text: &str, kind: Kind) -> Result<Pull, String> {
+        let (pattern, exclude) = match text.strip_prefix('!') {
+            Some(p) => (p.to_string(), true),
+            None => (text.to_string(), false),
+        };
+        if exclude && kind != Kind::Any {
+            return Err(format!(
+                "pull_files `!{pattern}`: an exclusion takes no kind"
+            ));
+        }
+        Ok(Pull {
+            pattern,
+            kind,
+            exclude,
+        })
+    }
+}
+
+/// The table form of a `pull_files` entry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PullTable {
+    pattern: String,
+    #[serde(default)]
+    kind: Kind,
+}
+
+/// A string or a table; serde's own errors name a bad key or kind.
+impl<'de> Deserialize<'de> for Pull {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Pull, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Pull;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a pattern or { pattern, kind }")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Pull, E> {
+                Pull::parse(s, Kind::Any).map_err(E::custom)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, m: A) -> Result<Pull, A::Error> {
+                let t = PullTable::deserialize(serde::de::value::MapAccessDeserializer::new(m))?;
+                Pull::parse(&t.pattern, t.kind).map_err(serde::de::Error::custom)
+            }
+        }
+        d.deserialize_any(V)
     }
 }
 
@@ -103,9 +141,9 @@ pub struct Var {
     pub one_shot: bool,
 }
 
-/// A copy between the output root and the local tree. For fetch, `from` is relative to the
-/// output root (a glob) and `to` to the tree root; for push the other way round. A `to` that is
-/// empty or ends in `/` is a directory, and each file keeps its name.
+/// A copy from the local tree into the output root before the build (`push`): `from` relative
+/// to the tree root, `to` to the output root. A `to` that is empty or ends in `/` is a
+/// directory, and each file keeps its name.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Transfer {
@@ -120,13 +158,12 @@ pub struct Rules {
     /// Commands the preset expects on the host, named before the build when missing (T1).
     pub tools: Vec<String>,
     pub output_dirs: Vec<OutputDir>,
-    /// What comes back from the output directories. Outside them, everything the build writes
-    /// does.
-    pub returns: Vec<Return>,
-    /// Globs, relative to each output directory, that stay on the host although a return rule
-    /// matches.
-    pub keep: Vec<String>,
-    pub fetch: Vec<Transfer>,
+    /// What comes back from the preset's output directories, relative to each of them; the
+    /// plan puts each output directory's path in front. Outside output directories, everything
+    /// the build writes comes back.
+    pub dir_pulls: Vec<Pull>,
+    /// What comes back from the output directories, relative to the tree root: `.acola`'s.
+    pub pull_files: Vec<Pull>,
     /// The host user's caches the tool uses; not tree content.
     pub host_caches: Vec<String>,
     /// By name.
@@ -155,10 +192,19 @@ fn out_of_tree(dir: &str, var: &str) -> OutputDir {
     }
 }
 
-fn ret(pattern: &str, kind: Kind) -> Return {
-    Return {
+fn pull(pattern: &str, kind: Kind) -> Pull {
+    Pull {
         pattern: pattern.into(),
         kind,
+        exclude: false,
+    }
+}
+
+fn except(pattern: &str) -> Pull {
+    Pull {
+        pattern: pattern.into(),
+        kind: Kind::Any,
+        exclude: true,
     }
 }
 
@@ -298,10 +344,11 @@ impl Preset {
                 r.tools = s(&["cargo"]);
                 r.output_dirs = in_tree(&["target"]);
                 // Directly in `<profile>/` and `<triple>/<profile>/`.
-                r.returns = vec![ret("*/*", Artifact), ret("*/*/*", Artifact)];
-                r.keep = vec![
-                    format!("*/{CARGO_INTERNAL}/**"),
-                    format!("*/*/{CARGO_INTERNAL}/**"),
+                r.dir_pulls = vec![
+                    pull("*/*", Artifact),
+                    pull("*/*/*", Artifact),
+                    except(&format!("*/{CARGO_INTERNAL}")),
+                    except(&format!("*/*/{CARGO_INTERNAL}")),
                 ];
                 r.host_caches = s(&["~/.cargo"]);
             }
@@ -313,13 +360,16 @@ impl Preset {
             Preset::CMake => {
                 r.tools = s(&["cmake"]);
                 r.output_dirs = in_tree(&["build", "cmake-build-*"]);
-                r.returns = vec![ret("**", Artifact), ret("compile_commands.json", Any)];
-                r.keep = s(&["**/CMakeFiles/**"]);
+                r.dir_pulls = vec![
+                    pull("**", Artifact),
+                    pull("compile_commands.json", Any),
+                    except("**/CMakeFiles"),
+                ];
             }
             Preset::Maven => {
                 r.tools = s(&["mvn", "java"]);
                 r.output_dirs = vec![each("pom.xml", "target")];
-                r.returns = vec![ret("*.{jar,war,ear}", Any)];
+                r.dir_pulls = vec![pull("*.{jar,war,ear}", Any)];
                 r.host_caches = s(&["~/.m2"]);
             }
             Preset::Gradle => {
@@ -328,7 +378,7 @@ impl Preset {
                     OutputDir::InTree(".gradle".into()),
                     each("build.gradle{,.kts}", "build"),
                 ];
-                r.returns = vec![ret("{libs,distributions}/**", Any)];
+                r.dir_pulls = vec![pull("{libs,distributions}", Any)];
                 r.host_caches = s(&["~/.gradle"]);
             }
             Preset::Node => {
@@ -361,8 +411,11 @@ impl Preset {
             Preset::Meson => {
                 r.tools = s(&["meson", "ninja"]);
                 r.output_dirs = in_tree(&["build", "builddir", "subprojects/packagecache"]);
-                r.returns = vec![ret("**", Artifact), ret("compile_commands.json", Any)];
-                r.keep = s(&["**/meson-private/**", "**/meson-logs/**", "**/*.p/**"]);
+                r.dir_pulls = vec![
+                    pull("**", Artifact),
+                    pull("compile_commands.json", Any),
+                    except("**/{meson-private,meson-logs,*.p}"),
+                ];
             }
             Preset::Zig => {
                 r.tools = s(&["zig"]);
@@ -372,7 +425,11 @@ impl Preset {
             Preset::SwiftPm => {
                 r.tools = s(&["swift"]);
                 r.output_dirs = in_tree(&[".build"]);
-                r.returns = vec![ret("{release,debug}/*", Executable)];
+                // `debug` and `release` are symlinks to `<triple>/debug` and `<triple>/release`.
+                r.dir_pulls = vec![
+                    pull("{release,debug}/*", Executable),
+                    pull("*/{release,debug}/*", Executable),
+                ];
                 r.host_caches = s(&["~/.cache/org.swift.swiftpm"]);
             }
             Preset::Sbt => {
@@ -381,22 +438,18 @@ impl Preset {
                     each("build.sbt", "target"),
                     each("build.sbt", "project/target"),
                 ];
-                r.returns = vec![ret("scala-*/*.jar", Any)];
+                r.dir_pulls = vec![pull("scala-*/*.jar", Any)];
                 r.host_caches = s(&["~/.ivy2", "~/.cache/coursier", "~/.sbt"]);
             }
             Preset::Mix => {
                 r.tools = s(&["erl"]);
                 r.output_dirs = in_tree(&["_build", "deps"]);
-                r.returns = vec![ret("*/rel/**", Any)];
+                r.dir_pulls = vec![pull("*/rel", Any)];
                 r.host_caches = s(&["~/.hex", "~/.mix", "~/.cache/rebar3"]);
             }
             Preset::LinuxKernel => {
                 r.tools = s(&["make"]);
                 r.output_dirs = vec![out_of_tree("linux", "KBUILD_OUTPUT")];
-                r.fetch = vec![Transfer {
-                    from: "linux/arch/*/boot/*Image".into(),
-                    to: "".into(),
-                }];
             }
             Preset::FreeBsdSrc => {
                 r.output_dirs = vec![out_of_tree("obj", "MAKEOBJDIRPREFIX")];

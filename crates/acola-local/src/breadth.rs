@@ -37,8 +37,28 @@ const ROOM_WAIT: Duration = Duration::from_millis(50);
 /// Largest file pushed: one DATA message.
 pub const FILE_MAX: u64 = CHUNK as u64;
 
-/// Whether a path relative to the tree root is named by the tree's `push_files`.
-pub type Matcher = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+/// The tree's `push_files`, by paths relative to the tree root. The walk keeps each directory's
+/// deciding entry, so a file is matched alone, not with every directory above it.
+pub trait Named {
+    /// The entry that decides for `path`: the last that names it, or `above`, the one that
+    /// decides for its directory, if later.
+    fn last(&self, path: &Path, above: Option<usize>) -> Option<usize>;
+    /// Whether the deciding entry `last` names its path (it does not exclude).
+    fn names(&self, last: Option<usize>) -> bool;
+}
+
+/// A test of a path alone: it names whatever is below a directory it names.
+impl<F: Fn(&Path) -> bool> Named for F {
+    fn last(&self, path: &Path, above: Option<usize>) -> Option<usize> {
+        above.or(self(path).then_some(0))
+    }
+
+    fn names(&self, last: Option<usize>) -> bool {
+        last.is_some()
+    }
+}
+
+pub type Matcher = Arc<dyn Named + Send + Sync>;
 
 /// `--stats` counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -64,13 +84,13 @@ enum Class {
     Git,
 }
 
-/// Where a directory is: its class, its node in the tree of named paths, if on one, and
-/// whether a pattern named it or a directory above it.
+/// Where a directory is: its class, its node in the tree of named paths, if on one, and the
+/// `push_files` entry that decides for it.
 #[derive(Debug, Clone, Copy)]
 struct Place {
     class: Class,
     mark: Option<usize>,
-    all: bool,
+    named: Option<usize>,
 }
 
 /// A directory queued or done.
@@ -151,7 +171,7 @@ impl Queue {
         let root_place = Place {
             class: Class::Rest,
             mark: Some(0),
-            all: false,
+            named: None,
         };
         let class = q.child_class(root_place, None, Some(0));
         let path = q.matcher.as_ref().map(|_| PathBuf::new());
@@ -210,21 +230,19 @@ impl Queue {
             .path
             .as_ref()
             .map(|p| p.join(OsStr::from_bytes(name)));
-        let all = place.all || path.as_deref().is_some_and(|p| self.named(p));
+        let named = match (&self.matcher, &path) {
+            (Some(m), Some(p)) => m.last(p, place.named),
+            _ => None,
+        };
         Some(Known {
             place: Place {
                 class: self.child_class(place, Some(name), mark),
                 mark,
-                all,
+                named,
             },
             done: false,
             path,
         })
-    }
-
-    /// Whether a pattern names `path`.
-    fn named(&self, path: &Path) -> bool {
-        self.matcher.as_ref().is_some_and(|m| m(path))
     }
 
     /// Notes that the remote has `dir`'s listing, and queues its subdirectories: at the front for
@@ -295,7 +313,7 @@ impl Queue {
             {
                 continue;
             }
-            if place.all || m(&path.join(OsStr::from_bytes(e.name))) {
+            if m.names(m.last(&path.join(OsStr::from_bytes(e.name)), place.named)) {
                 self.named.insert(node, File::Queued);
                 self.files.push_back(node);
                 queued = true;

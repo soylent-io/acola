@@ -27,6 +27,8 @@ use crate::lanes::LaneSocket;
 use crate::platform::{self, Launch};
 use crate::staging::{OPEN_CAP, Staging};
 use crate::{samepath, store, workdir};
+use acola_proto::PullKind;
+use acola_tools::{Kind, Pull, PullRules};
 
 /// IO frames hold at most this much (D21).
 const IO_FRAME: usize = 16 << 10;
@@ -74,6 +76,8 @@ struct RunCmd {
     /// same-path).
     same_path: Option<PathBuf>,
     same_path_explicit: bool,
+    /// What comes back from the output directories after the build (change pull-files).
+    pull: Option<PullRules>,
 }
 
 #[derive(Default)]
@@ -306,6 +310,7 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
             })));
         }
         LocalMsg::Run(r) => {
+            let pull = pull_rules(r).map_err(Error::Peer)?;
             *s.run.lock().unwrap() = Some(RunCmd {
                 argv: r
                     .argv
@@ -329,6 +334,7 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
                     .same_path
                     .map(|p| PathBuf::from(OsString::from_vec(p.to_vec()))),
                 same_path_explicit: r.same_path_explicit == Some(true),
+                pull,
             });
         }
         LocalMsg::Signal(sig) => {
@@ -524,6 +530,13 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         return Ok(());
     };
 
+    // What `pull_files` names comes back as results of the build, before they finish.
+    let pulled = run.pull.as_ref().filter(|_| !opts.read_only).map(|rules| {
+        let stopped = || s.lost(h);
+        let mut client = crate::pull::FsClient::new(&fs, &stopped);
+        crate::pull::pull(&launch.work, rules, &mut client, &mut |w| warn(w))
+    });
+
     // Results: every written file journaled and uploaded, then EXIT after the last frame.
     finishing.store(true, Ordering::SeqCst);
     let drained = || {
@@ -548,6 +561,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     list.push(("fuse_queues", queues as u64));
     list.push(("fuse_uring_rings", rings as u64));
     list.push(("fuse_no_open", fs.no_open() as u64));
+    list.extend(pulled.iter().flat_map(|c| c.list()));
     // One entry per FUSE option the kernel did not grant; an older client ignores them.
     let skipped: Vec<String> = fuse_skipped
         .lock()
@@ -600,6 +614,31 @@ fn fuse_end(r: thread::Result<io::Result<()>>) -> Option<String> {
 /// Says an agent error on stderr, which ssh passes to the user.
 fn warn(e: impl std::fmt::Display) {
     eprintln!("acola-agent: {e}");
+}
+
+/// RUN's pull rules; none when it names nothing to pull.
+fn pull_rules(r: &acola_proto::Run) -> std::result::Result<Option<PullRules>, String> {
+    let Some(files) = r.pull_files.as_ref().filter(|f| !f.is_empty()) else {
+        return Ok(None);
+    };
+    let dirs: Vec<PathBuf> = (r.outputs.iter().flatten())
+        .map(|d| PathBuf::from(OsString::from_vec(d.to_vec())))
+        .collect();
+    let mut entries = Vec::with_capacity(files.len());
+    for f in files {
+        let text = String::from_utf8(f.pattern.to_vec())
+            .map_err(|_| "RUN: a pull_files entry is not UTF-8".to_string())?;
+        let kind = match f.kind {
+            PullKind::Any => Kind::Any,
+            PullKind::Executable => Kind::Executable,
+            PullKind::Library => Kind::Library,
+            PullKind::Artifact => Kind::Artifact,
+        };
+        entries.push(Pull::parse(&text, kind).map_err(|e| format!("RUN: {e}"))?);
+    }
+    PullRules::new(&dirs, &entries)
+        .map(Some)
+        .map_err(|e| format!("RUN: {e}"))
 }
 
 /// Reports an agent error on stderr and in EXIT's statistics.

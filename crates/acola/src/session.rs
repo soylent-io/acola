@@ -21,8 +21,8 @@ use acola_local::{Tree, breadth, push_path, root_attr};
 use acola_proto::Secret;
 use acola_proto::hello::OFFER;
 use acola_proto::{
-    Bye, Class, Data, EnvVar, HelloHead, LocalHello, LocalMsg, Message, RemoteMsg, Run, SigNum,
-    Signal, Stream, Wait,
+    Bye, Class, Data, EnvVar, HelloHead, LocalHello, LocalMsg, Message, PullFile, PullKind,
+    RemoteMsg, Run, SigNum, Signal, Stream, Wait,
 };
 
 use crate::lanes::{Extra, MakeDial, Report};
@@ -60,12 +60,15 @@ pub struct Params {
     pub keep_setid: bool,
     /// Threads of the breadth walk (D12, source 5); 0 turns it off.
     pub breadth: usize,
-    /// In-tree output directories, relative to the tree root: the walk skips them.
+    /// In-tree output directories, relative to the tree root: the walk skips them, and
+    /// `pull_files` names files in them.
     pub output_dirs: Vec<PathBuf>,
     /// The files whose contents the walk pushes (D12, source 6).
     pub push_files: Option<breadth::Matcher>,
     /// The agent logs the build's waits on the link and sends them (push hints).
     pub log_waits: bool,
+    /// `.acola`'s `pull_files`: what of the output directories comes back (change pull-files).
+    pub pull_files: Vec<acola_tools::Pull>,
     /// The agent's content store in bytes, from the host's `store_size` setting; none: the
     /// agent's default.
     pub store_size: Option<u64>,
@@ -79,6 +82,15 @@ pub struct Params {
     pub same_path_explicit: bool,
     /// Reaches the agent's lane socket; none: no extra lanes.
     pub dial: Option<MakeDial>,
+}
+
+fn pull_kind(k: acola_tools::Kind) -> PullKind {
+    match k {
+        acola_tools::Kind::Any => PullKind::Any,
+        acola_tools::Kind::Executable => PullKind::Executable,
+        acola_tools::Kind::Library => PullKind::Library,
+        acola_tools::Kind::Artifact => PullKind::Artifact,
+    }
 }
 
 /// How the build ended.
@@ -553,7 +565,7 @@ fn run_with(
         Breadth::new(
             p.tree.clone(),
             &p.cwd,
-            p.output_dirs,
+            p.output_dirs.clone(),
             p.push_files,
             breadth::CAP,
         )
@@ -608,6 +620,14 @@ fn run_with(
             value: v.as_bytes(),
         })
         .collect();
+    let outputs = p
+        .output_dirs
+        .iter()
+        .map(|d| d.as_os_str().as_bytes())
+        .collect();
+    let pull_text: Vec<(String, PullKind)> = (p.pull_files.iter())
+        .map(|f| (f.text(), pull_kind(f.kind)))
+        .collect();
     let started = Instant::now();
     out.send(&LocalMsg::Run(Run {
         argv,
@@ -617,6 +637,15 @@ fn run_with(
         log_waits: p.log_waits.then_some(true),
         same_path: p.same_path.as_ref().map(|s| s.as_os_str().as_bytes()),
         same_path_explicit: p.same_path_explicit.then_some(true),
+        outputs: Some(outputs),
+        pull_files: (!pull_text.is_empty()).then(|| {
+            (pull_text.iter())
+                .map(|(t, kind)| PullFile {
+                    pattern: t.as_bytes(),
+                    kind: *kind,
+                })
+                .collect()
+        }),
     }));
     if let Some(w) = &mut walk {
         w.start(to_agent, waiting, p.breadth)?;
@@ -1200,6 +1229,7 @@ mod tests {
             output_dirs: Vec::new(),
             push_files: None,
             log_waits: false,
+            pull_files: Vec::new(),
             store_size: None,
             fuse_queues: None,
             lanes: 1,

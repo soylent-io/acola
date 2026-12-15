@@ -43,14 +43,18 @@ pub const FUSE_OP_NS: &str = "fuse_op_ns ";
 
 /// The inverse of [`hex`] for `N` bytes.
 pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
-    if s.len() != 2 * N {
+    unhex_bytes(s)?.try_into().ok()
+}
+
+/// The inverse of [`hex`].
+pub fn unhex_bytes(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
-    let mut out = [0u8; N];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(out)
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 /// Files up to this size move whole; larger ones in chunks of it (D1).
