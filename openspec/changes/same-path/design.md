@@ -273,7 +273,7 @@ Where the implementation differs from P1–P10; the decisions above stand otherw
 - [A refused path or an old kernel turns the setting off and the outputs then name the host path]
   → the reason in `--stats`, and on stderr when the setting is explicit.
 - [`pivot_root` and detaching the old root in a user namespace on older kernels] → [v] on kernel
-  7.0 (P11), [?] task 1.1 on kernel 5.14. A failed `pivot_root` falls back to the usual path.
+  7.0 (P11); older kernels are not checked. A failed `pivot_root` falls back to the usual path.
 
 ## Verification
 

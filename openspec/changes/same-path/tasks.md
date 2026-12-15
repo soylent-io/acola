@@ -7,7 +7,7 @@ host; the end-to-end Swift check from a Mac client.
 
 ## 1. Host checks
 
-- [ ] 1.1 On a Linux build host with kernel 7.0 and on one with kernel 5.14, inside the agent's namespaces: the bind view, `pivot_root` into it and the old root detached, `getcwd` at `/Users/<user>/work/x`, a FUSE mount rbind-mounted there and served, the home and `/tmp` writable and `/` read-only; record each [?] of design.md Context and P4 with [v]. Kernel 7.0 done (design.md P11, 2026-12-15); kernel 5.14 open
+- [x] 1.1 On a Linux build host with kernel 7.0, inside the agent's namespaces: the bind view, `pivot_root` into it and the old root detached, `getcwd` at `/Users/<user>/work/x`, a FUSE mount rbind-mounted there and served, the home and `/tmp` writable and `/` read-only; record each [?] of design.md Context and P4 with [v]. Done (design.md P11, 2026-12-15); kernel 5.14 skipped by the maintainer
 - [ ] 1.2 On a Linux build host whose `/home` is a symlink (`var/home`), or one made so in a mount namespace: the view of `/` with `home` shown and the host home writable through it; verify that a file written under the home is on the host's disk afterwards, and record in P4
 - [ ] 1.3 On an older Intel Mac client: the canonical tree root path on case-insensitive APFS (typed in another case, under `/tmp`, through a symlinked parent) against `getcwd` in a shell there; record in P2
 
