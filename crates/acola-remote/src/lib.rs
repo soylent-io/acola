@@ -10,6 +10,8 @@ pub mod lanes;
 #[cfg(target_os = "linux")]
 mod meter;
 pub mod platform;
+pub mod samepath;
+
 pub mod staging;
 pub mod store;
 pub mod workdir;

@@ -103,9 +103,24 @@ acola [--stats] [--trace-out FILE] [-R] [--keep-setid] [--ssh CMD | --connect CM
   it was (a `chmod +x`, or a rewrite with the same content); a file the build rewrites loses
   them. Setgid on a directory stays. `--keep-setid` applies the bits as the
   build sets them.
-- The build sees the tree at `~/.acola/work/<tree id>/src`, the same path on every run of the
-  same tree, so incremental builds and absolute paths in caches keep working. Only the build's
-  mount namespace sees it.
+- The build sees the tree at its path here (`/Users/you/work/proj`), so absolute paths the
+  build writes into outputs (debug information, SwiftPM's resource bundle paths,
+  `compile_commands.json`) are valid here. Only the build's mount namespace sees that path; the
+  host's `/` gets nothing. Where the host has no such directory and you cannot write its parent
+  (`/Users` on Linux), the build's `/` is a read-only copy of the host's, with your home, `/tmp`
+  and the rest bound in as they are; under your home on the host, acola makes the missing
+  directories, empty, and removes them with the tree's host state.
+- `same_path = false` in `.acola`, or in a host's entry of `~/.config/acola/config.toml`
+  (`.acola` wins), shows the build the tree at `~/.acola/work/<tree id>/src` instead, the same
+  path on every run of the tree wherever the tree is here. A tree built before acola had the
+  setting keeps that path until you set `same_path` either way.
+- A path that would hide the host's home, `~/.acola` or a system directory (`/`, `/home`,
+  `/usr`) is refused, and so is any path on a host without private mounts (FreeBSD, macOS): the
+  build then runs at `~/.acola/work/<tree id>/src`. `--stats` says what the build got
+  (`same_path: binds`, `direct`, or `off: REASON`); with `same_path = true` set, stderr says why
+  it is off. When the path changes between runs (the setting changed, or the tree moved here),
+  stderr names both paths: tools that cache absolute paths in output directories may rebuild or
+  fail, and `acola --forget HOST` drops the tree's state on the host.
 - Files the build writes are kept on the host's disk and sent 100 ms after their last close; a
   file removed or replaced before then is never sent, and an output of 1 MiB or more that is
   unchanged locally is not sent again. acola exits after the last of them, unless a result

@@ -30,7 +30,9 @@ if [ -f "$src/.acola" ]; then
 	done <"$run/output-dirs"
 fi
 
-cd "$src/$cwd"
+# The tree at the client's path (change same-path), or at $src.
+base=$("$agent" agent --same-path "$work" "$src")
+cd "$base/$cwd"
 rc=0
 "$agent" agent --exec "$@" </dev/null || rc=$?
 exit "$rc"

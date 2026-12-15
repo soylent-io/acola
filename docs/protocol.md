@@ -240,6 +240,8 @@ Tagged fields:
 |---|---|---|---|
 | 1 | `umask` | u32 | The client's umask, which the build runs under; absent: the agent's own. |
 | 2 | `log_waits` | bool | Log the build's waits on the link and send them in EXIT (push hints); absent: none. |
+| 8 | `same_path` | bytes | The client's canonical tree root path, for the build to see the tree at (change same-path); absent: the host path. |
+| 9 | `same_path_explicit` | bool | `same_path` was set in `.acola` or `config.toml`, not taken by default. |
 
 ### 0x09 SIGNAL
 

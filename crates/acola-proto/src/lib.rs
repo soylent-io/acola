@@ -33,6 +33,9 @@ pub use wire::{NodeRef, Secret};
 
 /// Prefix of the EXIT statistics that name a FUSE option the agent's kernel did not grant.
 pub const FUSE_SKIPPED: &str = "fuse_skipped ";
+/// Prefix of the EXIT statistic, value 1, that says what the build got for the client's path
+/// (change same-path): `direct`, `binds` or `off: REASON`.
+pub const SAME_PATH: &str = "same_path ";
 /// Stats names of FUSE requests per opcode: `fuse_op <opcode>` is the requests, `fuse_op_ns
 /// <opcode>` their time to reply in nanoseconds (fuse-dispatch F1).
 pub const FUSE_OP: &str = "fuse_op ";

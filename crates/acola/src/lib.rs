@@ -100,6 +100,7 @@ fn agent(args: &[String]) -> ExitCode {
             ["--mount", src] => agent_mount(Path::new(src)),
             ["lane", socket] => agent_lane(Path::new(socket)),
             ["--output-dirs", src] => agent_output_dirs(Path::new(src)),
+            ["--same-path", work, src] => agent_same_path(Path::new(work), Path::new(src)),
             ["forget", id] => agent_forget(id),
             _ => return usage(),
         };
@@ -114,6 +115,22 @@ fn agent(args: &[String]) -> ExitCode {
 fn agent_output_dirs(src: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let dirs = output_dirs(src)?;
     std::io::stdout().write_all(output_dir_lines(&dirs)?.as_bytes())?;
+    Ok(())
+}
+
+/// `acola-agent --same-path WORK SRC`, in the build's namespaces: gives the build the client's
+/// path where it can, and prints the directory the build runs below.
+fn agent_same_path(work: &Path, src: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "linux")]
+    let base = acola_remote::samepath::helper(work, src)?;
+    #[cfg(not(target_os = "linux"))]
+    let base = {
+        let _ = work;
+        src.to_path_buf()
+    };
+    let mut out = base.into_os_string().into_encoded_bytes();
+    out.push(b'\n');
+    std::io::stdout().write_all(&out)?;
     Ok(())
 }
 
@@ -432,6 +449,11 @@ fn run_build(
     let store_size = store_size(&host_config)?;
     let fuse_queues = fuse_queues(&host_config)?;
     let lanes = lane_count(lanes, &host_config)?;
+    let same_path_set = tree_config.same_path.or(host_config.same_path);
+    let same_path = same_path_set
+        .unwrap_or(true)
+        .then(|| std::fs::canonicalize(&root))
+        .transpose()?;
     // The agent reports an invalid `push_files`; here it only means none. The hints leave out
     // what it names even with the walk off.
     let push_files = tree_config.push_files().ok().flatten();
@@ -479,6 +501,8 @@ fn run_build(
         store_size,
         fuse_queues,
         lanes,
+        same_path,
+        same_path_explicit: same_path_set == Some(true),
         dial: {
             let (l, agent) = (launcher.clone(), reach.agent().to_string());
             Some(Box::new(move |socket: &str| {
@@ -514,6 +538,15 @@ fn run_build(
     }
     if let session::End::Lost(why) = &outcome.end {
         let _ = writeln!(err, "acola: connection lost: {why}");
+    }
+    if same_path_set == Some(true)
+        && matches!(outcome.end, session::End::Exit { .. })
+        && same_path_got(&outcome.stats).is_none()
+    {
+        let _ = writeln!(
+            err,
+            "acola: same_path is off: the agent on {host} is too old; update it with `acola --install {host}`"
+        );
     }
     let hints = if log_waits {
         push_hints(&outcome, &tree, push_files.as_ref(), &output_dirs)
@@ -750,6 +783,10 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
         stat("errors")
     ));
     lines.extend(fuse_line(&o.stats));
+    lines.push(format!(
+        "same_path: {}",
+        same_path_got(&o.stats).unwrap_or("off: the agent did not say")
+    ));
     lines.extend(fuse_requests_line(&o.stats, o.elapsed));
     for c in &o.classes {
         lines.push(format!(
@@ -758,6 +795,14 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// What the build got for the client's path (change same-path), as the agent's `same_path`
+/// statistic says; none from an agent before it.
+fn same_path_got(stats: &[(String, u64)]) -> Option<&str> {
+    stats
+        .iter()
+        .find_map(|(n, _)| n.strip_prefix(acola_proto::SAME_PATH))
 }
 
 /// The `--stats` line for the FUSE options the agent's kernel did not grant, if any: the agent

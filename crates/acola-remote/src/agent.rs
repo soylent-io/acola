@@ -26,7 +26,7 @@ use crate::fs::{CopyThread, Fs, Upstream};
 use crate::lanes::LaneSocket;
 use crate::platform::{self, Launch};
 use crate::staging::{OPEN_CAP, Staging};
-use crate::{store, workdir};
+use crate::{samepath, store, workdir};
 
 /// IO frames hold at most this much (D21).
 const IO_FRAME: usize = 16 << 10;
@@ -70,6 +70,10 @@ struct RunCmd {
     env: Vec<(OsString, OsString)>,
     umask: Option<u32>,
     log_waits: bool,
+    /// The client's path for the build, and whether the setting was explicit (change
+    /// same-path).
+    same_path: Option<PathBuf>,
+    same_path_explicit: bool,
 }
 
 #[derive(Default)]
@@ -321,6 +325,10 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
                     .collect(),
                 umask: r.umask,
                 log_waits: r.log_waits == Some(true),
+                same_path: r
+                    .same_path
+                    .map(|p| PathBuf::from(OsString::from_vec(p.to_vec()))),
+                same_path_explicit: r.same_path_explicit == Some(true),
             });
         }
         LocalMsg::Signal(sig) => {
@@ -372,9 +380,13 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         .iter()
         .map(|n| OsString::from_vec(n.to_vec()))
         .collect();
+    let work = s.work.get().unwrap().clone();
+    let request = samepath::Request::for_tree(&work, run.same_path, run.same_path_explicit);
+    let _ = std::fs::remove_file(work.join(samepath::GOT));
+    std::fs::write(work.join(samepath::REQUEST), request.encode())?;
     let launch = Launch {
         agent: opts.agent.clone(),
-        work: s.work.get().unwrap().clone(),
+        work: work.clone(),
         cwd,
         argv: platform::with_profile(run.argv, &opts.home),
         env: run.env,
@@ -544,6 +556,10 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         .iter()
         .map(|s| format!("{}{s}", acola_proto::FUSE_SKIPPED))
         .collect();
+    // What the build got for the client's path; nothing when the namespace never said.
+    let same_path = std::fs::read_to_string(work.join(samepath::GOT))
+        .ok()
+        .map(|got| format!("{}{got}", acola_proto::SAME_PATH));
     h.send(Job::message(&RemoteMsg::Exit(Exit {
         code: status.code(),
         signal: status.signal().map(|s| s as u32),
@@ -553,7 +569,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
                 name: name.as_bytes(),
                 value,
             })
-            .chain(skipped.iter().map(|name| Stat {
+            .chain(skipped.iter().chain(&same_path).map(|name| Stat {
                 name: name.as_bytes(),
                 value: 1,
             }))

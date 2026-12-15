@@ -30,8 +30,8 @@ changes, the overlay mode, and fallback.
 - The agent makes the path exist only in the build's mount namespace, without root and without
   touching the host's `/`. Where the host user cannot write the deepest existing parent of the
   path (`/` for `/Users/...`), it mounts a read-only view of that directory with the missing
-  components added. The view is an overlay with a stub layer on Linux 5.11 and later, and bind
-  mounts of the directory's entries (T5's private root) before that. Where the host user can
+  components added: a tmpfs root with bind mounts of the host's entries (T5's private root),
+  pivoted into. An overlay was considered and rejected (design.md P4). Where the host user can
   write it (a path under the host home), the agent creates the missing directories there.
 - Paths that would hide what the build needs (`/`, `/usr`, an ancestor of the host home or of
   `~/.acola`) are refused. A Windows client path is refused. Elsewhere (FreeBSD and macOS hosts,

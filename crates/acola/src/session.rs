@@ -73,6 +73,10 @@ pub struct Params {
     pub fuse_queues: Option<u32>,
     /// Lanes of the session, lane 0 included (D4); 1 runs on lane 0 alone.
     pub lanes: u32,
+    /// The client's path for the build (change same-path); none: the host path.
+    pub same_path: Option<PathBuf>,
+    /// `same_path` was set in `.acola` or `config.toml`.
+    pub same_path_explicit: bool,
     /// Reaches the agent's lane socket; none: no extra lanes.
     pub dial: Option<MakeDial>,
 }
@@ -611,6 +615,8 @@ fn run_with(
         env,
         umask: Some(p.umask),
         log_waits: p.log_waits.then_some(true),
+        same_path: p.same_path.as_ref().map(|s| s.as_os_str().as_bytes()),
+        same_path_explicit: p.same_path_explicit.then_some(true),
     }));
     if let Some(w) = &mut walk {
         w.start(to_agent, waiting, p.breadth)?;
@@ -1197,6 +1203,8 @@ mod tests {
             store_size: None,
             fuse_queues: None,
             lanes: 1,
+            same_path: None,
+            same_path_explicit: false,
             dial: None,
         }
     }
@@ -1286,6 +1294,8 @@ mod tests {
                 log_waits: true,
                 store_size: Some(1 << 30),
                 fuse_queues: Some(0),
+                same_path: Some("/Users/u/proj".into()),
+                same_path_explicit: true,
                 ..params(t.path(), false)
             },
             Box::new(stdout.clone()),
@@ -1305,6 +1315,10 @@ mod tests {
         assert_eq!(
             (r.cwd, r.argv[0], r.env[0].name, r.umask, r.log_waits),
             (sub, &b"make"[..], &b"LANG"[..], Some(0o027), Some(true))
+        );
+        assert_eq!(
+            (r.same_path, r.same_path_explicit),
+            (Some(&b"/Users/u/proj"[..]), Some(true))
         );
 
         // A read of sub/f, output, and a new file sub/new.

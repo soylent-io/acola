@@ -23,9 +23,9 @@
   distributions) is reported by its target, so every component of the client's path must be a
   real directory in the build's view.
 - overlayfs mounts without privileges in a user namespace since Linux 5.11 [v] change overlay-mode
-  (kernel 7.0 probes). Without `upperdir` an overlay is read-only and needs at least two
-  `lowerdir` layers, the upper one hiding the lower one's entry of the same name where either is
-  not a directory [?] task 1.1. An overlay shows no mounts under its layers [?] task 1.1.
+  (kernel 7.0 probes). A read-only overlay of `/` makes every directory on the root file system
+  read-only, the user's own included (`/tmp` or `/home` where they are not mounts of their own);
+  a writable one keeps writes in its upper layer, away from the host's directory (P4).
 - The host user cannot write `/` or `/home` without root, so the build cannot write there today.
   Inside the namespace it is uid 0, but only of the namespace: host permissions still apply to
   host directories.
@@ -117,25 +117,25 @@ The view of a directory D (`/` for `/Users/...`, `/home` for another user's `/ho
   directory that c resolves to is shown in the same way: as a bind when the user can write it
   (so `/home/<user>` through `/home -> var/home` stays writable), else as a view of its own.
   New components are empty directories of the view.
-- On Linux 5.11 and later: an overlay with `lowerdir=<stub>:D` and no upper layer. The stub, a
-  directory on the session's `run` tmpfs, holds the chain of new components. Then each mount
-  under D is rbind-mounted at its place in the view, since the overlay does not show them (for
-  `/`: `/proc`, `/dev`, `/sys`, `/run`, `/home` and others). One mount for D's entries; host
-  entries made during the build appear in the view.
-- Before 5.11, or when the overlay mount fails (a stub path with a comma or colon): a tmpfs
-  with one rbind per entry of D, symlinks copied as symlinks. This is T5's checked private
-  root. It is then remounted read-only. Entries made on the host after the session starts are
-  missing from it.
-- No probe of the kernel version: the script tries the overlay, then the bind view, then falls
-  back (P8).
-- For D = `/` the script then calls `pivot_root` into the view and detaches the old root, as
-  T5 did. For any other D it mounts the view over D (D's original first rbind-mounted into
-  `run` as the lower layer, so the overlay does not see itself).
+- The view is a tmpfs with one rbind per entry of D, symlinks copied as symlinks: T5's checked
+  private root. Binds keep each entry's own permissions, so the user's home and `/tmp` stay
+  writable however they are mounted. Entries made in D itself on the host after the session
+  starts are missing from it.
+- Every view lives in one tmpfs root: the script mounts it, calls `pivot_root` into it with the
+  old root below it, builds the views from the old root's directories (so no bind copies the
+  root being built), binds the tree at the path, detaches the old root and remounts the new one
+  read-only. A view of a directory below `/` is a directory of that root.
 - Writes into a view fail with EROFS, where the host would fail them with EACCES. Writes to the
   tree and to writable host directories behave as without `same_path`.
 - Alternatives, considered:
-  - A writable overlay over `/` (upper on tmpfs): the build could write anywhere, and those
-    writes would vanish at the session's end. That hides mistakes a host build would show.
+  - A read-only overlay of D with a stub layer holding the new components
+    (`lowerdir=<stub>:D`, Linux 5.11 and later): one mount instead of one per entry, and host
+    entries made during the build would appear. Rejected: the view of `/` would make every
+    writable directory on the root file system read-only (a home or `/tmp` that is not a mount
+    of its own), and binding each of them back means finding them all.
+  - A writable overlay over `/` (upper on tmpfs or disk): the build could write anywhere, and
+    its writes to the host's directories (`/tmp`, the home) would land in the upper layer, unseen
+    by the host and lost or kept apart. That hides mistakes a host build would show.
   - A tmpfs over a top-level directory: only for paths whose first component exists on the host
     (`/home`). It hides that directory's other entries unless they are bound, which is the bind
     view anyway.
@@ -149,11 +149,10 @@ The view of a directory D (`/` for `/Users/...`, `/home` for another user's `/ho
 In the namespace script, after everything under `src` is mounted (the FUSE mount, output
 directory binds, and in change overlay-mode the overlay on `src`):
 
-1. build the view, if the plan has one;
+1. `pivot_root` into the view's tmpfs root and build the view, if the plan has one;
 2. `mount --rbind <work>/src <client path>` in the view (or over the host path), so the build sees
    the same mount stack at the client's path;
-3. `pivot_root` when D is `/`;
-4. `cd <client path>/<subdirectory>` and run the command.
+3. `cd <client path>/<subdirectory>` and run the command.
 
 - The FUSE descriptor and the agent's own paths stay as they are: the agent serves requests and
   reads host state by `~/.acola/work/<tree id>/`, which the view keeps reachable, because P3
@@ -162,7 +161,7 @@ directory binds, and in change overlay-mode the overlay on `src`):
   too, and does not need to.
 - Change overlay-mode needs nothing from this change: its overlay names `src`, not the client
   path, so its comma and colon limit is unchanged, and its copy-back and journal read host state
-  by the tree's directory. Whichever change lands second puts steps 1–3 after the overlay
+  by the tree's directory. Whichever change lands second puts steps 1–2 after the overlay
   mount in `ns.sh`.
 
 ### P6. Host state and path changes
@@ -191,19 +190,19 @@ directory binds, and in change overlay-mode the overlay on `src`):
 
 ### P8. Protocol, fallback and reporting
 
-- RUN gains a tagged field with the client's path as bytes, sent only when `same_path` is on and
-  the agent announced support in HELLO (native-protocol D5). An older agent gets no field. The
-  client prints one line, the agent is too old for `same_path` and should be updated with
-  `acola --install`, when the setting is explicit; with the default, only `--stats` says so.
-- Any refusal or failure (P2, P3, a host without mount namespaces, a failed mount or
-  `pivot_root`) runs the build at `~/.acola/work/<tree id>/src` as with `same_path = false`, and
-  `--stats` gets `same_path=off <reason>`. stderr gets one line with the reason when the
-  setting was given explicitly. With the default it stays quiet, so a FreeBSD host or a Windows
-  client does not print a line on every build. With the view in place, `--stats` shows
-  `same_path=overlay` or `same_path=binds`; with the host path kept for an existing tree (P1),
-  `same_path=off kept`.
-- The fallback never fails a build that would run with `same_path = false`. A build whose outputs need
-  the client's path then fails later on the client, so the line names the reason in full.
+- RUN gains tagged fields 8, the client's path as bytes, sent unless `same_path = false`, and 9,
+  whether the setting was explicit (tags 3–7 are left to the parallel changes). An older agent
+  skips them (D5). No HELLO capability: the agent's EXIT carries the statistic `same_path GOT`
+  (`direct`, `binds` or `off: REASON`), and where it is missing with the setting explicit, the
+  client prints one line: the agent is too old and should be updated with `acola --install`.
+- Any refusal or failure before the root changes (P2, P3, a host without mount namespaces, a
+  failed mount or `pivot_root`) runs the build at `~/.acola/work/<tree id>/src` as with
+  `same_path = false`, and `--stats` shows `same_path: off: REASON`. stderr gets one line with
+  the reason when the setting was given explicitly. With the default it stays quiet, so a
+  FreeBSD host or a Windows client does not print a line on every build. A failure after
+  `pivot_root` fails the build: the host path is gone from the namespace by then.
+- The fallback never fails a build that would run with `same_path = false`. A build whose outputs
+  need the client's path then fails later on the client, so the line names the reason in full.
 
 ### P9. Hosts without mount namespaces
 
@@ -228,10 +227,37 @@ directory binds, and in change overlay-mode the overlay on `src`):
   worktree, for example a symlink the client points at the worktree being built. Open; decided in
   that change.
 
+### P11. As implemented (2026-12-15)
+
+Where the implementation differs from P1–P10; the decisions above stand otherwise.
+- The agent writes its request to `~/.acola/work/<tree id>/same-path` before the build starts:
+  `on` or `off`, `explicit` or `default`, then the path or the reason. The namespace script runs
+  `acola agent --same-path WORK SRC` after everything under `src` is mounted. The helper plans,
+  mounts, writes `same-path-got`, `mount-path` and `same-path-dirs`, and prints the directory
+  the build's working directory is below. `ns.sh` changes only at its `cd`.
+- The planner and the executor are `acola-remote`'s `samepath` module, with no `acola-tools`
+  part, so the overlay-mode and pull-files changes are not touched. The planner binds a
+  symlinked component's whole target when the rest of the path can be made there
+  (`/home -> var/home`: `/var/home` bound at `/home`), and builds a view of it only where it
+  cannot.
+- Directories the agent made are removed at expiry and `--forget` when empty and when no other
+  tree on the host lists them or saw a path below them (`mount-path`), so a running build of
+  another tree at the same client path keeps its mount point.
+- [v] 2026-12-15, on a Linux build host with kernel 7.0, from an older Intel Mac client: a tree
+  at `/private/tmp/...` builds with `pwd` and `/bin/pwd -P` at that path, the host's `/` listing
+  plus `private`, home and `/tmp` writable, `/` read-only (EROFS); in a nested namespace on the
+  same host, a path under the home made its directories (`direct`), another user's
+  `/home/<user>/proj` and `/srv/x/proj` got a view (`binds`), and `/home` was refused with the
+  line on stderr. A SwiftPM package with a resource bundle, built for macOS
+  (`--swift-sdk x86_64-apple-macosx`) through acola: `swift test --skip-build` on the Mac passes
+  by default, and with `same_path = false` fails with "could not load resource bundle" at the
+  host path. Switching the setting warned with both paths; with `.build` kept, the build then
+  failed on clang's module cache from the other path, as P6 expects.
+
 ## Risks / Trade-offs
 
-- [The build's `/` is a view: host entries made under D during a session are missing with the
-  bind view] → the overlay view shows them; the bind view only on kernels before 5.11.
+- [The build's `/` is a view: entries made directly in D on the host during a session are
+  missing from it] → rare for `/` and `/home`; the entries' contents are live binds.
 - [Writes to a view fail with EROFS instead of EACCES] → a tool that tells the two apart is rare;
   the smoke suite covers writes to the tree and the home.
 - [Paths in host caches change with the client, and a moved tree rebuilds] → as a local build
@@ -243,8 +269,8 @@ directory binds, and in change overlay-mode the overlay on `src`):
   with the tree's state.
 - [A refused path or an old kernel turns the setting off and the outputs then name the host path]
   → the reason in `--stats`, and on stderr when the setting is explicit.
-- [`pivot_root` and detaching the old root in a user namespace on older kernels] → [?] task 1.1 on
-  kernel 5.14. Where they fail, the fallback runs the build at the usual path.
+- [`pivot_root` and detaching the old root in a user namespace on older kernels] → [v] on kernel
+  7.0 (P11), [?] task 1.1 on kernel 5.14. A failed `pivot_root` falls back to the usual path.
 
 ## Verification
 
@@ -254,7 +280,7 @@ directory binds, and in change overlay-mode the overlay on `src`):
   directory refused), the fallbacks, and the precedence of `.acola` over `config.toml`.
 - Client tests: the canonical path on case-insensitive APFS, on a case-sensitive volume, under
   `/tmp`, and a Windows path refused.
-- Real-host checks only for kernel behaviour (group 1): the read-only overlay with a stub layer,
-  submounts, `pivot_root`, `getcwd`, FUSE served through the view.
+- Real-host checks only for kernel behaviour (group 1): the bind view, `pivot_root`, detaching
+  the old root, `getcwd`, FUSE served through the view.
 - End to end: the smoke suite with the default, and a SwiftPM package with resources built for
   macOS on a Linux build host whose tests then run on the Mac (task 4.2).

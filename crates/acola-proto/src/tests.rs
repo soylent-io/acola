@@ -212,6 +212,8 @@ fn run_carries_the_umask_when_set() {
             env: vec![],
             umask,
             log_waits: None,
+            same_path: None,
+            same_path_explicit: None,
         })
     };
     let body = |m: &LocalMsg| {
@@ -226,4 +228,23 @@ fn run_carries_the_umask_when_set() {
     for m in [old, new] {
         assert_eq!(LocalMsg::decode(m.ty(), &body(&m)), Ok(m));
     }
+}
+
+#[test]
+fn run_carries_the_client_path_and_an_older_agent_skips_it() {
+    let m = LocalMsg::Run(Run {
+        argv: vec![b"make"],
+        cwd: NodeRef(1),
+        env: vec![],
+        umask: None,
+        log_waits: None,
+        same_path: Some(b"/Users/a/proj"),
+        same_path_explicit: Some(true),
+    });
+    let mut b = Vec::new();
+    m.encode_body(&mut b);
+    assert_eq!(LocalMsg::decode(m.ty(), &b), Ok(m));
+    // Protocol 1's body, then tags 8 and 9: a decoder that knows neither skips both.
+    assert_eq!(&b[..8], [1, 4, b'm', b'a', b'k', b'e', 1, 0]);
+    assert_eq!(b[8], 8);
 }

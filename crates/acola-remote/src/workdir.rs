@@ -188,6 +188,7 @@ fn remove_tree(dir: &Path, still: impl FnOnce() -> bool) -> io::Result<bool> {
     if !still() {
         return Ok(false);
     }
+    crate::samepath::release(dir);
     if remove_below(dir, dev, Some(&lock_path))? {
         return Err(busy("a mount is inside"));
     }

@@ -724,6 +724,8 @@ pub fn drive<R: Read + Send + 'static, W: Write + Send + 'static>(
             env: vec![],
             umask: None,
             log_waits: None,
+            same_path: None,
+            same_path_explicit: None,
         })));
         let stats = match wait(&rx, &link, "the end of a phase", secs + 30.0)? {
             LocalEvent::Exit(s) => s,
@@ -898,6 +900,8 @@ mod tests {
                 env: vec![],
                 umask: None,
                 log_waits: None,
+                same_path: None,
+                same_path_explicit: None,
             }
         }
         let run = |a: [&str; 4]| run_args(&run_of(&a));
