@@ -163,6 +163,9 @@ build over a WAN link waits on the network as little as possible.
   `arch/**/include/**` too (69.7 MB), `defconfig` takes 136 s against 254 s. Pushes may fill
   the agent's whole content store, and a full store evicts unread pushes first; `store_size` per
   host sets the store (`"8G"`, default min(25% of RAM, 4 GiB)).
+- ✅ **The client's path** (same-path): on a Linux build host the build sees the tree at the
+  client's path, so paths in outputs are valid on the client; `same_path = false` in `.acola` or
+  per host turns it off.
 - ⏳ **Incremental builds**: a tree keeps its mount path and persistent output directories (done),
   an encrypted metadata cache and its kept outputs (M2) on the host between sessions, identified
   by a local id, not its path.
