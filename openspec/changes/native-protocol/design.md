@@ -580,7 +580,10 @@ Remote → local:
   at `-j32` on the many-core host, 115k requests/s with the agent at 43% of a CPU; more queues
   made it slower (117.6 s with 1, 116.7 s with 2, 120.2 s with 8, 124.0 s with 32), as their
   handlers wait on the agent's one state lock. The default stays one queue. The builder is one
-  NUMA node, so placement across nodes was not measurable.
+  NUMA node, so placement across nodes was not measurable. The 2-CPU baseline (task 9.1, a
+  2-vCPU VM, unpinned, kernel 7.0): curl's `make -j2` warm sent 149k requests in 76–81 s, about
+  1.9k/s, with the agent under 1 s of CPU; 76.9, 78.3 and 81.4 s with one queue, 78.4, 76.2 and
+  76.9 s with two, within the runs' spread.
 - `fuser`'s unmount through `fusermount3` reported EBUSY in 1 of 10 runs on the 2-CPU host although the
   mount was gone: the connection outlived its wait [v]. The agent's cleanup treats that as done.
 - The facts marked [v] in this section are from task 1.2, 2026-12-04: `tests/checks/fuse`, a

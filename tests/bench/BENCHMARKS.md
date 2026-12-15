@@ -269,3 +269,13 @@ FLUSH answered ENOSYS (fuse-dispatch task 1.7, commit 5071001), Linux as in the 
 |---|---:|---:|---:|
 | Linux `defconfig` | 115.4 / 115.7 s | 9.0M | 30.4 / 30.6 s |
 | Linux `allmodconfig` | 1420.2 / 1422.0 s | 114.2M | 414.8 / 413.0 s |
+
+2-CPU build host (native-protocol task 9.1, fuse-dispatch task 1.4): curl, `make -j2`, warm,
+from the client VM over the LAN to a 2-vCPU VM (1 thread per core, unpinned, 8 GiB, kernel 7.0)
+on the builder's host, commit 8b7da0d, 2026-12-15, runs alternating. Queue log
+`q42-fuse-dispatch-9.1`.
+
+| Queues | Wall | FUSE requests | Time to reply |
+|---:|---|---:|---|
+| 1 | 76.9, 78.3, 81.4 s | 149k | 0.92–0.97 s |
+| 2 | 78.4, 76.2, 76.9 s | 149k | 1.02–1.06 s |
