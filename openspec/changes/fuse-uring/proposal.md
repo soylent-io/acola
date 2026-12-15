@@ -13,7 +13,7 @@ contributor's fork has the transport on top of 0.19.0 (D14).
 - The agent can depend on that fork of `fuser`, pinned by git revision, with its `io-uring`
   feature, until a `fuser` release has the transport (D14). Released builds leave it out
   (crates.io takes no git dependency): the io_uring code is behind the `acola_fuse_uring` cfg.
-- The agent asks `fuser` for io_uring, one ring per `/dev/fuse` reader (`fuse_queues`); where the kernel offers no rings (older than 6.14, or the `fuse` module's
+- An agent built with it asks `fuser` for io_uring, one ring per `/dev/fuse` reader (`fuse_queues`); where the kernel offers no rings (older than 6.14, or the `fuse` module's
   `enable_uring` off, which only root can turn on), the session runs over `/dev/fuse` as before.
 - `--stats` gives the number of rings.
 - A measurement on the corpus over a LAN link with io_uring on and off.

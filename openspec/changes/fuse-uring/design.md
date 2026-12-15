@@ -41,7 +41,8 @@
   rings, so a build never fails for it. Other systems than Linux never ask: `fuser` refuses
   io_uring there.
 - Accepted with it: U4's hang when the kernel refuses a ring's registration after INIT now
-  reaches every Linux host with `enable_uring` set, not only those that opted in.
+  reaches every Linux host with `enable_uring` set that runs an agent built with the transport,
+  not only those that opted in.
 
 ### U3. Memory
 
