@@ -1,6 +1,6 @@
 //! The build at the client's path (change same-path): which paths are refused, how the path is
-//! made in the build's mount namespace, and the files that carry the request and the outcome
-//! between the agent and the namespace script.
+//! planned, the request the agent hands the namespace script, and the files that carry the
+//! outcome back. The mounts are in `platform`.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -8,9 +8,8 @@ use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-/// The agent's request for the session, in the tree's host directory: `on` or `off`, then
-/// `explicit` or `default`, then the client's path or the reason it is off.
-pub const REQUEST: &str = "same-path";
+/// Where agents before the request went through `Launch` left it; removed.
+const OLD_REQUEST: &str = "same-path";
 /// What the build got: `direct`, `binds` or `off: REASON`.
 pub const GOT: &str = "same-path-got";
 /// The path the last session's build saw the tree at.
@@ -27,10 +26,9 @@ const SYSTEM: &[&str] = &[
 ];
 /// Why the path is off when the client did not ask for it.
 const NOT_ASKED: &str = "not asked by the client";
-/// Why a tree from before same-path stays at the host path.
-const KEPT: &str = "kept the host path of a tree built before same_path";
 
-/// The agent's request.
+/// The agent's request, an argument of the namespace script: `on` or `off`, then `explicit` or
+/// `default`, then the client's path or the reason it is off, one per line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     /// The setting was given in `.acola` or `config.toml`, not the default.
@@ -40,19 +38,12 @@ pub struct Request {
 }
 
 impl Request {
-    /// The request for a session of the tree at `work`, the client having asked for `asked`.
-    /// A tree with host state from before same-path, which has no request, keeps the host path
-    /// unless the setting was explicit (design.md P1).
-    pub fn for_tree(work: &Path, asked: Option<PathBuf>, explicit: bool) -> Request {
-        // Every session of an agent with same-path writes the request first; a kept tree's
-        // request says so, for the next session to keep it too.
-        let older = match fs::read(work.join(REQUEST)) {
-            Ok(b) => Request::decode(&b).is_some_and(|r| r.path == Err(KEPT.into())),
-            Err(_) => work.join("src").exists(),
-        };
+    /// The request for a session, the client having asked for `asked` (design.md P1). The
+    /// agent's arguments are UTF-8.
+    pub fn new(asked: Option<PathBuf>, explicit: bool) -> Request {
         let path = match asked {
             None => Err(NOT_ASKED.into()),
-            Some(_) if older && !explicit => Err(KEPT.into()),
+            Some(p) if p.to_str().is_none() => Err("the client's path is not UTF-8".into()),
             Some(p) => Ok(p),
         };
         Request { explicit, path }
@@ -348,15 +339,21 @@ pub fn record(work: &Path, seen: &Path) -> io::Result<()> {
     fs::write(work.join(RECORD), seen.as_os_str().as_bytes())
 }
 
-/// The agent's side before the build starts: writes the request for the tree at `work`, the
-/// client having asked for `asked`, and drops the last session's outcome.
-pub fn begin(work: &Path, asked: Option<PathBuf>, explicit: bool) -> io::Result<()> {
-    let request = Request::for_tree(work, asked, explicit);
-    match fs::remove_file(work.join(GOT)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+/// The agent's side before the build starts: drops the last session's outcome. A tree built
+/// before same-path, with no recorded path, records the host path its builds saw, so that a
+/// switch to the client's path is reported.
+pub fn begin(work: &Path) -> io::Result<()> {
+    for f in [GOT, OLD_REQUEST] {
+        match fs::remove_file(work.join(f)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
     }
-    fs::write(work.join(REQUEST), request.encode())
+    let src = work.join(crate::platform::SRC_DIR);
+    if !work.join(RECORD).exists() && src.is_dir() {
+        record(work, &src)?;
+    }
+    Ok(())
 }
 
 /// The agent's side after the build: what the build got, as the namespace script's helper
@@ -367,287 +364,17 @@ pub fn outcome(work: &Path) -> Option<String> {
 
 /// Writes what the build got and the path it saw, and says on stderr when that path changed
 /// from `last`, the one the last session saw.
-fn report(work: &Path, base: &Path, got: &str, last: Option<PathBuf>) -> io::Result<()> {
+pub(crate) fn report(work: &Path, base: &Path, got: &str, last: Option<PathBuf>) -> io::Result<()> {
     fs::write(work.join(GOT), got)?;
     record(work, base)?;
     if let Some(last) = last.filter(|l| l != base) {
         eprintln!(
-            "acola: the build's path changed from {} to {}: output directories may hold paths of the old one (`acola --forget HOST` drops the tree's state on the host)",
+            "acola: the build's path changed from {} to {}: output directories and in-tree build caches may hold paths of the old one; if the build fails, remove those caches (such as .build) or drop the tree's state on the host with `acola --forget HOST`",
             last.display(),
             base.display()
         );
     }
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-pub use linux::{RealHost, helper};
-
-#[cfg(target_os = "linux")]
-mod linux {
-    use super::*;
-    use std::ffi::{CStr, CString};
-
-    fn cvt(r: libc::c_int) -> io::Result<()> {
-        if r < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn c(p: &Path) -> io::Result<CString> {
-        CString::new(p.as_os_str().as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
-    }
-
-    fn mount(
-        src: Option<&Path>,
-        target: &Path,
-        fstype: Option<&CStr>,
-        flags: libc::c_ulong,
-        data: Option<&CStr>,
-    ) -> io::Result<()> {
-        let src = src.map(c).transpose()?;
-        let target = c(target)?;
-        let ptr = |s: &Option<CString>| s.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
-        // SAFETY: valid C strings or null; the kernel copies them.
-        cvt(unsafe {
-            libc::mount(
-                ptr(&src),
-                target.as_ptr(),
-                fstype.map_or(std::ptr::null(), |s| s.as_ptr()),
-                flags,
-                data.map_or(std::ptr::null(), |s| s.as_ptr().cast()),
-            )
-        })
-        .map_err(|e| {
-            let at = target.to_string_lossy();
-            io::Error::new(e.kind(), format!("mount on {at}: {e}"))
-        })
-    }
-
-    fn rbind(src: &Path, target: &Path) -> io::Result<()> {
-        mount(Some(src), target, None, libc::MS_BIND | libc::MS_REC, None)
-    }
-
-    /// The host as the planner sees it, from inside the build's namespaces: permissions are the
-    /// host user's, as the namespace's root maps to that user.
-    pub struct RealHost;
-
-    impl Host for RealHost {
-        fn kind(&self, p: &Path) -> Kind {
-            match fs::symlink_metadata(p) {
-                Ok(m) if m.is_dir() => Kind::Dir,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Kind::Missing,
-                // ENOTDIR: a file on the way.
-                Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => Kind::Missing,
-                _ => Kind::Other,
-            }
-        }
-
-        fn dir_target(&self, p: &Path) -> Option<PathBuf> {
-            fs::canonicalize(p).ok().filter(|t| t.is_dir())
-        }
-
-        fn writable(&self, p: &Path) -> bool {
-            c(p).is_ok_and(|p| {
-                // SAFETY: a valid C string.
-                unsafe { libc::access(p.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
-            })
-        }
-    }
-
-    /// Why the build does not get the client's path.
-    enum Off {
-        /// The build runs at the host path.
-        Fallback(String),
-        /// The namespace's root already changed: the build cannot run.
-        Fatal(String),
-    }
-
-    /// `acola agent --same-path WORK SRC`, in the build's namespaces once everything under
-    /// `src` is mounted: gives the build the path the agent's request names, where it can, and
-    /// returns the directory the build's working directory is below. Says on stderr why the
-    /// path is off when the setting was explicit, and when the path changed since the last
-    /// session. An error means the namespace's root changed and the build cannot run.
-    pub fn helper(work: &Path, src: &Path) -> io::Result<PathBuf> {
-        let req = fs::read(work.join(REQUEST))
-            .ok()
-            .and_then(|b| Request::decode(&b))
-            .unwrap_or(Request {
-                explicit: false,
-                path: Err(NOT_ASKED.into()),
-            });
-        let last = recorded(work);
-        // Recorded before it is planned, so that no other tree's expiry removes it meanwhile.
-        if let Ok(p) = &req.path {
-            record(work, p)?;
-        }
-        let got = req
-            .path
-            .map_err(Off::Fallback)
-            .and_then(|p| give(work, src, p));
-        match got {
-            Ok((p, got)) => report(work, &p, got, last).map(|()| p),
-            Err(Off::Fallback(why)) => {
-                if req.explicit {
-                    eprintln!(
-                        "acola: same_path is off: {why}; the build sees the tree at {}",
-                        src.display()
-                    );
-                }
-                report(work, src, &format!("off: {why}"), last).map(|()| src.to_path_buf())
-            }
-            Err(Off::Fatal(why)) => {
-                fs::write(work.join(GOT), format!("off: {why}"))?;
-                Err(io::Error::other(format!("same_path: {why}")))
-            }
-        }
-    }
-
-    /// Gives the build client path `p`: what it got, `direct` or `binds`.
-    fn give(work: &Path, src: &Path, p: PathBuf) -> Result<(PathBuf, &'static str), Off> {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let exe = std::env::current_exe().ok();
-        let dot_acola = work.parent().and_then(Path::parent).map(Path::to_path_buf);
-        let mut protected: Vec<PathBuf> = [home, exe, dot_acola, Some(work.to_path_buf())]
-            .into_iter()
-            .flatten()
-            .collect();
-        let canonical: Vec<PathBuf> = protected
-            .iter()
-            .filter_map(|q| fs::canonicalize(q).ok())
-            .collect();
-        protected.extend(canonical);
-        let protected: Vec<&Path> = protected.iter().map(PathBuf::as_path).collect();
-        if let Some(why) = refused(&p, &protected) {
-            return Err(Off::Fallback(why));
-        }
-        let plan = plan(&RealHost, &p).map_err(Off::Fallback)?;
-        // Listed before they exist, so that a session killed meanwhile leaves none unlisted.
-        note_made(work, &created(&plan)).map_err(|e| Off::Fallback(e.to_string()))?;
-        let fallback = |e: io::Error| Off::Fallback(e.to_string());
-        let fatal = |e: io::Error| Off::Fatal(e.to_string());
-        match &plan {
-            Plan::Direct { create } => {
-                create.iter().try_for_each(|d| mkdir(d)).map_err(fallback)?;
-                rbind(src, &p).map_err(fallback)?;
-                Ok((p, "direct"))
-            }
-            Plan::Root(node) => {
-                pivot(&work.join("run/root")).map_err(fallback)?;
-                let old = Path::new("/").join(OLD);
-                build(&old, node, Path::new("/"))
-                    .and_then(|()| rbind(&under(&old, src), &p))
-                    .and_then(|()| finish(&old))
-                    .map_err(fatal)?;
-                Ok((p, "binds"))
-            }
-        }
-    }
-
-    /// The old root's name in the new one while the view is built.
-    const OLD: &str = ".acola-old";
-
-    fn mkdir(d: &Path) -> io::Result<()> {
-        match fs::create_dir(d) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && d.is_dir() => Ok(()),
-            r => r.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", d.display()))),
-        }
-    }
-
-    /// `old` + the absolute host path `p`.
-    fn under(old: &Path, p: &Path) -> PathBuf {
-        old.join(p.strip_prefix("/").unwrap_or(p))
-    }
-
-    /// Mounts a tmpfs at `root` and pivots into it, the old root at `/OLD`.
-    fn pivot(root: &Path) -> io::Result<()> {
-        mkdir(root)?;
-        mount(
-            None,
-            root,
-            Some(c"tmpfs"),
-            libc::MS_NOSUID | libc::MS_NODEV,
-            Some(c"mode=0755"),
-        )?;
-        fs::create_dir(root.join(OLD))?;
-        std::env::set_current_dir(root)?;
-        let (new, put_old) = (c(Path::new("."))?, c(Path::new(OLD))?);
-        // SAFETY: valid C strings.
-        let r = unsafe { libc::syscall(libc::SYS_pivot_root, new.as_ptr(), put_old.as_ptr()) };
-        cvt(r as libc::c_int).map_err(|e| io::Error::new(e.kind(), format!("pivot_root: {e}")))?;
-        std::env::set_current_dir("/")
-    }
-
-    /// Builds `node` at `at` in the new root, from the host's directories under `old`.
-    fn build(old: &Path, node: &Node, at: &Path) -> io::Result<()> {
-        match node {
-            Node::Leaf => Ok(()),
-            Node::Dir { host, name, child } => {
-                if let Some(h) = host {
-                    bind_entries(&under(old, h), at, name);
-                }
-                let next = at.join(name);
-                mkdir(&next)?;
-                build(old, child, &next)
-            }
-            Node::Bind { host, create } => {
-                rbind(&under(old, host), at)?;
-                for d in create {
-                    mkdir(&at.join(d.strip_prefix(host).unwrap_or(d)))?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Binds every entry of `from` but `skip` into `to`; symlinks are copied. An entry that
-    /// cannot be bound is left out, as one the user cannot reach.
-    fn bind_entries(from: &Path, to: &Path, skip: &OsStr) {
-        let Ok(entries) = fs::read_dir(from) else {
-            return;
-        };
-        for e in entries.flatten() {
-            let name = e.file_name();
-            if name == skip {
-                continue;
-            }
-            let (src, dst) = (e.path(), to.join(&name));
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_symlink() {
-                let _ = fs::read_link(&src).and_then(|t| std::os::unix::fs::symlink(t, &dst));
-            } else if ft.is_dir() {
-                if fs::create_dir(&dst)
-                    .and_then(|()| rbind(&src, &dst))
-                    .is_err()
-                {
-                    let _ = fs::remove_dir(&dst);
-                }
-            } else if fs::File::create(&dst)
-                .and_then(|_| rbind(&src, &dst))
-                .is_err()
-            {
-                let _ = fs::remove_file(&dst);
-            }
-        }
-    }
-
-    /// Detaches the old root and makes the new one read-only.
-    fn finish(old: &Path) -> io::Result<()> {
-        let o = c(old)?;
-        // SAFETY: a valid C string.
-        cvt(unsafe { libc::umount2(o.as_ptr(), libc::MNT_DETACH) })
-            .map_err(|e| io::Error::new(e.kind(), format!("detaching the old root: {e}")))?;
-        fs::remove_dir(old)?;
-        mount(
-            None,
-            Path::new("/"),
-            None,
-            libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
-            None,
-        )
-    }
 }
 
 #[cfg(test)]

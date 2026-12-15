@@ -24,7 +24,14 @@ pub struct Launch {
     pub umask: Option<u32>,
     /// Mount an overlay over the tree where the host allows it (change overlay-mode V1).
     pub overlay: bool,
+    /// The same-path request, an argument of the namespace script.
+    pub same_path: crate::samepath::Request,
 }
+
+/// The tree's mount point, below its host directory.
+pub const SRC_DIR: &str = "src";
+/// The namespace's own files, below the tree's host directory.
+pub const RUN_DIR: &str = "run";
 
 /// `~/.acola/env/profile`, if the agent can read it (design.md D21).
 fn profile(home: &Path) -> Option<PathBuf> {

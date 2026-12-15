@@ -260,7 +260,7 @@ fn requests_round_trip() {
         },
         Request {
             explicit: false,
-            path: Err("kept the host path".into()),
+            path: Err(NOT_ASKED.into()),
         },
     ] {
         assert_eq!(Request::decode(&r.encode()), Some(r));
@@ -306,22 +306,31 @@ fn release_removes_only_empty_unneeded_directories() {
 }
 
 #[test]
-fn a_tree_from_before_keeps_the_host_path_unless_explicit() {
-    let w = tempfile::tempdir().unwrap();
+fn every_tree_asks_for_the_client_path() {
     let asked = || Some(p("/Users/u/proj"));
-    let req = |explicit| Request::for_tree(w.path(), asked(), explicit).path;
-    // A new tree.
-    assert_eq!(req(false), Ok(p("/Users/u/proj")));
-    assert!(Request::for_tree(w.path(), None, false).path.is_err());
-    // Host state from an agent before same-path: `src` without a request.
-    fs::create_dir(w.path().join("src")).unwrap();
-    assert!(req(false).unwrap_err().contains("kept the host path"));
-    assert_eq!(req(true), Ok(p("/Users/u/proj")));
-    // Later sessions keep it, as the last request says.
-    let kept = Request::for_tree(w.path(), asked(), false);
-    fs::write(w.path().join(REQUEST), kept.encode()).unwrap();
-    assert!(req(false).unwrap_err().contains("kept the host path"));
-    // Once a session took the client's path, or was off for another reason, the default applies.
-    fs::write(w.path().join(REQUEST), "off\ndefault\nx").unwrap();
-    assert_eq!(req(false), Ok(p("/Users/u/proj")));
+    assert_eq!(Request::new(asked(), false).path, Ok(p("/Users/u/proj")));
+    assert!(Request::new(None, false).path.is_err());
+    let odd = PathBuf::from(OsString::from_vec(b"/Users/u/\xff".to_vec()));
+    assert!(Request::new(Some(odd), true).path.is_err());
+}
+
+/// A tree built before same-path takes the client's path at its next session, and the switch
+/// is reported against the host path its builds saw.
+#[test]
+fn a_tree_from_before_switches_to_the_client_path() {
+    let w = tempfile::tempdir().unwrap();
+    let src = w.path().join(crate::platform::SRC_DIR);
+    // A new tree: nothing recorded until its build says where it ran.
+    begin(w.path()).unwrap();
+    assert_eq!(recorded(w.path()), None);
+    // Host state from an agent before same-path: `src` and its request file, no record.
+    fs::create_dir(&src).unwrap();
+    fs::write(w.path().join(OLD_REQUEST), "off\ndefault\nx").unwrap();
+    begin(w.path()).unwrap();
+    assert_eq!(recorded(w.path()), Some(src.clone()));
+    assert!(!w.path().join(OLD_REQUEST).exists());
+    // The next session's build at the client's path records that one; begin keeps it.
+    record(w.path(), Path::new("/Users/u/proj")).unwrap();
+    begin(w.path()).unwrap();
+    assert_eq!(recorded(w.path()), Some(p("/Users/u/proj")));
 }

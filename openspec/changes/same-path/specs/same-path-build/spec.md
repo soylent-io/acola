@@ -12,8 +12,8 @@ canonical path of the tree root, in the same subdirectory as the client.
 ### Requirement: Turning it off
 `same_path = false` in the tree's `.acola`, or in the build host's entry of the client's
 `config.toml` without a value in `.acola`, SHALL make the build see the tree at the host path of
-native-protocol D24. A tree with host state from before the setting existed SHALL keep the host
-path until the setting is given explicitly.
+native-protocol D24. A tree with host state from before the setting existed SHALL see the
+tree at the client's path from its next session, unless the setting is off.
 
 #### Scenario: Turned off
 - **WHEN** the same tree runs `pwd` with `same_path = false` in `.acola`
@@ -26,7 +26,8 @@ path until the setting is given explicitly.
 #### Scenario: Tree from before the setting
 - **WHEN** a tree whose host state was made before this setting existed builds without
   `same_path` in `.acola` or `config.toml`
-- **THEN** the build sees the tree at the host path, and `--stats` says the host path was kept
+- **THEN** the build sees the tree at the client's path, and stderr names the host path and the
+  client's path and says to remove stale in-tree build caches if the build fails
 
 ### Requirement: Paths valid on the client
 Absolute paths of the tree that the build writes into its outputs SHALL name the client's path.

@@ -474,7 +474,8 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     }
     // The start's results are the last ones that may need a sync (PLAIN).
     let plain_after = fs.journal_seq();
-    samepath::begin(&work, run.same_path, run.same_path_explicit)?;
+    // Before `launch` makes `src`: a tree with `src` was built before.
+    samepath::begin(&work)?;
 
     let launch = Launch {
         agent: opts.agent.clone(),
@@ -484,6 +485,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         env: run.env,
         umask: run.umask,
         overlay: want_overlay,
+        same_path: samepath::Request::new(run.same_path, run.same_path_explicit),
     };
     let mut build = platform::launch(&launch)?;
     let fuse_fs = crate::fuse::Fuse::new(fs.clone());

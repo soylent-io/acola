@@ -101,7 +101,9 @@ fn agent(args: &[String]) -> ExitCode {
             ["--mount", src] => agent_mount(Path::new(src)),
             ["lane", socket] => agent_lane(Path::new(socket)),
             ["--output-dirs", src] => agent_output_dirs(Path::new(src)),
-            ["--same-path", work, src] => agent_same_path(Path::new(work), Path::new(src)),
+            ["--same-path", work, src, req] => {
+                agent_same_path(Path::new(work), Path::new(src), req)
+            }
             ["forget", id] => agent_forget(id),
             ["drop-outputs", id] => agent_drop_outputs(id),
             _ => return usage(),
@@ -130,15 +132,15 @@ fn agent_output_dirs(src: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// `acola-agent --same-path WORK SRC`, in the build's namespaces: gives the build the client's
-/// path where it can, and prints the directory the build runs below.
-fn agent_same_path(work: &Path, src: &Path) -> Result<(), Box<dyn std::error::Error>> {
+/// `acola-agent --same-path WORK SRC REQUEST`, in the build's namespaces: gives the build the
+/// client's path where it can, and prints the directory the build runs below.
+fn agent_same_path(work: &Path, src: &Path, req: &str) -> Result<(), Box<dyn std::error::Error>> {
     // The agent runs on Linux only: elsewhere the build stays at `src`.
     #[cfg(target_os = "linux")]
-    let base = acola_remote::samepath::helper(work, src)?;
+    let base = acola_remote::platform::samepath::helper(work, src, req.as_bytes())?;
     #[cfg(not(target_os = "linux"))]
     let base = {
-        let _ = work;
+        let _ = (work, req);
         src.to_path_buf()
     };
     let mut out = base.into_os_string().into_encoded_bytes();

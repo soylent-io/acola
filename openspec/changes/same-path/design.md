@@ -66,11 +66,11 @@
   - Host caches outside the tree (ccache, sccache, Go's build cache) name client paths, so trees
     of two clients at different paths share fewer entries. Today each tree has its own host path,
     which shares none.
-- Existing trees: a tree whose host state has `src` but no same-path request (P11) was built
-  before this change, at the host path; the request it then gets says it kept that path, so later
-  sessions keep it too. It keeps the host path, and the agent records that, until `.acola` or
-  `config.toml` sets `same_path` explicitly or `acola --forget` drops its state. An upgrade never
-  turns stale caches into build failures (clang's module cache, SwiftPM's `.build`).
+- Existing trees take the client's path too, at their next session: no compatibility rule
+  keeps a tree built before this change at the host path. The agent records the host path such
+  a tree's builds saw, so P6's warning names both paths, and it tells the user to remove stale
+  in-tree caches (clang's module cache, SwiftPM's `.build`) if the build fails.
+  `same_path = false` keeps the host path.
 - The client sends the path in RUN unless the setting is off (P8).
 
 ### P2. The path
@@ -176,8 +176,9 @@ directory binds, and in change overlay-mode the overlay on `src`):
   session's start. When it differs from the last one (`same_path` switched on or off, or the
   tree moved on the client with `same_path` on), stderr gets one line naming both paths. Output
   directories then hold absolute paths of the old one: tools may rebuild, and some refuse stale
-  caches (clang's module cache, SwiftPM's `.build`). `acola --forget HOST` drops the tree's host
-  state. Nothing is dropped automatically: a rebuild can take hours.
+  caches (clang's module cache, SwiftPM's `.build`); the line says to remove those caches if the
+  build fails, or to drop the tree's host state with `acola --forget HOST`. Nothing is dropped
+  automatically: a rebuild can take hours.
 - Directories the agent created under the host home (P4) are listed in
   `~/.acola/work/<tree id>/same-path-dirs`. Expiry and `acola --forget` remove each one that is
   still empty, deepest first.
@@ -234,13 +235,16 @@ directory binds, and in change overlay-mode the overlay on `src`):
 ### P11. As implemented (2026-12-15)
 
 Where the implementation differs from P1–P10; the decisions above stand otherwise.
-- The agent writes its request to `~/.acola/work/<tree id>/same-path` before the build starts:
-  `on` or `off`, `explicit` or `default`, then the path or the reason. The namespace script runs
-  `acola agent --same-path WORK SRC` after everything under `src` is mounted. The helper plans,
+- The agent passes its request to the namespace script as an argument (`platform::Launch`):
+  `on` or `off`, `explicit` or `default`, then the path or the reason, one per line; a client
+  path that is not UTF-8 is off, as the agent's arguments are UTF-8. The namespace script runs
+  `acola agent --same-path WORK SRC REQUEST` after everything under `src` is mounted. Before the
+  build, the agent records the host path for a tree with `src` and no `mount-path`, built before
+  same-path, and removes the request file earlier agents left. The helper plans,
   mounts, writes `same-path-got`, `mount-path` and `same-path-dirs`, and prints the directory
-  the build's working directory is below. `ns.sh` changes only at its `cd`.
-- The planner and the executor are `acola-remote`'s `samepath` module, with no `acola-tools`
-  part, so the overlay-mode and pull-files changes are not touched. The planner binds a
+  the build's working directory is below. `ns.sh` changes at its arguments and its `cd`.
+- The planner is `acola-remote`'s `samepath` module and the executor `platform::samepath`
+  (Linux), with no `acola-tools` part. The planner binds a
   symlinked component's whole target when the rest of the path can be made there
   (`/home -> var/home`: `/var/home` bound at `/home`), and builds a view of it only where it
   cannot.
@@ -264,6 +268,15 @@ Where the implementation differs from P1–P10; the decisions above stand otherw
   another user's `/home/<user>/proj` a view of `/var/home` at `/home`, and a path under the host
   home `/var/home` bound at `/home` with its directories made on the host; `pwd -P` gave the
   client path each time, and a file written under the home was on the host's disk afterwards.
+- [v] 2026-12-15, same hosts, with overlay-mode's `overlay = true` (its task 6.4): the smoke
+  suite passes; a make tree at a client path under `/private` built at that path
+  (`same_path: binds`, `overlay: on`), the overlay mounted at the client path with its output
+  directory there and not in the local tree, the second build up to date, neither `/private` nor
+  `/Users` on the host during the build. After the request moved to `Launch` and the executor to
+  `platform`: a path under the host home `direct`, another user's `/home/<user>/proj` `binds`,
+  `/home` refused with the line on stderr, a Mac tree under `/Users` with `pwd -P` at the client
+  path; a tree whose state had no `mount-path` switched to the client path with the warning naming
+  both paths, and the next session gave none.
 - [v] 2026-12-15, same hosts, tasks 4.1 and 4.3, a tree under `/Users/<user>` with
   `output_dirs = ["target"]` and a make rule: `pwd` from `lib` at the client's path; the output
   directory mounted at `<client path>/target`, the second build up to date, the local `target`
@@ -273,8 +286,9 @@ Where the implementation differs from P1–P10; the decisions above stand otherw
   `same_path = false` its path was `~/.acola/work/<tree id>/src` before and after a move;
   switching back warned with both paths and kept the outputs; an older agent with
   `same_path = true` ran at the host path with the stderr line; a tree first built by an older
-  agent kept the host path over two sessions, and took the client's path once `same_path = true`
-  was set; two clients (another `HOME`) at one path at the same time each saw their own tree
+  agent kept the host path over two sessions, and took the client's path once
+  `same_path = true` was set (a rule since removed: such a tree now switches at its next
+  session, P1); two clients (another `HOME`) at one path at the same time each saw their own tree
   and output directory.
 
 
@@ -287,8 +301,10 @@ Where the implementation differs from P1–P10; the decisions above stand otherw
 - [Paths in host caches change with the client, and a moved tree rebuilds] → as a local build
   does; P6's warning; `same_path = false` keeps D24's fixed host path.
 - [On by default changes what every build's `/` looks like] → only where the path is missing
-  on the host; trees from before the change keep the host path (P1); task 4.1's smoke suite and
-  the corpus runs of later gates run with it on.
+  on the host; task 4.1's smoke suite and the corpus runs of later gates run with it on.
+- [Trees from before the change switch path at their next session, and stale in-tree caches can
+  fail the build] → P6's warning names both paths and says to remove those caches;
+  `same_path = false` keeps the host path.
 - [Empty directories under the host home] → only where the path needs them, listed and removed
   with the tree's state.
 - [A refused path or an old kernel turns the setting off and the outputs then name the host path]

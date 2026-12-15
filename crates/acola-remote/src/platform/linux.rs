@@ -1,7 +1,7 @@
 //! Linux: the build in user, mount and PID namespaces (`unshare`), the FUSE mount made inside
 //! them and its descriptor handed to the agent outside, every process ended with the namespace.
 
-use std::ffi::{CString, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -12,17 +12,52 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use super::Launch;
+use super::{Launch, RUN_DIR, SRC_DIR};
+
+pub mod samepath;
 
 /// The namespace script: the prototype's, with acola's mount in place of sshfs.
 const SCRIPT: &str = include_str!("ns.sh");
 
-fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
+pub(crate) fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
     if r < 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(r)
     }
+}
+
+/// `p` as a C string.
+pub(crate) fn c(p: &Path) -> io::Result<CString> {
+    CString::new(p.as_os_str().as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+/// `mount(2)`; the error names the target.
+pub(crate) fn mount(
+    src: Option<&Path>,
+    target: &Path,
+    fstype: Option<&CStr>,
+    flags: libc::c_ulong,
+    data: Option<&CStr>,
+) -> io::Result<()> {
+    let src = src.map(c).transpose()?;
+    let target = c(target)?;
+    let ptr = |s: &Option<CString>| s.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+    // SAFETY: valid C strings or null; the kernel copies them.
+    cvt(unsafe {
+        libc::mount(
+            ptr(&src),
+            target.as_ptr(),
+            fstype.map_or(std::ptr::null(), |s| s.as_ptr()),
+            flags,
+            data.map_or(std::ptr::null(), |s| s.as_ptr().cast()),
+        )
+    })
+    .map(drop)
+    .map_err(|e| {
+        let at = target.to_string_lossy();
+        io::Error::new(e.kind(), format!("mount on {at}: {e}"))
+    })
 }
 
 /// A started build: the `unshare` process, whose process group holds the build, the FUSE
@@ -49,7 +84,7 @@ pub fn mounted_mode(mode: UnixStream) -> Option<bool> {
 /// comes back once the namespace has mounted it.
 pub fn launch(l: &Launch) -> io::Result<Build> {
     // The upper and state directories are made by the session's start (overlay-mode V12).
-    for d in ["src", "run"] {
+    for d in [SRC_DIR, RUN_DIR] {
         fs::create_dir_all(l.work.join(d))?;
     }
     let mut pair = [0; 2];
@@ -84,6 +119,7 @@ pub fn launch(l: &Launch) -> io::Result<Build> {
     .arg(&l.agent)
     .arg(&l.work)
     .arg(if l.overlay { "overlay" } else { "plain" })
+    .arg(OsStr::from_bytes(&l.same_path.encode()))
     .arg(&l.cwd)
     .args(&l.argv)
     .envs(l.env.iter().map(|(k, v)| (k, v)))
@@ -171,18 +207,13 @@ pub fn mount_helper(src: &Path) -> io::Result<()> {
         "fd={fd},rootmode=40000,user_id=0,group_id=0,max_read=1048576"
     ))
     .unwrap();
-    let target = CString::new(src.as_os_str().as_bytes())
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    // SAFETY: valid C strings; the kernel copies them.
-    cvt(unsafe {
-        libc::mount(
-            c"acola".as_ptr(),
-            target.as_ptr(),
-            c"fuse.acola".as_ptr(),
-            libc::MS_NOSUID | libc::MS_NODEV,
-            opts.as_ptr().cast(),
-        )
-    })?;
+    mount(
+        Some(Path::new("acola")),
+        src,
+        Some(c"fuse.acola"),
+        libc::MS_NOSUID | libc::MS_NODEV,
+        Some(&opts),
+    )?;
     send_fds(3, 0, &[fd])
 }
 
@@ -329,7 +360,7 @@ fn stat_pgrp(stat: &str) -> Option<u32> {
 
 /// Free bytes for staging.
 pub fn free_space(dir: &Path) -> u64 {
-    let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
+    let Ok(path) = c(dir) else {
         return 0;
     };
     // SAFETY: zeroed plain data and a valid path.

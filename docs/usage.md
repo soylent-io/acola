@@ -113,7 +113,8 @@ acola [--stats] [--trace-out FILE] [-R] [--keep-setid] [--ssh CMD | --connect CM
 - `same_path = false` in `.acola`, or in a host's entry of `~/.config/acola/config.toml`
   (`.acola` wins), shows the build the tree at `~/.acola/work/<tree id>/src` instead, the same
   path on every run of the tree wherever the tree is here. A tree built before acola had the
-  setting keeps that path until you set `same_path` either way.
+  setting switches to your path at its next build; if that build fails on caches from the old
+  path, remove them (such as `.build`).
 - A path that would hide the host's home, `~/.acola` or a system directory (`/`, `/home`,
   `/usr`) is refused, and so is any path on a host without private mounts (FreeBSD, macOS): the
   build then runs at `~/.acola/work/<tree id>/src`. `--stats` says what the build got

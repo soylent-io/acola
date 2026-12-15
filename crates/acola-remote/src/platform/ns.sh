@@ -1,13 +1,15 @@
 # acola's namespace script (design.md D23, Linux), run by the agent as
 #   unshare --user --map-root-user --mount --propagation private --pid --fork --kill-child
-#     --mount-proc sh -c SCRIPT acola-ns AGENT WORK MODE CWD CMD...
+#     --mount-proc sh -c SCRIPT acola-ns AGENT WORK MODE SAME_PATH CWD CMD...
 # Inside: PID 1 and uid 0, mapped to the ssh user outside. Only CMD's private mount namespace
 # sees the tree. fd 3 hands the FUSE descriptor back to the agent, then says which MODE the
 # build got; MODE is `overlay` or `plain` (change overlay-mode V1), also left in
-# `$work/overlay/mounted`.
+# `$work/overlay/mounted`. SAME_PATH is the agent's request for the client's path (change
+# same-path).
 set -eu
-agent=$1 work=$2 mode=$3 cwd=$4
-shift 4
+agent=$1 work=$2 mode=$3 same_path=$4 cwd=$5
+shift 5
+# platform::SRC_DIR and RUN_DIR.
 src=$work/src
 run=$work/run
 mount -t tmpfs acola-run "$run"
@@ -52,7 +54,7 @@ if [ "$got" = plain ] && [ -f "$src/.acola" ]; then
 fi
 
 # The tree at the client's path (change same-path), or at $src.
-base=$("$agent" agent --same-path "$work" "$src")
+base=$("$agent" agent --same-path "$work" "$src" "$same_path")
 cd "$base/$cwd"
 rc=0
 "$agent" agent --exec "$@" </dev/null || rc=$?

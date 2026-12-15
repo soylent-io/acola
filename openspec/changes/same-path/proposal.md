@@ -25,8 +25,8 @@ changes, the overlay mode, and fallback.
 - On by default (`same_path`, set to `false` in `.acola` or per host in
   `~/.config/acola/config.toml` to turn it off): on a Linux build host the build sees the tree
   at the client's canonical tree root path, inside the build's user and mount namespaces only.
-  Trees built before this change keep the host path until the setting is given explicitly, so an
-  upgrade does not break their caches.
+  Trees built before this change switch to the client's path at their next session; stderr
+  names both paths and says to remove stale in-tree caches if the build fails.
 - The agent makes the path exist only in the build's mount namespace, without root and without
   touching the host's `/`. Where the host user cannot write the deepest existing parent of the
   path (`/` for `/Users/...`), it mounts a read-only view of that directory with the missing
