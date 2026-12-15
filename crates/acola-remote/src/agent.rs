@@ -125,6 +125,7 @@ impl Shared {
     }
 
     fn close_extra(&self) {
+        let _links = self.extra_links.lock().unwrap();
         self.extra_closed.store(true, Ordering::SeqCst);
         self.extra.close();
     }
@@ -150,11 +151,17 @@ impl Shared {
                 lane: n,
                 ..Config::new(false, codec::Config::default())
             };
+            // Under the links' lock: a lane joins before the lanes close, or not at all.
+            let mut links = s.extra_links.lock().unwrap();
+            if s.extra_closed.load(Ordering::SeqCst) {
+                return;
+            }
             let s2 = Arc::downgrade(&s);
             match Link::start(cfg, r, w, move |_, ty, body| extra_frame(&s2, n, ty, body)) {
                 Ok(link) => {
                     s.extra.add(link.handle());
-                    s.extra_links.lock().unwrap().push(link);
+                    links.push(link);
+                    drop(links);
                     s.notify();
                 }
                 Err(e) => warn(format!("lane {n}: {e}")),

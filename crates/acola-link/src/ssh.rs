@@ -371,8 +371,9 @@ impl Launcher {
 /// macOS caps a socket path at 104 bytes with its NUL.
 const SOCKET_PATH_MAX: usize = 103;
 
-/// The forwards of one master, `<master socket>.forwards`: a line `<pid> <local> <remote>` per
-/// forward a session set up, so a later session cancels those of processes that are gone.
+/// The forwards of one master, `<master socket>.forwards`: a line `<pid> <local> <remote>`,
+/// tab-separated, per forward a session set up, so a later session cancels those of processes
+/// that are gone.
 fn forwards_path(control: &Control) -> PathBuf {
     control.socket.with_extension("forwards")
 }
@@ -393,7 +394,7 @@ fn stale_forwards(text: &str, alive: impl Fn(u32) -> bool) -> (String, Vec<(Stri
     let mut keep = String::new();
     let mut stale = Vec::new();
     for line in text.lines() {
-        let mut w = line.splitn(3, ' ');
+        let mut w = line.splitn(3, '\t');
         let (Some(pid), Some(local), Some(remote)) = (w.next(), w.next(), w.next()) else {
             continue;
         };
@@ -469,19 +470,23 @@ impl LaneDial {
             let _ = self.control_op("cancel", Path::new(&l), &r);
             let _ = std::fs::remove_file(&l);
         }
-        keep.push_str(&format!(
-            "{} {} {}\n",
+        keep.push_str(&format!("{}\n", self.entry(local)));
+        std::fs::write(path, keep)
+    }
+
+    fn entry(&self, local: &Path) -> String {
+        format!(
+            "{}\t{}\t{}",
             std::process::id(),
             local.display(),
             self.remote
-        ));
-        std::fs::write(path, keep)
+        )
     }
 
     fn unlist_forward(&self, control: &Control, local: &Path) {
         let path = forwards_path(control);
         let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let entry = format!("{} {} {}", std::process::id(), local.display(), self.remote);
+        let entry = self.entry(local);
         let keep: String = text
             .lines()
             .filter(|l| *l != entry)
@@ -680,10 +685,10 @@ mod tests {
 
     #[test]
     fn forwards_of_gone_processes_are_stale() {
-        let text = "1 /a.1 /r/1.sock\n2 /a.2 /r/2.sock\nbad line\n3 /a.3 /r/3.sock\n";
+        let text = "1\t/a b.1\t/r/1.sock\n2\t/a b.2\t/r/2.sock\nbad line\n3\t/a.3\t/r/3.sock\n";
         let (keep, stale) = stale_forwards(text, |pid| pid != 2);
-        assert_eq!(keep, "1 /a.1 /r/1.sock\n3 /a.3 /r/3.sock\n");
-        assert_eq!(stale, [("/a.2".to_string(), "/r/2.sock".to_string())]);
+        assert_eq!(keep, "1\t/a b.1\t/r/1.sock\n3\t/a.3\t/r/3.sock\n");
+        assert_eq!(stale, [("/a b.2".to_string(), "/r/2.sock".to_string())]);
         assert!(alive(std::process::id()));
     }
 
