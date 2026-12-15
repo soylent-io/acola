@@ -291,3 +291,19 @@ ring. Queue log `q46-fuse-uring-1.3`.
 | Linux `defconfig` | on | 116.1, 116.3, 116.6 s | 9.0M | 10.2–11.1 s | 32% |
 | curl | off | 24.5, 24.8, 24.7 s | 100k | 1.42–1.58 s | 0% |
 | curl | on | 24.8, 24.7, 24.6 s | 100k | 0.70–0.80 s | 0% |
+
+OPEN and RELEASE kept in the kernel (fuse-no-open task 1.5): base commit b032c73 (FLUSH off, no
+io_uring) against commit b21b601 with the builder's `enable_uring` on and off, one queue, warm,
+`make -j32`, over the LAN, 2026-12-15, runs alternating. Every new run sent one OPEN and no
+RELEASE. Queue log `q47-fuse-no-open-1.5`.
+
+| Project | Build | Wall | FUSE requests | Time to reply | Agent CPU |
+|---|---|---|---:|---|---:|
+| Linux `defconfig` | base | 116.1, 116.3, 116.8 s | 9.0M | 31.1–32.0 s | 32–33% |
+| Linux `defconfig` | new, io_uring | 109.9, 110.2, 110.1 s | 48k | 5.1–5.3 s | 2% |
+| Linux `defconfig` | new, no io_uring | 109.9, 111.0, 110.4 s | 48k | 6.2–7.0 s | 2% |
+| curl | base | 24.6, 24.9, 25.0 s | 100k | 1.46–1.51 s | 0% |
+| curl | new, io_uring | 24.7, 24.5, 24.6 s | 4.4–4.7k | 0.73–0.86 s | 0% |
+| curl | new, no io_uring | 24.6, 24.6, 24.8 s | 4.6k | 0.93–1.04 s | 0% |
+| Linux `allmodconfig` | base | 1460.7, 1465.6 s | 114M | 444–448 s | 33% |
+| Linux `allmodconfig` | new, io_uring | 1365.0, 1367.3 s | 0.30–0.32M | 57–58 s | 2% |

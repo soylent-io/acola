@@ -1734,6 +1734,15 @@ In order of what they remove, all without root but passthrough and FUSE over io_
   not the wall time (Linux 115.3–116.1 s off, 116.1–116.6 s on; curl 24.5–24.8 s either way):
   the build does not wait on the agent's dispatch. The agent uses it wherever offered, without
   a setting (the maintainer, 2026-12-15).
+- Measured (fuse-no-open task 1.5, 2026-12-15, same host and link, warm, runs alternating) [v]:
+  with OPEN and RELEASE kept in the kernel (`NO_OPEN_SUPPORT`), Linux `defconfig` sent 48k
+  requests instead of 9.0M and took 109.9–111.0 s instead of 116.1–116.8 s (−5.4%),
+  `allmodconfig` 0.30–0.32M instead of 114M and 1365.0–1367.3 s instead of 1460.7–1465.6 s
+  (−6.6%); curl 4.4–4.7k instead of 100k, 24.5–24.8 s either way. The agent's CPU fell from 33%
+  to 2%, and with it the data stall (`defconfig` 6.3–6.9 s to 4.6–5.2 s, `allmodconfig` 77 s to
+  50 s), so the saving exceeds the ceiling estimated from the hop alone. Linux now stays 4–5%
+  over Local (105.2 s, 1299.5 s). With io_uring on or off the wall times match (109.9–110.2 s
+  against 109.9–111.0 s).
 - On the data path, `splice` and `sendfile` carry only raw frames acola does not compress, hash
   or encrypt in user space (D18's zero copy; never over ssh or rustls), on Linux behind D22; task
   8.11 measures them.
