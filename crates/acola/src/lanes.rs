@@ -2,6 +2,7 @@
 //! agent's HELLO, closed and drained after EXIT, reported in `--stats`.
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -44,6 +45,8 @@ pub struct Extra {
     opener: Mutex<Option<JoinHandle<Opening>>>,
     dial: Mutex<Option<Box<dyn Dial + Send>>>,
     outcome: Mutex<Option<(Mechanism, Vec<String>)>>,
+    /// The session has ended (EXIT or lost): no lane opens after it.
+    ended: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -66,7 +69,10 @@ impl Extra {
             .name("acola-lanes".into())
             .spawn(move || {
                 let mut dial = make(&socket);
-                let opened = lanes::open(&mut *dial, extra, |n, s| me.join(n, s, &token, &start));
+                let ended = || me.ended.load(Ordering::SeqCst);
+                let opened = lanes::open(&mut *dial, extra, &ended, |n, s| {
+                    me.join(n, s, &token, &start)
+                });
                 (dial, opened.mechanism, opened.why)
             });
         match t {
@@ -101,11 +107,14 @@ impl Extra {
             Err(e) => return stop(child, e.to_string()),
         };
         let h = link.handle();
-        if !lanes::first_frame(&h, lanes::FIRST_FRAME) {
+        if !lanes::first_frame(&h, lanes::FIRST_FRAME, &|| {
+            self.ended.load(Ordering::SeqCst)
+        }) {
             h.close();
             let why = match link.error() {
                 Some(e) => e,
                 None if h.stopped() => CLOSED.into(),
+                None if self.ended.load(Ordering::SeqCst) => lanes::ENDED_FIRST.into(),
                 None => format!("no answer in {} s", lanes::FIRST_FRAME.as_secs()),
             };
             return stop(child, why);
@@ -126,8 +135,14 @@ impl Extra {
             .find_map(|j| j.link.error().map(|e| format!("lane {}: {e}", j.lane)))
     }
 
-    /// Waits for the opening to end; keeps the dial for [`Extra::end`].
+    /// The session ended before the lanes could open.
+    pub fn not_opened(&self) {
+        *lock(&self.outcome) = Some((Mechanism::None, vec![lanes::ENDED_FIRST.into()]));
+    }
+
+    /// Ends the opening and waits for it; keeps the dial for [`Extra::end`].
     fn opened(&self) {
+        self.ended.store(true, Ordering::SeqCst);
         let Some(t) = lock(&self.opener).take() else {
             return;
         };

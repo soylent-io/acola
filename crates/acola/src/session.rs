@@ -653,6 +653,9 @@ fn run_with(
             .unwrap_or_else(PoisonError::into_inner)
             .0;
     }
+    if g.lane_offer.take().is_some() && dial.is_some() {
+        extra.not_opened();
+    }
     // A second signal makes it "interrupted twice", below.
     let elapsed = started.elapsed();
     let Exited {
@@ -1517,6 +1520,21 @@ mod tests {
         let r = results_on_extra_lanes(true, true).lanes.unwrap();
         assert_eq!(r.mechanism, acola_link::lanes::Mechanism::Stub);
         assert_eq!(r.why, ["streamlocal: closed before the agent answered"]);
+    }
+
+    #[test]
+    fn no_lanes_after_the_session_ended() {
+        let t = tree();
+        let (p, _conns) = lane_params(t.path(), true, false);
+        let a = start(p, Box::new(io::sink()), Box::new(io::sink()), || None);
+        // EXIT before the lanes are answered: the client neither waits for them nor tries
+        // the stub.
+        a.exit(Some(0), None, vec![]);
+        let started = Instant::now();
+        let r = a.end().lanes.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(r.mechanism, acola_link::lanes::Mechanism::None);
+        assert_eq!(r.why, [acola_link::lanes::ENDED_FIRST]);
     }
 
     #[test]

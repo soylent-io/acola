@@ -136,14 +136,14 @@ fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 /// Waits until the lane has received a byte from the peer: true when it has, false when it
-/// stopped or `timeout` passed first.
-pub fn first_frame(h: &Handle, timeout: Duration) -> bool {
+/// stopped, `timeout` passed or `give_up` held first.
+pub fn first_frame(h: &Handle, timeout: Duration, give_up: &dyn Fn() -> bool) -> bool {
     let end = Instant::now() + timeout;
     loop {
         if h.with(|o| o.received_bytes()) > 0 {
             return true;
         }
-        if h.stopped() || Instant::now() >= end {
+        if h.stopped() || Instant::now() >= end || give_up() {
             return false;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -230,44 +230,71 @@ pub struct Opened<L> {
     pub why: Vec<String>,
 }
 
+/// Why no lanes opened when the session ended before them.
+pub const ENDED_FIRST: &str = "the session ended before they opened";
+
 /// Opens lanes 1 to `extra`: through the forward, or through the stub when the forward cannot
 /// be set up or its first lane fails. `join` sends CONNECT on a stream and waits for the agent's
-/// first frame; a later lane that fails ends the opening with the lanes before it.
+/// first frame; a later lane that fails ends the opening with the lanes before it. Once
+/// `ended` holds, no lane opens and a failure is not taken for the mechanism's.
 pub fn open<L>(
     dial: &mut dyn Dial,
     extra: u32,
+    ended: &dyn Fn() -> bool,
     mut join: impl FnMut(u32, Stream) -> std::result::Result<L, String>,
 ) -> Opened<L> {
     let mut why = Vec::new();
+    // The lanes up, or none: Err(true) when the session ended first.
     let mut try_with = |dial: &mut dyn Dial,
                         new: fn(&mut dyn Dial) -> std::io::Result<Stream>,
                         why: &mut Vec<String>,
                         name: &str|
-     -> Option<Vec<L>> {
+     -> std::result::Result<Vec<L>, bool> {
         let mut lanes = Vec::new();
         for n in 1..=extra {
-            let r = new(dial)
-                .map_err(|e| e.to_string())
-                .and_then(|s| join(n, s));
+            let r = match ended() {
+                true => Err(ENDED_FIRST.to_string()),
+                false => new(dial)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| join(n, s)),
+            };
             match r {
                 Ok(l) => lanes.push(l),
+                Err(_) if n == 1 && ended() => return Err(true),
                 Err(e) if n == 1 => {
                     why.push(format!("{name}: {e}"));
-                    return None;
+                    return Err(false);
                 }
                 Err(_) => break,
             }
         }
-        Some(lanes)
+        Ok(lanes)
+    };
+    let none = |mut why: Vec<String>, ended: bool| {
+        if ended {
+            why.push(ENDED_FIRST.into());
+        }
+        Opened {
+            lanes: Vec::new(),
+            mechanism: Mechanism::None,
+            why,
+        }
     };
     match dial.forward() {
         Ok(()) => {
-            if let Some(lanes) = try_with(dial, |d| d.streamlocal(), &mut why, "streamlocal") {
-                return Opened {
-                    lanes,
-                    mechanism: Mechanism::Streamlocal,
-                    why,
-                };
+            match try_with(dial, |d| d.streamlocal(), &mut why, "streamlocal") {
+                Ok(lanes) => {
+                    return Opened {
+                        lanes,
+                        mechanism: Mechanism::Streamlocal,
+                        why,
+                    };
+                }
+                Err(true) => {
+                    dial.cancel();
+                    return none(why, true);
+                }
+                Err(false) => {}
             }
             if let Some(r) = dial.refusal()
                 && let Some(w) = why.last_mut()
@@ -279,16 +306,12 @@ pub fn open<L>(
         Err(e) => why.push(format!("streamlocal: {e}")),
     }
     match try_with(dial, |d| d.stub(), &mut why, "stub") {
-        Some(lanes) => Opened {
+        Ok(lanes) => Opened {
             lanes,
             mechanism: Mechanism::Stub,
             why,
         },
-        None => Opened {
-            lanes: Vec::new(),
-            mechanism: Mechanism::None,
-            why,
-        },
+        Err(ended) => none(why, ended),
     }
 }
 
@@ -380,7 +403,7 @@ mod tests {
     }
 
     fn run(f: &mut Fake, extra: u32) -> Opened<u32> {
-        open(f, extra, |n, _| Ok(n))
+        open(f, extra, &|| false, |n, _| Ok(n))
     }
 
     #[test]
@@ -417,7 +440,7 @@ mod tests {
         // A join that fails (no first frame) counts as a failed lane too.
         let mut f = fake(true, 3, 3);
         let mut first = true;
-        let o = open(&mut f, 2, |n, _| {
+        let o = open(&mut f, 2, &|| false, |n, _| {
             if std::mem::take(&mut first) {
                 Err("no frame in 10 s".to_string())
             } else {
@@ -445,5 +468,36 @@ mod tests {
         let o = run(&mut f, 3);
         assert_eq!((o.lanes.len(), o.mechanism), (0, Mechanism::None));
         assert_eq!(o.why, ["streamlocal: no master", "stub: no agent"]);
+    }
+
+    #[test]
+    fn no_lanes_and_no_stub_once_the_session_ended() {
+        let mut f = fake(true, 3, 3);
+        let o = open(&mut f, 3, &|| true, |n, _| Ok(n));
+        assert_eq!((o.lanes.len(), o.mechanism), (0, Mechanism::None));
+        assert_eq!(o.why, [ENDED_FIRST]);
+        assert!(f.cancelled, "the forward is removed");
+        // The first lane refused because the session ended: no stub either.
+        let mut f = fake(true, 3, 3);
+        let ended = std::cell::Cell::new(false);
+        let o = open(
+            &mut f,
+            3,
+            &|| ended.get(),
+            |_, _| -> std::result::Result<u32, String> {
+                ended.set(true);
+                Err("closed before the agent answered".to_string())
+            },
+        );
+        assert_eq!((o.lanes.len(), o.mechanism), (0, Mechanism::None));
+        assert_eq!(o.why, [ENDED_FIRST]);
+        // A later lane: the ones before stay.
+        let mut f = fake(true, 3, 3);
+        let ended = std::cell::Cell::new(false);
+        let o = open(&mut f, 3, &|| ended.get(), |n, _| {
+            ended.set(true);
+            Ok(n)
+        });
+        assert_eq!((o.lanes, o.mechanism), (vec![1], Mechanism::Streamlocal));
     }
 }
