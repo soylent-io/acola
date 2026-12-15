@@ -8,15 +8,18 @@
   `~/.acola/work/<tree id>/output/` that never come back unless `returns` names them. A staged
   file of a killed session goes with the next session, unsent.
 - overlayfs can be mounted without privileges in a user namespace since Linux 5.11 with
-  `userxattr`: its xattrs are `user.overlay.*` on the upper layer [?] task 1.1.
-- With `userxattr` the kernel turns `redirect_dir` to `nofollow` and `metacopy` off [?] task
-  1.1: renaming a directory that exists in the lower layer then fails with EXDEV, and any
+  `userxattr`: its xattrs are `user.overlay.*` on the upper layer [v] 2026-12-15, a Linux build host with kernel 7.0, probes inside an acola build: over acola's FUSE
+  mount the options in effect are `redirect_dir=nofollow,uuid=on,xino=off,userxattr`; the upper
+  root gets `user.overlay.uuid` and `user.overlay.impure`, files get no `origin`.
+- With `userxattr` the kernel turns `redirect_dir` to `nofollow` and `metacopy` off [v] 2026-12-15, a Linux build host with kernel 7.0, probes inside an acola build: renaming a directory that exists in the lower layer then fails with EXDEV, and any
   copy-up, a `chmod` or `touch` too, copies the whole file.
 - `index` needs file handles of the lower layer, which acola's FUSE file system does not give
-  [?] task 1.1; without it a copy-up breaks hard links of the lower layer: the build's write to
-  one name does not reach the other.
+  ([v] as above: `index` is off); without it a copy-up breaks hard links of the lower layer: the build's write to
+  one name does not reach the other ([v] as above).
 - Unprivileged overlayfs creates whiteouts (character device 0/0) itself; the kernel allows
-  that device without `CAP_MKNOD` since 5.8 [?] task 1.1.
+  that device without `CAP_MKNOD` since 5.8 [v] 2026-12-15, a Linux build host with kernel 7.0, probes inside an acola build: a whiteout has 2 links, the second a shared
+  whiteout in the work directory; a removed lower directory with new entries gets
+  `user.overlay.opaque=y`. Renaming a lower directory fails with EXDEV.
 - A FUSE file system is accepted as a lower layer, and overlayfs calls its `d_revalidate` for
   entries not copied up [?] task 1.2. The kernel documentation calls changes to a layer while
   mounted undefined, "though it will not result in a crash or deadlock".
@@ -222,8 +225,8 @@ Each pending entry is in one phase, recorded in the journal:
 
 ### V11. Protocol
 
-- New: `PENDING` (agent → client: path, base, upper hash, kind) and `VERDICTS` (client →
-  agent), before the build starts; APPLIED gains a flag saying its files were fsynced and
+- (Superseded by V13.) New: `PENDING` (agent → client: path, base, upper hash, kind) and
+  `VERDICTS` (client → agent), before the build starts; APPLIED gains a flag saying its files were fsynced and
   renamed (V5). Negotiated (native-protocol D5): with a peer that lacks them the mode is off,
   with a notice. Whether an older agent rejects `.acola` with the new keys or ignores them [?]
   task 2.2; either way it must not build with file globs taken as directories.
@@ -265,6 +268,43 @@ Each pending entry is in one phase, recorded in the journal:
   objects rebuilt costs nothing, where dropping would rebuild every object of the tree (a whole
   Linux `defconfig` build). Where the delta cannot tell, dormant glob files are dropped at the
   switch back, at that full rebuild's cost.
+
+### V13. As implemented (2026-12-15)
+
+Where the first implementation differs from V1–V12; the decisions above stand otherwise.
+- The overlay is mounted on `src` itself, over acola's FUSE mount (`lowerdir=src`), which stays
+  read-write; no separate `lower` mount. A home path with a comma or colon breaks the options:
+  the mode is then off with the kernel's reason.
+- No `PENDING`/`VERDICTS` messages (V11): the agent compares the client's current attributes,
+  from lookups through its own file system, with the journal's bases and decides V6's verdicts
+  itself. Copy-back replays the upper layer's entries into that file system's write path, so
+  D13's journal and uploads carry them as any build's writes. RUN gains `overlay`, `outputs`
+  and `output_globs`; an older agent refuses the new `.acola` keys, so no build takes globs as
+  directories.
+- Confirmation (V5) is the client's BYE, which it sends after `finish()`: with `overlay = true`
+  each result is `fdatasync`ed (`F_BARRIERFSYNC` on macOS) before its rename and the volume
+  synced once (`syncfs`, `F_FULLFSYNC`). The temp-file list is `<data dir>/pending-<tree id>`,
+  one directory per line.
+- No streaming yet (V3, task 3.3): everything is copied back after the build.
+- A deletion the client still has as its base is sent; one already gone is dropped. A
+  conflicting file goes to the client as `<name>.acola-build-<12 hex>`. A reconcile, unlike a
+  live copy-back, keeps local children an opaque directory hid.
+- Not yet: D11's check of kept files changed locally since the last session (V6), dropping kept
+  entries without a local parent, dropping dormant file globs at a switch back (V12).
+- In the mode a directory host output is not created in the client's tree, as it is in plain
+  mode (the smoke suite's "target/ stays remote" holds either way).
+- The agent asks for the mode before it knows whether the kernel grants it. The tree's lock is
+  kept exclusive for a build that asked; invalidations go out until the namespace script has
+  written which mode it got, and after that only if the mode is plain. The client applies
+  durably whenever `.acola` asks for the mode, even where the host refused it.
+- A plain session joins running plain sessions without waiting; an overlay session waiting for
+  the tree's lock can wait as long as plain builds of the tree overlap.
+- The client sends BYE only when every result was applied: after a failure the agent keeps the
+  session's marker and journal, and the next session reconciles.
+- The output directories of older agents (`output/`, `scratch/`) are removed at a session's
+  start, not moved.
+- Every session's end syncs the upper layer's file system before it removes its marker, in
+  plain mode too, so that a later power loss is not taken for this session's.
 
 ## Risks / Trade-offs
 

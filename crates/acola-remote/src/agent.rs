@@ -24,7 +24,9 @@ use acola_proto::{
 
 use crate::fs::{CopyThread, Fs, Upstream};
 use crate::lanes::LaneSocket;
+use crate::overlay::{self, Host, Keep, RealDisk};
 use crate::platform::{self, Launch};
+use crate::replay::Replay;
 use crate::staging::{OPEN_CAP, Staging};
 use crate::{samepath, store, workdir};
 use acola_proto::PullKind;
@@ -78,6 +80,13 @@ struct RunCmd {
     same_path_explicit: bool,
     /// What comes back from the output directories after the build (change pull-files).
     pull: Option<PullRules>,
+    /// `.acola` asks for the overlay mode (overlay-mode V1).
+    overlay: bool,
+    /// The client sends its outputs (it sent `overlay`): the host state is kept (V12).
+    host_state: bool,
+    /// Output directories and file globs of `.acola` (overlay-mode V2).
+    outputs: Vec<Vec<u8>>,
+    output_globs: Vec<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -335,6 +344,15 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
                     .map(|p| PathBuf::from(OsString::from_vec(p.to_vec()))),
                 same_path_explicit: r.same_path_explicit == Some(true),
                 pull,
+                overlay: r.overlay == Some(true),
+                host_state: r.overlay.is_some(),
+                outputs: r.outputs.iter().flatten().map(|d| d.to_vec()).collect(),
+                output_globs: r
+                    .output_globs
+                    .iter()
+                    .flatten()
+                    .map(|g| g.to_vec())
+                    .collect(),
             });
         }
         LocalMsg::Signal(sig) => {
@@ -387,6 +405,66 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         .map(|n| OsString::from_vec(n.to_vec()))
         .collect();
     let work = s.work.get().unwrap().clone();
+    let paths = overlay::Paths { work: work.clone() };
+    let keep = Keep::new(&run.outputs, &run.output_globs).unwrap_or_else(|e| {
+        say(h, &format!("acola: outputs: {e}"));
+        Keep::none()
+    });
+    let want_overlay = run.overlay && !opts.read_only;
+    // One build of the tree in the mode at a time; plain ones share it after their start (V8).
+    let (tree_lock, settle) = overlay::lock_tree(&paths, want_overlay, || {
+        say(
+            h,
+            "acola: another build of this tree runs on this host; waiting for it to end",
+        );
+    })?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let finishing = Arc::new(AtomicBool::new(false));
+    let uploader = {
+        let (fs, stop, finishing, h) = (fs.clone(), stop.clone(), finishing.clone(), h.clone());
+        let router = Router::new(h.clone(), s.extra.clone());
+        thread::Builder::new()
+            .name("acola-upload".into())
+            .spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let full = fs.upload_step(finishing.load(Ordering::SeqCst), UPLOAD_ROOM);
+                    // A full class is refilled as soon as half of it has left, not at the next
+                    // tick: on a fast link 2 MiB leave in a few milliseconds. A stopped lane
+                    // ends the wait at once, so the tick is slept then.
+                    if full && !h.stopped() {
+                        router
+                            .lane(Class::U4)
+                            .wait_below(Class::U4, UPLOAD_ROOM / 2, UPLOAD_TICK);
+                    } else {
+                        thread::sleep(UPLOAD_TICK);
+                    }
+                }
+            })?
+    };
+
+    // What an earlier session left is settled before either mode mounts (V6, V7, V12).
+    let disk = RealDisk;
+    let mut host = Host::new(&disk, paths.clone(), keep);
+    let stopped = || h.stopped();
+    let replay = || Replay {
+        fs: &fs,
+        stopped: &stopped,
+    };
+    // A client before the mode names no outputs: its session leaves the host state alone, and
+    // a read-only one settles nothing.
+    let started = if run.host_state {
+        host.start(&mut replay(), want_overlay, settle && !opts.read_only)?
+    } else {
+        overlay::Started::default()
+    };
+    for line in started.lines() {
+        say(h, &line);
+    }
+    if !want_overlay {
+        tree_lock.lock_shared()?;
+    }
+    let _ = std::fs::remove_file(paths.mounted());
     samepath::begin(&work, run.same_path, run.same_path_explicit)?;
 
     let launch = Launch {
@@ -396,6 +474,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         argv: platform::with_profile(run.argv, &opts.home),
         env: run.env,
         umask: run.umask,
+        overlay: want_overlay,
     };
     let mut build = platform::launch(&launch)?;
     let fuse_fs = crate::fuse::Fuse::new(fs.clone());
@@ -424,14 +503,26 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let rings = 0;
     // Invalidations leave from a thread of their own: the kernel may hold the pages they drop
     // until a request is answered (fuse-no-open N5).
+    // In the overlay mode the kernel's view of the lower layer stays as it first cached it
+    // while mounted: no invalidations (V9). The namespace script says which mode the build got
+    // before the build starts; until then they go out.
     let notifier = session.notifier();
     let (inval, invals) = std::sync::mpsc::channel::<u64>();
     fs.set_inval(inval);
+    let mounted_file = paths.mounted();
     thread::Builder::new()
         .name("acola-inval".into())
         .spawn(move || {
+            let mut held = None;
             for ino in invals {
-                let _ = notifier.inval_inode(fuser::INodeNo(ino), 0, -1);
+                if held.is_none() {
+                    held = std::fs::read(&mounted_file)
+                        .ok()
+                        .map(|m| m.trim_ascii() == b"overlay");
+                }
+                if held != Some(true) {
+                    let _ = notifier.inval_inode(fuser::INodeNo(ino), 0, -1);
+                }
             }
         })?;
     let fuse = thread::Builder::new()
@@ -446,29 +537,6 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         }
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let finishing = Arc::new(AtomicBool::new(false));
-    let uploader = {
-        let (fs, stop, finishing, h) = (fs.clone(), stop.clone(), finishing.clone(), h.clone());
-        let router = Router::new(h.clone(), s.extra.clone());
-        thread::Builder::new()
-            .name("acola-upload".into())
-            .spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
-                    let full = fs.upload_step(finishing.load(Ordering::SeqCst), UPLOAD_ROOM);
-                    // A full class is refilled as soon as half of it has left, not at the next
-                    // tick: on a fast link 2 MiB leave in a few milliseconds. A stopped lane
-                    // ends the wait at once, so the tick is slept then.
-                    if full && !h.stopped() {
-                        router
-                            .lane(Class::U4)
-                            .wait_below(Class::U4, UPLOAD_ROOM / 2, UPLOAD_TICK);
-                    } else {
-                        thread::sleep(UPLOAD_TICK);
-                    }
-                }
-            })?
-    };
     let out = pump(h, build.child.stdout.take().unwrap(), Stream::Stdout)?;
     let err = pump(h, build.child.stderr.take().unwrap(), Stream::Stderr)?;
 
@@ -520,6 +588,22 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         drop(fd);
         report(&fs, fuse_end(f.join()));
     }
+    // The namespace has ended, and the overlay with it: its upper layer is the build's results
+    // (V3). With the link gone they wait for the next session's reconcile.
+    let mounted = std::fs::read(paths.mounted()).is_ok_and(|m| m.trim_ascii() == b"overlay");
+    let mut back = None;
+    if mounted {
+        let bases = |rel: &[u8]| fs.base_of(rel);
+        if h.stopped() {
+            host.note_bases(&bases)?;
+        } else {
+            let r = host.copy_back(&mut replay(), &bases)?;
+            for line in r.lines() {
+                say(h, &line);
+            }
+            back = Some(r);
+        }
+    }
     let Some(status) = status else {
         stop.store(true, Ordering::SeqCst);
         let _ = uploader.join();
@@ -562,6 +646,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     list.push(("fuse_uring_rings", rings as u64));
     list.push(("fuse_no_open", fs.no_open() as u64));
     list.extend(pulled.iter().flat_map(|c| c.list()));
+    list.extend(overlay::stats(mounted, &started, back.as_ref()));
     // One entry per FUSE option the kernel did not grant; an older client ignores them.
     let skipped: Vec<String> = fuse_skipped
         .lock()
@@ -588,8 +673,25 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         cache: None,
         waits: log_waits.then(|| fs.take_waits()),
     })));
-    s.wait(h, Duration::from_secs(600), || s.bye.load(Ordering::SeqCst));
+    // BYE comes after the client applied every result, durably in the mode (V5): only then do
+    // they leave the upper layer.
+    if s.wait(h, Duration::from_secs(600), || s.bye.load(Ordering::SeqCst))
+        && run.host_state
+        && let Err(e) = host.confirm()
+    {
+        warn(format!("overlay: {e}"));
+    }
+    drop(tree_lock);
     Ok(())
+}
+
+/// A line on the user's stderr, before the build's output.
+fn say(h: &Handle, line: &str) {
+    send_io(h, Stream::Stderr, format!("{line}\n").as_bytes());
+}
+
+fn send_io(h: &Handle, stream: Stream, bytes: &[u8]) {
+    h.send(Job::ordered(&RemoteMsg::Io(Io { stream, bytes }), IO_KEY));
 }
 
 /// Readers of `/dev/fuse` (fuse-dispatch F2): HELLO's `asked`, 0 meaning one per CPU, at most
@@ -670,22 +772,33 @@ fn pump(
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => return,
                 };
-                h.send(Job::ordered(
-                    &RemoteMsg::Io(Io {
-                        stream,
-                        bytes: &buf[..n],
-                    }),
-                    IO_KEY,
-                ));
+                send_io(&h, stream, &buf[..n]);
             }
         })
 }
 
 /// `acola-agent forget ID`: removes a tree's host state (D24).
 pub fn forget(home: &Path, id: &str) -> io::Result<bool> {
-    let bytes = acola_proto::unhex::<16>(id)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a tree id"))?;
-    workdir::forget(&workdir::work_root(home), &bytes)
+    workdir::forget(&workdir::work_root(home), &tree_id(id)?)
+}
+
+fn tree_id(id: &str) -> io::Result<[u8; 16]> {
+    acola_proto::unhex::<16>(id)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a tree id"))
+}
+
+/// `acola-agent drop-outputs ID`: removes the tree's host outputs and any results a lost
+/// session left (overlay-mode V10), under the tree's overlay lock; false if there were none.
+pub fn drop_outputs(home: &Path, id: &str) -> io::Result<bool> {
+    let dir = workdir::tree_dir(&workdir::work_root(home), &tree_id(id)?);
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    let paths = overlay::Paths { work: dir };
+    let _lock = overlay::lock_tree(&paths, true, || {
+        eprintln!("acola-agent: a build of this tree runs; waiting for it to end");
+    })?;
+    overlay::drop_outputs(&RealDisk, &paths)
 }
 
 #[cfg(test)]

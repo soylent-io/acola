@@ -6,6 +6,7 @@ pub mod identity;
 pub mod node;
 pub mod platform;
 pub mod serve;
+pub mod templog;
 
 #[cfg(test)]
 mod tests;

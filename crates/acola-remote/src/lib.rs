@@ -9,12 +9,16 @@ mod fuse;
 pub mod lanes;
 #[cfg(target_os = "linux")]
 mod meter;
+pub mod overlay;
 pub mod platform;
 pub mod pull;
+pub mod replay;
 pub mod samepath;
 pub mod staging;
 pub mod store;
 pub mod workdir;
 
+#[cfg(test)]
+mod overlay_tests;
 #[cfg(test)]
 mod tests;

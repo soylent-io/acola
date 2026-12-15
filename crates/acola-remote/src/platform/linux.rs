@@ -34,12 +34,8 @@ pub struct Build {
 /// Starts the build in its namespaces. Its stdout and stderr are piped; the FUSE descriptor
 /// comes back once the namespace has mounted it.
 pub fn launch(l: &Launch) -> io::Result<Build> {
-    // Output directories used to be kept in `scratch`: keep a tree's warm state.
-    let output = l.work.join("output");
-    if !output.exists() && l.work.join("scratch").is_dir() {
-        fs::rename(l.work.join("scratch"), &output)?;
-    }
-    for d in ["src", "output", "run"] {
+    // The upper and state directories are made by the session's start (overlay-mode V12).
+    for d in ["src", "run"] {
         fs::create_dir_all(l.work.join(d))?;
     }
     let mut pair = [0; 2];
@@ -73,6 +69,7 @@ pub fn launch(l: &Launch) -> io::Result<Build> {
     ])
     .arg(&l.agent)
     .arg(&l.work)
+    .arg(if l.overlay { "overlay" } else { "plain" })
     .arg(&l.cwd)
     .args(&l.argv)
     .envs(l.env.iter().map(|(k, v)| (k, v)))

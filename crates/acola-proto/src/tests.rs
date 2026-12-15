@@ -216,6 +216,8 @@ fn run_carries_the_umask_when_set() {
             same_path_explicit: None,
             outputs: None,
             pull_files: None,
+            overlay: None,
+            output_globs: None,
         })
     };
     let body = |m: &LocalMsg| {

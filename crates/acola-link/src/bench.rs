@@ -728,6 +728,8 @@ pub fn drive<R: Read + Send + 'static, W: Write + Send + 'static>(
             same_path_explicit: None,
             outputs: None,
             pull_files: None,
+            overlay: None,
+            output_globs: None,
         })));
         let stats = match wait(&rx, &link, "the end of a phase", secs + 30.0)? {
             LocalEvent::Exit(s) => s,
@@ -906,6 +908,8 @@ mod tests {
                 same_path_explicit: None,
                 outputs: None,
                 pull_files: None,
+                overlay: None,
+                output_globs: None,
             }
         }
         let run = |a: [&str; 4]| run_args(&run_of(&a));

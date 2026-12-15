@@ -368,6 +368,11 @@ impl Tree {
         Ok(path)
     }
 
+    /// The path of directory or file `node` below the root, `/`-separated; empty for the root.
+    pub fn path_bytes(&self, node: NodeRef) -> io::Result<Vec<u8>> {
+        Ok(self.path(node)?.join(&b'/'))
+    }
+
     /// The path of `node` relative to the root, through each object's most recent name; none for
     /// one not reachable.
     pub fn path_of(&self, node: NodeRef) -> Option<PathBuf> {

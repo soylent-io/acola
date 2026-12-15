@@ -1,11 +1,12 @@
 # acola's namespace script (design.md D23, Linux), run by the agent as
 #   unshare --user --map-root-user --mount --propagation private --pid --fork --kill-child
-#     --mount-proc sh -c SCRIPT acola-ns AGENT WORK CWD CMD...
+#     --mount-proc sh -c SCRIPT acola-ns AGENT WORK MODE CWD CMD...
 # Inside: PID 1 and uid 0, mapped to the ssh user outside. Only CMD's private mount namespace
-# sees the tree. fd 3 hands the FUSE descriptor back to the agent.
+# sees the tree. fd 3 hands the FUSE descriptor back to the agent. MODE is `overlay` or `plain`
+# (change overlay-mode V1); `$work/overlay/mounted` says which one the build got.
 set -eu
-agent=$1 work=$2 cwd=$3
-shift 3
+agent=$1 work=$2 mode=$3 cwd=$4
+shift 4
 src=$work/src
 run=$work/run
 mount -t tmpfs acola-run "$run"
@@ -16,17 +17,32 @@ mount --bind "$run/passwd" /etc/passwd
 "$agent" agent --mount "$src"
 exec 3>&-
 
-# The tree's output directories (.acola), kept on this host's disk.
 for old in .acola-scratch .acola.toml; do
 	[ -f "$src/.acola" ] || [ ! -f "$src/$old" ] ||
 		echo "acola: $old is no longer read; output_dirs and the settings go in .acola (TOML)" >&2
 done
-if [ -f "$src/.acola" ]; then
+
+# The overlay over acola's mount, with the upper layer on this host's disk; host outputs stay
+# there. Where the kernel refuses it, the build runs as in plain mode.
+got=plain
+if [ "$mode" = overlay ]; then
+	if err=$(mount -t overlay acola-overlay \
+		-o "lowerdir=$src,upperdir=$work/upper,workdir=$work/ovl-work,userxattr" "$src" 2>&1); then
+		got=overlay
+	else
+		echo "acola: the overlay mode is off on this host: ${err:-mount failed}" >&2
+	fi
+fi
+printf '%s\n' "$got" >"$work/overlay/mounted"
+
+# Plain mode: the tree's output directories (.acola), kept on this host's disk in the same
+# upper directory the overlay mode uses (overlay-mode V12).
+if [ "$got" = plain ] && [ -f "$src/.acola" ]; then
 	"$agent" agent --output-dirs "$src" >"$run/output-dirs"
 	while IFS= read -r p; do
-		mkdir -p "$work/output/$p"
+		mkdir -p "$work/upper/$p"
 		[ -d "$src/$p" ] || mkdir -p "$src/$p"
-		mount --bind "$work/output/$p" "$src/$p"
+		mount --bind "$work/upper/$p" "$src/$p"
 	done <"$run/output-dirs"
 fi
 

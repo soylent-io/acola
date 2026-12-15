@@ -215,7 +215,7 @@ fn open(path: &Path, new: bool) -> io::Result<File> {
 }
 
 /// Random bytes; the names only need to differ between concurrent sessions.
-fn random(buf: &mut [u8]) {
+pub(crate) fn random(buf: &mut [u8]) {
     use std::hash::{BuildHasher, Hasher};
     for chunk in buf.chunks_mut(8) {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();

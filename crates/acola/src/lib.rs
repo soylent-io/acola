@@ -27,9 +27,10 @@ use acola_tools::hints;
 const USAGE: &str = "usage: acola [--stats] [--trace-out FILE] [-R] [--keep-setid] [--lanes N] [--ssh CMD | --connect CMD] [--agent PATH] HOST [--] CMD [ARG...]
        acola --install [--ssh CMD | --connect CMD] [--agent PATH] HOST [FILE]
        acola --forget [--ssh CMD | --connect CMD] [--agent PATH] [HOST]
+       acola --drop-outputs [--ssh CMD | --connect CMD] [--agent PATH] HOST
        acola --version
        acola bench-link [--ssh CMD | --connect CMD] [--agent PATH] [--secs N] [--idle-secs N] HOST
-       acola-agent session [--read-only] | lane SOCKET | forget TREE-ID | --bench-link | --bench-sink | --bench-source SECS
+       acola-agent session [--read-only] | lane SOCKET | forget TREE-ID | drop-outputs TREE-ID | --bench-link | --bench-sink | --bench-source SECS
        acola agent ARGS                 (as acola-agent)";
 
 /// The agent's default path on the host, relative to the login directory.
@@ -102,6 +103,7 @@ fn agent(args: &[String]) -> ExitCode {
             ["--output-dirs", src] => agent_output_dirs(Path::new(src)),
             ["--same-path", work, src] => agent_same_path(Path::new(work), Path::new(src)),
             ["forget", id] => agent_forget(id),
+            ["drop-outputs", id] => agent_drop_outputs(id),
             _ => return usage(),
         };
     match r {
@@ -113,8 +115,18 @@ fn agent(args: &[String]) -> ExitCode {
 /// `acola-agent --output-dirs SRC`: the in-tree output directories of `SRC/.acola`, one per
 /// line, for the namespace script to mount.
 fn agent_output_dirs(src: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let dirs = output_dirs(src)?;
-    std::io::stdout().write_all(output_dir_lines(&dirs)?.as_bytes())?;
+    let Some(config) = acola_tools::Config::load(src)? else {
+        return Ok(());
+    };
+    let plan = acola_tools::Plan::without_presets(src, &config)?;
+    // File globs keep files only in the overlay mode (overlay-mode V2).
+    if !plan.output_globs.is_empty() {
+        eprintln!(
+            "acola: outputs {} apply only in the overlay mode; their files come back",
+            plan.output_globs.join(", ")
+        );
+    }
+    std::io::stdout().write_all(output_dir_lines(&plan.output_dirs)?.as_bytes())?;
     Ok(())
 }
 
@@ -135,19 +147,21 @@ fn agent_same_path(work: &Path, src: &Path) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-/// The in-tree output directories of `root/.acola` the agent mounts; none without one.
-fn output_dirs(root: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
-    match acola_tools::Config::load(root)? {
-        Some(config) => tree_output_dirs(root, &config),
-        None => Ok(Vec::new()),
-    }
-}
-
-fn tree_output_dirs(
-    root: &Path,
+/// `.acola`'s overlay setting, output directories and file globs, for RUN (overlay-mode V1,
+/// V2). An invalid `.acola` gives none: the agent reports it. `-R` never asks for the overlay.
+fn tree_outputs(
+    plan: Option<acola_tools::Plan>,
     config: &acola_tools::Config,
-) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
-    Ok(acola_tools::Plan::without_presets(root, config)?.output_dirs)
+    read_only: bool,
+) -> session::Outputs {
+    match plan {
+        Some(plan) => session::Outputs {
+            overlay: config.overlay == Some(true) && !read_only,
+            dirs: plan.output_dirs,
+            globs: plan.output_globs,
+        },
+        None => session::Outputs::default(),
+    }
 }
 
 /// One line per directory; a name that is not one line of UTF-8 is an error.
@@ -211,6 +225,17 @@ fn agent_forget(id: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn agent_drop_outputs(id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let home = home().ok_or("HOME is not set")?;
+    if acola_remote::agent::drop_outputs(&home, id)? {
+        println!("dropped the host outputs of tree {id}");
+    } else {
+        println!("no host outputs of tree {id} here");
+    }
+    Ok(())
+}
+
 #[cfg(not(target_os = "linux"))]
 const NOT_A_HOST: &str = "build hosts run Linux for now";
 
@@ -236,6 +261,11 @@ fn agent_exec(_: &[OsString]) -> ExitCode {
 
 #[cfg(not(target_os = "linux"))]
 fn agent_forget(_: &str) -> Result<(), Box<dyn std::error::Error>> {
+    Err(NOT_A_HOST.into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn agent_drop_outputs(_: &str) -> Result<(), Box<dyn std::error::Error>> {
     Err(NOT_A_HOST.into())
 }
 
@@ -437,7 +467,8 @@ fn run_build(
     let root = tree_root(&cwd);
     let rel = cwd.strip_prefix(&root)?.to_path_buf();
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let entry = Registry::at(Registry::default_dir()?).identify(&root, now)?;
+    let data_dir = Registry::default_dir()?;
+    let entry = Registry::at(&data_dir).identify(&root, now)?;
     let tree = Arc::new(Tree::open(&root)?);
     let launcher = reach.launcher(home, host)?;
     // The agent reports an invalid `.acola`; here it only means the defaults.
@@ -458,15 +489,27 @@ fn run_build(
     // The agent reports an invalid `push_files`; here it only means none. The hints leave out
     // what it names even with the walk off.
     let push_files = tree_config.push_files().ok().flatten();
-    // The walk skips the output directories; pull_files names files in them.
-    let plan = match (breadth, tree_config.pull_files.is_empty()) {
-        (0, true) => None,
-        _ => acola_tools::Plan::without_presets(&root, &tree_config).ok(),
-    };
+    let plan = acola_tools::Plan::without_presets(&root, &tree_config).ok();
     for p in plan.iter().flat_map(|p| p.pull_rules().idle()) {
         eprintln!("acola: pull_files `{p}` names nothing in an output directory");
     }
-    let output_dirs = plan.map(|p| p.output_dirs).unwrap_or_default();
+    let outputs = tree_outputs(plan, &tree_config, read_only);
+    // The walk skips the output directories; pull_files names files in them.
+    let output_dirs = match breadth {
+        0 => Vec::new(),
+        _ => outputs.dirs.clone(),
+    };
+    // Durable applies in the overlay mode; what a killed or powered-off client left goes first.
+    let temp_log = if outputs.overlay {
+        let path = acola_local::templog::path(&data_dir, &entry.id);
+        let (log, removed) = acola_local::templog::TempLog::open(&path, &root)?;
+        if removed > 0 {
+            eprintln!("acola: removed {removed} temporary files an earlier run left");
+        }
+        Some(log)
+    } else {
+        None
+    };
     let env = std::env::vars_os()
         .filter(|(k, _)| {
             k.to_str()
@@ -517,6 +560,8 @@ fn run_build(
                     as Box<dyn acola_link::lanes::Dial + Send>
             }))
         },
+        outputs,
+        temp_log,
     };
     let outcome = session::run(
         params,
@@ -555,6 +600,11 @@ fn run_build(
             "acola: same_path is off: the agent on {host} did not say how the build saw the tree; it is too old (`acola --install {host}` updates it), or the build stopped before"
         );
     }
+    if let Some(hint) =
+        drop_outputs_hint(outcome.stat("overlay_power_loss") > 0, outcome.code(), host)
+    {
+        let _ = writeln!(err, "{hint}");
+    }
     let hints = if log_waits {
         push_hints(&outcome, &tree, push_files.as_ref(), &output_dirs)
     } else {
@@ -586,6 +636,35 @@ fn run_build(
         }
     }
     Ok(outcome.code())
+}
+
+/// The overlay mode's line, for a build that ran in it or settled an earlier one.
+fn overlay_line(stat: &dyn Fn(&str) -> u64) -> Option<String> {
+    let names = [
+        "overlay",
+        "overlay_sent",
+        "overlay_conflicts",
+        "overlay_reconciled",
+        "overlay_lost",
+    ];
+    let [on, sent, conflicts, reconciled, lost] = names.map(stat);
+    (on + reconciled + lost + conflicts > 0).then(|| {
+        format!(
+            "overlay: {}, {sent} copied back, {conflicts} conflicts, {reconciled} reconciled, {lost} lost",
+            if on > 0 { "on" } else { "off" }
+        )
+    })
+}
+
+/// The command that drops the tree's host outputs, for a failed build after a power loss of
+/// the host (overlay-mode V10).
+fn drop_outputs_hint(power_loss: bool, code: u8, host: &str) -> Option<String> {
+    (power_loss && code != 0).then(|| {
+        format!(
+            "acola: host outputs may be torn after the power loss; to drop them: acola --drop-outputs {}",
+            words::quote(host)
+        )
+    })
 }
 
 /// The breadth walk's threads: none when `.acola` or the host's entry says `breadth = false`,
@@ -803,6 +882,7 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
         stat("errors")
     ));
     lines.extend(pull_line(&o.stats));
+    lines.extend(overlay_line(&stat));
     lines.extend(fuse_line(&o.stats));
     lines.push(format!(
         "same_path: {}",
@@ -1014,8 +1094,9 @@ fn install_command(agent: &str) -> String {
     )
 }
 
-/// `acola --forget [HOST]`: forgets the tree of the working directory, and its state on HOST.
-fn forget(args: &[String]) -> ExitCode {
+/// `acola --forget [HOST]` forgets the tree of the working directory, and its state on HOST.
+/// `acola --drop-outputs HOST` (`drop`) removes only its host outputs there (overlay-mode V10).
+fn tree_command(args: &[String], drop: bool) -> ExitCode {
     let mut reach = Reach::default();
     let mut host = None;
     let mut it = args.iter();
@@ -1026,6 +1107,9 @@ fn forget(args: &[String]) -> ExitCode {
             None if a.starts_with('-') || host.is_some() => return usage(),
             None => host = Some(a.clone()),
         }
+    }
+    if drop && host.is_none() {
+        return usage();
     }
     let Some(home) = home() else {
         return fail("acola", "HOME is not set");
@@ -1038,7 +1122,8 @@ fn forget(args: &[String]) -> ExitCode {
             None => return Err(format!("{}: no tree known here", root.display()).into()),
         };
         if let Some(host) = host {
-            let remote = words::command(reach.agent(), &format!("forget {id}"));
+            let verb = if drop { "drop-outputs" } else { "forget" };
+            let remote = words::command(reach.agent(), &format!("{verb} {id}"));
             run_remote(
                 &reach.launcher(&home, &host)?,
                 &remote,
@@ -1046,8 +1131,10 @@ fn forget(args: &[String]) -> ExitCode {
                 &mut std::io::stdout(),
             )?;
         }
-        registry.forget(&root)?;
-        println!("forgot tree {id} ({})", root.display());
+        if !drop {
+            registry.forget(&root)?;
+            println!("forgot tree {id} ({})", root.display());
+        }
         Ok(())
     })();
     match r {
@@ -1160,7 +1247,8 @@ pub fn main() -> ExitCode {
         },
         Some("bench-link") => rest().map_or_else(usage, |a| bench_link(&a)),
         Some("--install") => rest().map_or_else(usage, |a| install(&a)),
-        Some("--forget") => rest().map_or_else(usage, |a| forget(&a)),
+        Some("--forget") => rest().map_or_else(usage, |a| tree_command(&a, false)),
+        Some("--drop-outputs") => rest().map_or_else(usage, |a| tree_command(&a, true)),
         _ => run(&os[1..]),
     }
 }
@@ -1168,9 +1256,9 @@ pub fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, Instant, agent_candidates, breadth_threads, client_path, drop_reasons,
-        exit_or_kill, fuse_line, fuse_queues, fuse_requests_line, install_command, pull_line,
-        store_size,
+        Duration, Instant, agent_candidates, breadth_threads, client_path, drop_outputs_hint,
+        drop_reasons, exit_or_kill, fuse_line, fuse_queues, fuse_requests_line, install_command,
+        overlay_line, pull_line, store_size,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1236,6 +1324,29 @@ mod tests {
             _ => 0,
         };
         assert_eq!(drop_reasons(stats), " (1 read first, 2 changed)");
+    }
+
+    #[test]
+    fn a_failed_build_after_a_power_loss_offers_the_drop() {
+        assert_eq!(drop_outputs_hint(true, 0, "h"), None);
+        assert_eq!(drop_outputs_hint(false, 2, "h"), None);
+        let hint = drop_outputs_hint(true, 2, "my host").unwrap();
+        assert!(hint.ends_with("acola --drop-outputs 'my host'"), "{hint}");
+    }
+
+    #[test]
+    fn the_overlay_line_only_when_the_mode_did_something() {
+        let none = |_: &str| 0;
+        assert_eq!(overlay_line(&none), None);
+        let some = |n: &str| match n {
+            "overlay" => 1,
+            "overlay_sent" => 3,
+            _ => 0,
+        };
+        assert_eq!(
+            overlay_line(&some).unwrap(),
+            "overlay: on, 3 copied back, 0 conflicts, 0 reconciled, 0 lost"
+        );
     }
 
     #[test]

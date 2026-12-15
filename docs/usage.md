@@ -158,8 +158,8 @@ puts the toolchains in `PATH`.
 
 ### Output directories
 
-`output_dirs` in `.acola` (TOML) in the tree root lists directories that stay on the build host's
-disk (`~/.acola/work/<tree id>/output/`): heavy intermediate output never crosses the wire, and
+`output_dirs` (or `outputs`) in `.acola` (TOML) in the tree root lists directories that stay on
+the build host's disk (`~/.acola/work/<tree id>/upper/`): heavy intermediate output never crosses the wire, and
 stays for the next build. Locally they are empty directories.
 
 ```toml
@@ -211,6 +211,36 @@ pull_files = [
 - Copying elsewhere, packaging or installing is the local side's job, after acola: kernel and
   FreeBSD installs go into an in-tree directory (`INSTALL_PATH`, `DESTDIR`) that `pull_files`
   names.
+
+### Overlay mode
+
+On a Linux build host, `overlay = true` in `.acola` runs the build on an overlay over the tree
+instead (off by default). The build's writes stay on the host until it ends, then come back.
+Host outputs can be file globs as well as directories:
+
+```toml
+overlay = true
+outputs = ["target", "**/*.o"]
+```
+
+File globs apply only in this mode; without it their files come back. Where the host refuses the
+overlay, the build runs without it and says why. A directory of the tree that the build
+renames fails with `EXDEV`.
+
+The results of a build that was interrupted (Ctrl-C, a lost connection) are copied back at the
+next build's start. A file you changed meanwhile stays; the build's version goes beside it as
+`<name>.acola-build-<hex>`. After the build host lost power, the lost build's results are
+dropped and listed, never sent. If the next build fails, acola prints how to drop the tree's
+host outputs, which may be torn (with any results an interrupted build left unsent):
+
+```sh
+acola --drop-outputs buildhost
+```
+
+In this mode acola syncs every result to disk before it confirms it, so a power loss of this
+machine leaves no torn file; temporary files a killed run left are removed at the next run.
+`--stats` adds an `overlay:` line. The mode and the plain one share the host's state, so a tree
+can switch between them from one build to the next.
 
 ### Host state
 

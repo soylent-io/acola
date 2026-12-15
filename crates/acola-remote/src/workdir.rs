@@ -96,7 +96,7 @@ enum Step {
 }
 
 /// `<dir>/lock`, made if missing, never through a symlink.
-fn open_lock(dir: &Path) -> io::Result<File> {
+pub(crate) fn open_lock(dir: &Path) -> io::Result<File> {
     fs::OpenOptions::new()
         .read(true)
         .write(true)

@@ -16,6 +16,7 @@ workspace = true
 acola-proto.workspace = true
 acola-tools.workspace = true
 blake3.workspace = true
+globset = "0.4"
 libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

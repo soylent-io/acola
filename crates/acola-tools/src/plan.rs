@@ -22,6 +22,9 @@ pub struct Plan {
     pub presets: Vec<Preset>,
     /// In-tree output directories, relative to the tree root, sorted and without nesting.
     pub output_dirs: Vec<PathBuf>,
+    /// File globs that stay on the host in the overlay mode, relative to the tree root
+    /// (overlay-mode V2).
+    pub output_globs: Vec<String>,
     /// Directories under the output root and the variable that names each.
     pub out_of_tree: Vec<(String, String)>,
     pub push: Vec<Transfer>,
@@ -110,9 +113,15 @@ impl Plan {
         let mut out_of_tree = Vec::new();
         let mut markers = Vec::new();
         let mut marker_globs = GlobSetBuilder::new();
+        let mut output_globs = Vec::new();
         for (i, g) in groups.iter().enumerate() {
             for s in &g.output_dirs {
                 match s {
+                    OutputDir::InTree(p) if config::is_file_glob(p) => {
+                        if !output_globs.contains(p) {
+                            output_globs.push(p.clone());
+                        }
+                    }
                     OutputDir::InTree(p) => {
                         for d in resolve_in_tree(root, p)? {
                             owners.entry(d).or_default().insert(i);
@@ -164,6 +173,7 @@ impl Plan {
             host_caches: flat(|g| &g.host_caches),
             presets,
             output_dirs,
+            output_globs,
             out_of_tree,
             push: config.push.clone(),
             settings: config.settings(host),

@@ -22,6 +22,8 @@ pub struct Launch {
     pub env: Vec<(OsString, OsString)>,
     /// The umask the build starts with; none keeps the agent's.
     pub umask: Option<u32>,
+    /// Mount an overlay over the tree where the host allows it (change overlay-mode V1).
+    pub overlay: bool,
 }
 
 /// `~/.acola/env/profile`, if the agent can read it (design.md D21).

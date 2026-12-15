@@ -55,6 +55,7 @@ dependencies = [
  "acola-tools",
  "blake3",
  "fuser",
+ "globset",
  "libc",
  "tempfile",
 ]

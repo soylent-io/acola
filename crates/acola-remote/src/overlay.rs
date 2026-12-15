@@ -1,0 +1,1022 @@
+//! The overlay mode's host state (change overlay-mode): one upper directory for both modes
+//! (V12), session markers holding the boot id (V7), the journal of base versions (V4, V5), the
+//! scan of the upper layer with its verdicts (V3, V6), and the removal after a confirmed
+//! copy-back. Disk access goes through [`Disk`], so tests can drop unsynced writes.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
+use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+
+/// Where a tree keeps the mode's state, below `~/.acola/work/<tree id>/`.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub work: PathBuf,
+}
+
+impl Paths {
+    /// Host outputs at their tree paths, in both modes; the overlay's `upperdir`.
+    pub fn upper(&self) -> PathBuf {
+        self.work.join("upper")
+    }
+    /// The overlay's `workdir`.
+    pub fn ovl_work(&self) -> PathBuf {
+        self.work.join("ovl-work")
+    }
+    pub fn state(&self) -> PathBuf {
+        self.work.join("overlay")
+    }
+    pub fn journal(&self) -> PathBuf {
+        self.state().join("journal")
+    }
+    /// Exclusive for a session in the mode, shared for a plain one (V8).
+    pub fn lock(&self) -> PathBuf {
+        self.state().join("lock")
+    }
+    /// Written by the namespace script: `overlay` or `plain`, the mode the build got.
+    pub fn mounted(&self) -> PathBuf {
+        self.state().join("mounted")
+    }
+    fn in_upper(&self, rel: &[u8]) -> PathBuf {
+        self.upper().join(OsStr::from_bytes(rel))
+    }
+}
+
+/// What stays on the host: output directories and file globs (V2).
+#[derive(Debug)]
+pub struct Keep {
+    dirs: Vec<Vec<u8>>,
+    globs: GlobSet,
+}
+
+impl Keep {
+    pub fn new(dirs: &[Vec<u8>], globs: &[Vec<u8>]) -> Result<Keep, String> {
+        let mut b = GlobSetBuilder::new();
+        for g in globs {
+            let g = std::str::from_utf8(g).map_err(|e| e.to_string())?;
+            let glob = GlobBuilder::new(g)
+                .literal_separator(true)
+                .build()
+                .map_err(|e| format!("pattern `{g}`: {e}"))?;
+            b.add(glob);
+        }
+        Ok(Keep {
+            dirs: dirs.to_vec(),
+            globs: b.build().map_err(|e| e.to_string())?,
+        })
+    }
+
+    pub fn none() -> Keep {
+        Keep {
+            dirs: Vec::new(),
+            globs: GlobSet::empty(),
+        }
+    }
+
+    pub fn dirs(&self) -> &[Vec<u8>] {
+        &self.dirs
+    }
+
+    /// Whether `rel` or a directory above it is a host output.
+    pub fn kept(&self, rel: &[u8]) -> bool {
+        self.in_kept_dir(rel)
+            || prefixes(rel).any(|a| self.globs.is_match(Path::new(OsStr::from_bytes(a))))
+    }
+
+    /// Whether `rel` is in an output directory (not a file glob).
+    fn in_kept_dir(&self, rel: &[u8]) -> bool {
+        prefixes(rel).any(|a| self.dirs.iter().any(|d| d == a))
+    }
+}
+
+/// `a`, `a/b`, `a/b/c` for `a/b/c`.
+fn prefixes(rel: &[u8]) -> impl Iterator<Item = &[u8]> {
+    rel.iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b'/')
+        .map(|(i, _)| &rel[..i])
+        .chain(std::iter::once(rel))
+}
+
+fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    if dir.is_empty() {
+        name.to_vec()
+    } else {
+        [dir, b"/", name].concat()
+    }
+}
+
+/// An entry of the upper layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Dir,
+    Symlink,
+    /// A character device 0/0: a deletion (V3).
+    Whiteout,
+    /// Anything else (a FIFO, a socket, a device): it cannot come back.
+    Other,
+}
+
+/// An upper entry's attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Meta {
+    pub kind: Kind,
+    /// Permission bits.
+    pub mode: u32,
+    pub size: u64,
+    /// Nanoseconds since the epoch.
+    pub mtime: i64,
+    /// Device and inode, for hard links.
+    pub id: (u64, u64),
+    pub nlink: u64,
+    /// A directory with `user.overlay.opaque`.
+    pub opaque: bool,
+}
+
+/// A version of a client file, as the agent saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    pub kind: acola_proto::Kind,
+    pub size: u64,
+    pub mtime: i64,
+}
+
+/// What the client had at a path when the build changed it (V4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Base {
+    Absent,
+    Present(Seen),
+    Unknown,
+}
+
+/// What happens to a pending upper entry (V6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The client still has the base: the entry comes back.
+    Send,
+    /// The client already has the entry: it only leaves the upper layer.
+    Drop,
+    /// The client changed it since: the local file stays, the build's goes beside it.
+    Conflict,
+}
+
+/// V6's table.
+pub fn verdict(base: Base, now: Option<Seen>, upper: &Meta) -> Verdict {
+    verdict_of(base, now, same_as_upper(now, upper))
+}
+
+/// V6's table, with `same` saying whether the client already has the upper entry.
+fn verdict_of(base: Base, now: Option<Seen>, same: bool) -> Verdict {
+    if same {
+        return Verdict::Drop;
+    }
+    match (base, now) {
+        (Base::Absent | Base::Unknown, None) => Verdict::Send,
+        (Base::Present(b), Some(n)) if b == n => Verdict::Send,
+        _ => Verdict::Conflict,
+    }
+}
+
+fn same_as_upper(now: Option<Seen>, upper: &Meta) -> bool {
+    use acola_proto::Kind as K;
+    match (upper.kind, now) {
+        (Kind::Whiteout, None) => true,
+        (Kind::File, Some(n)) => {
+            n.kind == K::File && n.size == upper.size && n.mtime == upper.mtime
+        }
+        // Equal targets are checked apart: `settle` reads both.
+        (Kind::Symlink, Some(n)) => n.kind == K::Symlink && n.size == upper.size,
+        _ => false,
+    }
+}
+
+/// The disk as the mode uses it: the real one, or a fake that loses what was not synced.
+pub trait Disk {
+    fn boot_id(&self) -> io::Result<String>;
+    fn read(&self, p: &Path) -> io::Result<Option<Vec<u8>>>;
+    /// Replaces `p` whole and durably.
+    fn put(&self, p: &Path, data: &[u8]) -> io::Result<()>;
+    /// Appends to `p` durably.
+    fn append(&self, p: &Path, data: &[u8]) -> io::Result<()>;
+    /// Removes a file or an empty directory; nothing there is no error.
+    fn remove(&self, p: &Path) -> io::Result<()>;
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn mkdir_all(&self, p: &Path) -> io::Result<()>;
+    fn read_link(&self, p: &Path) -> io::Result<Vec<u8>>;
+    /// Removes `p` and everything below it, whatever its modes.
+    fn remove_all(&self, p: &Path) -> io::Result<()>;
+    /// Names in `dir`; none for a directory that is not there.
+    fn list(&self, dir: &Path) -> io::Result<Vec<Vec<u8>>>;
+    fn meta(&self, p: &Path) -> io::Result<Option<Meta>>;
+    fn set_opaque(&self, dir: &Path, on: bool) -> io::Result<()>;
+    /// Makes every change below `p` so far durable (`syncfs`).
+    fn sync(&self, p: &Path) -> io::Result<()>;
+}
+
+/// The client's side of a copy-back: the file system that journals results (`replay.rs`), or a
+/// fake.
+pub trait Client {
+    /// The client's file at `rel` now; none when there is none.
+    fn stat(&mut self, rel: &[u8]) -> io::Result<Option<Seen>>;
+    /// The target of the client's symlink at `rel`.
+    fn link_target(&mut self, rel: &[u8]) -> io::Result<Vec<u8>>;
+    /// Copies the upper entry at `upper` (a file, a symlink or a whiteout) back to `rel`.
+    fn put(&mut self, rel: &[u8], upper: &Path, meta: &Meta) -> io::Result<()>;
+    /// Gives `rel` the file just sent as `first`: a hard link.
+    fn link(&mut self, rel: &[u8], first: &[u8]) -> io::Result<()>;
+    /// Makes `rel` a directory with `mode`; with `only`, removes the local entries below it
+    /// that `only` does not name (an opaque directory, V3).
+    fn dir(&mut self, rel: &[u8], mode: u32, only: Option<&[Vec<u8>]>) -> io::Result<()>;
+}
+
+/// An upper entry outside host outputs: a result not yet back on the client.
+#[derive(Debug)]
+pub struct Pending {
+    pub rel: Vec<u8>,
+    pub meta: Meta,
+}
+
+/// The journal (V5): base records, last one per path wins, then `confirmed` once the client
+/// applied every result durably.
+#[derive(Debug, Default, PartialEq)]
+pub struct Journal {
+    pub bases: BTreeMap<Vec<u8>, Base>,
+    pub confirmed: bool,
+}
+
+const REC_BASE: u8 = 1;
+const REC_CONFIRMED: u8 = 2;
+
+fn checksum(b: &[u8]) -> [u8; 4] {
+    let h = blake3::hash(b);
+    h.as_bytes()[..4].try_into().unwrap()
+}
+
+fn record(payload: &[u8]) -> Vec<u8> {
+    let mut r = Vec::with_capacity(payload.len() + 8);
+    r.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    r.extend_from_slice(&checksum(payload));
+    r.extend_from_slice(payload);
+    r
+}
+
+fn base_record(rel: &[u8], base: Base) -> Vec<u8> {
+    let mut p = vec![REC_BASE];
+    p.extend_from_slice(&(rel.len() as u32).to_le_bytes());
+    p.extend_from_slice(rel);
+    match base {
+        Base::Absent => p.push(0),
+        Base::Present(s) => {
+            p.push(1);
+            p.push(s.kind as u8);
+            p.extend_from_slice(&s.size.to_le_bytes());
+            p.extend_from_slice(&s.mtime.to_le_bytes());
+        }
+        Base::Unknown => p.push(2),
+    }
+    record(&p)
+}
+
+impl Journal {
+    /// Reads records up to the first torn or corrupt one, which a power loss may leave last.
+    pub fn parse(mut b: &[u8]) -> Journal {
+        let mut j = Journal::default();
+        while b.len() >= 8 {
+            let len = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+            let Some(p) = b.get(8..8 + len) else { break };
+            if checksum(p) != b[4..8] {
+                break;
+            }
+            b = &b[8 + len..];
+            match p.first() {
+                Some(&REC_CONFIRMED) => j.confirmed = true,
+                Some(&REC_BASE) => match parse_base(&p[1..]) {
+                    Some((rel, base)) => {
+                        j.confirmed = false;
+                        j.bases.insert(rel, base);
+                    }
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        j
+    }
+}
+
+fn parse_base(p: &[u8]) -> Option<(Vec<u8>, Base)> {
+    let n = u32::from_le_bytes(p.get(..4)?.try_into().ok()?) as usize;
+    let rel = p.get(4..4 + n)?.to_vec();
+    let rest = &p[4 + n..];
+    let base = match *rest.first()? {
+        0 => Base::Absent,
+        1 => {
+            let kind = kind_of(*rest.get(1)?)?;
+            let size = u64::from_le_bytes(rest.get(2..10)?.try_into().ok()?);
+            let mtime = i64::from_le_bytes(rest.get(10..18)?.try_into().ok()?);
+            Base::Present(Seen { kind, size, mtime })
+        }
+        2 => Base::Unknown,
+        _ => return None,
+    };
+    Some((rel, base))
+}
+
+fn kind_of(b: u8) -> Option<acola_proto::Kind> {
+    acola_proto::Kind::ALL
+        .iter()
+        .copied()
+        .find(|k| *k as u8 == b)
+}
+
+fn show(rel: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(rel)
+}
+
+impl Report {
+    /// What the user is told on stderr.
+    pub fn lines(&self) -> Vec<String> {
+        let conflicts = self.conflicts.iter().map(|rel| {
+            format!(
+                "acola: {} changed here since the build read it: kept, the build's file is beside it",
+                show(rel)
+            )
+        });
+        let failed = (self.failed.iter())
+            .map(|(rel, e)| format!("acola: {}: not copied back: {e}", show(rel)));
+        let unsupported = (self.unsupported.iter()).map(|rel| {
+            format!(
+                "acola: {}: not a file, link or directory; dropped",
+                show(rel)
+            )
+        });
+        conflicts.chain(failed).chain(unsupported).collect()
+    }
+}
+
+impl Started {
+    /// What the user is told on stderr.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.power_loss {
+            out.push(format!(
+                "acola: this host lost power during an earlier build of this tree; {} of its results were dropped unsent",
+                self.lost.len()
+            ));
+            out.extend(
+                self.lost
+                    .iter()
+                    .map(|rel| format!("acola:   dropped {}", show(rel))),
+            );
+            out.push("acola: host outputs written by that build may be empty or torn".into());
+        }
+        let r = &self.reconciled;
+        if r.sent + r.dropped + r.conflicts.len() > 0 {
+            out.push(format!(
+                "acola: results of an interrupted build: {} copied back, {} already here",
+                r.sent, r.dropped
+            ));
+        }
+        out.extend(r.lines());
+        out
+    }
+}
+
+/// The mode's counters for `--stats`: whether the build ran in it, its start and its copy-back.
+pub fn stats(mounted: bool, st: &Started, back: Option<&Report>) -> [(&'static str, u64); 6] {
+    let r = &st.reconciled;
+    let n = |v: usize| v as u64;
+    [
+        ("overlay", mounted as u64),
+        ("overlay_sent", n(back.map_or(0, |b| b.sent))),
+        (
+            "overlay_conflicts",
+            n(r.conflicts.len() + back.map_or(0, |b| b.conflicts.len())),
+        ),
+        ("overlay_reconciled", n(r.sent + r.dropped)),
+        ("overlay_lost", n(st.lost.len())),
+        ("overlay_power_loss", st.power_loss as u64),
+    ]
+}
+
+/// What a session's start or copy-back did, for stderr and `--stats`.
+#[derive(Debug, Default)]
+pub struct Report {
+    /// Results sent back to the client.
+    pub sent: usize,
+    /// Results the client already had.
+    pub dropped: usize,
+    /// Paths changed on the client since the build read them: the local file stayed.
+    pub conflicts: Vec<Vec<u8>>,
+    /// Results that could not be sent, with why.
+    pub failed: Vec<(Vec<u8>, String)>,
+    /// Entries that cannot come back (FIFOs, sockets, devices).
+    pub unsupported: Vec<Vec<u8>>,
+}
+
+/// How the session started (V6, V7).
+#[derive(Default)]
+pub struct Started {
+    /// A session before this one lost power on this host: its results were dropped unsent.
+    pub power_loss: bool,
+    /// Results dropped after a power loss.
+    pub lost: Vec<Vec<u8>>,
+    /// The reconcile of what an interrupted session left.
+    pub reconciled: Report,
+}
+
+/// The mode's host state for one session.
+pub struct Host<'a, D: Disk> {
+    disk: &'a D,
+    paths: Paths,
+    keep: Keep,
+    /// This session's marker.
+    marker: Option<PathBuf>,
+    /// Entries this session sent, as they were then: not sent again unchanged.
+    sent: HashMap<Vec<u8>, Meta>,
+}
+
+impl<'a, D: Disk> Host<'a, D> {
+    pub fn new(disk: &'a D, paths: Paths, keep: Keep) -> Host<'a, D> {
+        Host {
+            disk,
+            paths,
+            keep,
+            marker: None,
+            sent: HashMap::new(),
+        }
+    }
+
+    /// Before the build mounts, in either mode: what an earlier session left is settled (a
+    /// power loss drops its results, an interrupt reconciles them), this session's marker is
+    /// written, and the upper directory is made ready. With `settle`, the tree's overlay lock is
+    /// held exclusively, so every marker found is a dead session's; without it, plain sessions
+    /// that settled it run, and their markers stay.
+    pub fn start(
+        &mut self,
+        client: &mut dyn Client,
+        overlay: bool,
+        settle: bool,
+    ) -> io::Result<Started> {
+        let d = self.disk;
+        let state = self.paths.state();
+        d.mkdir_all(&state)?;
+        d.mkdir_all(&self.paths.upper())?;
+        let boot = d.boot_id()?;
+        let mut stale = Vec::new();
+        for p in markers(d, &self.paths)?.into_iter().filter(|_| settle) {
+            let theirs = d.read(&p)?.unwrap_or_default();
+            stale.push((p, theirs.trim_ascii() == boot.as_bytes()));
+        }
+        let mut out = Started::default();
+        if !stale.is_empty() {
+            let journal = Journal::parse(&d.read(&self.paths.journal())?.unwrap_or_default());
+            let pending = self.scan()?;
+            if stale.iter().any(|(_, same_boot)| !same_boot) {
+                // Files the lost session wrote may be empty or torn (V7).
+                out.power_loss = true;
+                for p in &pending {
+                    if p.meta.kind != Kind::Dir {
+                        d.remove(&self.paths.in_upper(&p.rel))?;
+                        out.lost.push(p.rel.clone());
+                    }
+                }
+                self.tidy()?;
+                d.sync(&self.paths.upper())?;
+                d.remove(&self.paths.journal())?;
+            } else if journal.confirmed {
+                self.drop_all(&pending)?;
+            } else {
+                let bases = |rel: &[u8]| journal.bases.get(rel).copied().unwrap_or(Base::Unknown);
+                out.reconciled = self.settle(client, &pending, &bases, false)?;
+            }
+        }
+        // Ours first, so a marker covers what is pending at every moment.
+        let mut id = [0u8; 8];
+        crate::staging::random(&mut id);
+        let marker = state.join(format!("session-{}", acola_proto::hex(&id)));
+        d.put(&marker, format!("{boot}\n").as_bytes())?;
+        self.marker = Some(marker);
+        for (p, _) in stale {
+            d.remove(&p)?;
+        }
+        if settle {
+            // Where agents before the shared host state kept output directories.
+            for old in ["output", "scratch"] {
+                d.remove_all(&self.paths.work.join(old))?;
+            }
+        }
+        if overlay {
+            // Leftovers of a power loss in the work directory are of no use (V1).
+            d.remove_all(&self.paths.ovl_work())?;
+            d.mkdir_all(&self.paths.ovl_work())?;
+        }
+        for dir in self.keep.dirs() {
+            let p = self.paths.in_upper(dir);
+            // The build removed the directory itself: a whiteout, or a file put in its place.
+            if d.meta(&p)?.is_some_and(|m| m.kind != Kind::Dir) {
+                d.remove(&p)?;
+            }
+            d.mkdir_all(&p)?;
+            // Hides local content under it from the build, as the bind mount does (V2).
+            if overlay {
+                d.set_opaque(&p, true)?;
+            }
+        }
+        d.sync(&state)?;
+        Ok(out)
+    }
+
+    /// After the build, with the overlay unmounted: base records for every pending entry, then
+    /// each one sent, dropped or set aside (V3, V4). `bases` gives what the client had when the
+    /// build changed a path.
+    pub fn copy_back(
+        &mut self,
+        client: &mut dyn Client,
+        bases: &dyn Fn(&[u8]) -> Base,
+    ) -> io::Result<Report> {
+        let pending = self.note_pending(bases)?;
+        self.settle(client, &pending, bases, true)
+    }
+
+    /// Base records for every pending entry, for the next session's reconcile (V4).
+    pub fn note_bases(&mut self, bases: &dyn Fn(&[u8]) -> Base) -> io::Result<()> {
+        self.note_pending(bases).map(drop)
+    }
+
+    fn note_pending(&mut self, bases: &dyn Fn(&[u8]) -> Base) -> io::Result<Vec<Pending>> {
+        let pending = self.scan()?;
+        let records: Vec<u8> = pending
+            .iter()
+            .filter(|p| p.meta.kind != Kind::Dir && !self.was_sent(p))
+            .flat_map(|p| base_record(&p.rel, bases(&p.rel)))
+            .collect();
+        if !records.is_empty() {
+            self.disk.append(&self.paths.journal(), &records)?;
+        }
+        Ok(pending)
+    }
+
+    /// The client applied every result durably (BYE): they leave the upper layer, host outputs
+    /// are synced, and the marker goes (V5, V7).
+    /// An entry that did not come back stays, with the journal and the marker, for the next
+    /// session's reconcile.
+    pub fn confirm(&mut self) -> io::Result<()> {
+        let d = self.disk;
+        let (done, left): (Vec<Pending>, Vec<Pending>) =
+            (self.scan()?.into_iter()).partition(|p| self.was_sent(p));
+        if !left.is_empty() {
+            self.drop_all(&done)?;
+            return d.sync(&self.paths.upper());
+        }
+        if !done.is_empty() {
+            d.append(&self.paths.journal(), &record(&[REC_CONFIRMED]))?;
+            self.drop_all(&done)?;
+        }
+        d.sync(&self.paths.upper())?;
+        d.remove(&self.paths.journal())?;
+        if let Some(marker) = self.marker.take() {
+            d.remove(&marker)?;
+            d.sync(&self.paths.state())?;
+        }
+        Ok(())
+    }
+
+    /// Whether this session sent `p` as it is now: a directory by its name, as removals in it
+    /// change its own attributes; other entries by what came back (a link's count can change).
+    fn was_sent(&self, p: &Pending) -> bool {
+        self.sent.get(&p.rel).is_some_and(|m| {
+            m.kind == p.meta.kind
+                && (m.kind == Kind::Dir
+                    || (m.mode, m.size, m.mtime) == (p.meta.mode, p.meta.size, p.meta.mtime))
+        })
+    }
+
+    fn drop_all(&self, pending: &[Pending]) -> io::Result<()> {
+        for p in pending {
+            if p.meta.kind != Kind::Dir {
+                self.disk.remove(&self.paths.in_upper(&p.rel))?;
+            }
+        }
+        self.tidy()
+    }
+
+    /// Each pending entry by V6's table, parents first. With `live`, an opaque directory removes
+    /// the local entries it hides; a reconcile has no bases for them and keeps them.
+    fn settle(
+        &mut self,
+        client: &mut dyn Client,
+        pending: &[Pending],
+        bases: &dyn Fn(&[u8]) -> Base,
+        live: bool,
+    ) -> io::Result<Report> {
+        let d = self.disk;
+        let mut r = Report::default();
+        // Hard links: the first name sent, by inode.
+        let mut first: HashMap<(u64, u64), Vec<u8>> = HashMap::new();
+        for p in pending {
+            let upper = self.paths.in_upper(&p.rel);
+            if self.was_sent(p) {
+                continue;
+            }
+            let res = match p.meta.kind {
+                Kind::Dir => {
+                    let only = (live && p.meta.opaque)
+                        .then(|| d.list(&upper))
+                        .transpose()?;
+                    client.dir(&p.rel, p.meta.mode, only.as_deref())
+                }
+                Kind::Other => {
+                    r.unsupported.push(p.rel.clone());
+                    d.remove(&upper)
+                }
+                Kind::File | Kind::Symlink | Kind::Whiteout => {
+                    let now = client.stat(&p.rel)?;
+                    let same = same_as_upper(now, &p.meta)
+                        && (p.meta.kind != Kind::Symlink
+                            || client.link_target(&p.rel)? == d.read_link(&upper)?);
+                    match verdict_of(bases(&p.rel), now, same) {
+                        Verdict::Drop => {
+                            r.dropped += 1;
+                            d.remove(&upper)
+                        }
+                        Verdict::Send => {
+                            let linked = (p.meta.kind == Kind::File && p.meta.nlink > 1)
+                                .then(|| first.get(&p.meta.id))
+                                .flatten();
+                            let sent = match linked {
+                                Some(f) => client.link(&p.rel, f),
+                                None => client.put(&p.rel, &upper, &p.meta),
+                            };
+                            if sent.is_ok() {
+                                r.sent += 1;
+                                if p.meta.kind == Kind::File {
+                                    first.entry(p.meta.id).or_insert_with(|| p.rel.clone());
+                                }
+                            }
+                            sent
+                        }
+                        Verdict::Conflict => {
+                            r.conflicts.push(p.rel.clone());
+                            self.set_aside(client, p)
+                        }
+                    }
+                }
+            };
+            match res {
+                Ok(()) => {
+                    self.sent.insert(p.rel.clone(), p.meta.clone());
+                }
+                Err(e) => r.failed.push((p.rel.clone(), e.to_string())),
+            }
+        }
+        Ok(r)
+    }
+
+    /// The build's file goes beside the client's as `<name>.acola-build-<hex>`; a deletion of a
+    /// changed file is dropped.
+    fn set_aside(&mut self, client: &mut dyn Client, p: &Pending) -> io::Result<()> {
+        let d = self.disk;
+        let upper = self.paths.in_upper(&p.rel);
+        if p.meta.kind == Kind::Whiteout {
+            return d.remove(&upper);
+        }
+        let mut r = [0u8; 6];
+        crate::staging::random(&mut r);
+        let aside = [
+            &p.rel[..],
+            b".acola-build-",
+            acola_proto::hex(&r).as_bytes(),
+        ]
+        .concat();
+        let moved = self.paths.in_upper(&aside);
+        d.rename(&upper, &moved)?;
+        d.append(&self.paths.journal(), &base_record(&aside, Base::Absent))?;
+        client.put(&aside, &moved, &p.meta)?;
+        self.sent.insert(aside, p.meta.clone());
+        Ok(())
+    }
+
+    /// The upper entries outside host outputs, parents before children. A whiteout never stays
+    /// as a host output, unless an output directory holds it.
+    fn scan(&self) -> io::Result<Vec<Pending>> {
+        let mut out = Vec::new();
+        self.scan_dir(b"", &mut out)?;
+        Ok(out)
+    }
+
+    fn scan_dir(&self, dir: &[u8], out: &mut Vec<Pending>) -> io::Result<()> {
+        let mut names = self.disk.list(&self.paths.in_upper(dir))?;
+        names.sort();
+        for name in names {
+            let rel = join(dir, &name);
+            let Some(meta) = self.disk.meta(&self.paths.in_upper(&rel))? else {
+                continue;
+            };
+            let kept = match meta.kind {
+                Kind::Whiteout => self.keep.in_kept_dir(&rel),
+                _ => self.keep.kept(&rel),
+            };
+            if kept {
+                continue;
+            }
+            let is_dir = meta.kind == Kind::Dir;
+            out.push(Pending {
+                rel: rel.clone(),
+                meta,
+            });
+            if is_dir {
+                self.scan_dir(&rel, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Directories outside host outputs: empty ones go, deepest first; the others lose their
+    /// opaque mark, so the local tree shows through again (V3).
+    fn tidy(&self) -> io::Result<()> {
+        self.tidy_dir(b"").map(drop)
+    }
+
+    /// Whether `dir` is empty afterwards.
+    fn tidy_dir(&self, dir: &[u8]) -> io::Result<bool> {
+        let mut empty = true;
+        for name in self.disk.list(&self.paths.in_upper(dir))? {
+            let rel = join(dir, &name);
+            let p = self.paths.in_upper(&rel);
+            let Some(meta) = self.disk.meta(&p)? else {
+                continue;
+            };
+            if meta.kind != Kind::Dir || self.keep.kept(&rel) {
+                empty = false;
+                continue;
+            }
+            if self.tidy_dir(&rel)? {
+                self.disk.remove(&p)?;
+            } else {
+                empty = false;
+                if meta.opaque {
+                    self.disk.set_opaque(&p, false)?;
+                }
+            }
+        }
+        Ok(empty)
+    }
+}
+
+/// The real disk.
+pub struct RealDisk;
+
+fn not_found_ok<T: Default>(r: io::Result<T>) -> io::Result<T> {
+    match r {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        r => r,
+    }
+}
+
+fn c_path(p: &Path) -> io::Result<std::ffi::CString> {
+    std::ffi::CString::new(p.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+}
+
+const OPAQUE: &std::ffi::CStr = c"user.overlay.opaque";
+
+fn is_opaque(p: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(c) = c_path(p) else { return false };
+        let mut v = [0u8; 4];
+        // SAFETY: valid C strings and a buffer of the length given.
+        let n =
+            unsafe { libc::lgetxattr(c.as_ptr(), OPAQUE.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
+        n == 1 && v[0] == b'y'
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (p, OPAQUE);
+        false
+    }
+}
+
+impl Disk for RealDisk {
+    fn boot_id(&self) -> io::Result<String> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+                .trim()
+                .to_owned())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok("unknown".into())
+    }
+
+    fn read(&self, p: &Path) -> io::Result<Option<Vec<u8>>> {
+        not_found_ok(std::fs::read(p).map(Some))
+    }
+
+    fn put(&self, p: &Path, data: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let mut r = [0u8; 6];
+        crate::staging::random(&mut r);
+        let tmp = p.with_extension(format!("tmp-{}", acola_proto::hex(&r)));
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, p)?;
+        sync_dir(p.parent().unwrap_or(Path::new(".")))
+    }
+
+    fn append(&self, p: &Path, data: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)?;
+        f.write_all(data)?;
+        f.sync_data()
+    }
+
+    fn remove(&self, p: &Path) -> io::Result<()> {
+        let r = match std::fs::symlink_metadata(p) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir(p),
+            Ok(_) => std::fs::remove_file(p),
+            Err(e) => Err(e),
+        };
+        not_found_ok(r)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn mkdir_all(&self, p: &Path) -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(p)
+    }
+
+    fn read_link(&self, p: &Path) -> io::Result<Vec<u8>> {
+        Ok(std::fs::read_link(p)?.into_os_string().into_vec())
+    }
+
+    fn remove_all(&self, p: &Path) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(m) = not_found_ok(std::fs::symlink_metadata(p).map(Some))? else {
+            return Ok(());
+        };
+        if !m.is_dir() {
+            return std::fs::remove_file(p);
+        }
+        // The overlay leaves `work/work` with mode 000.
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+        for e in std::fs::read_dir(p)? {
+            self.remove_all(&e?.path())?;
+        }
+        std::fs::remove_dir(p)
+    }
+
+    fn list(&self, dir: &Path) -> io::Result<Vec<Vec<u8>>> {
+        not_found_ok(std::fs::read_dir(dir).and_then(|r| {
+            r.map(|e| e.map(|e| e.file_name().as_bytes().to_vec()))
+                .collect()
+        }))
+    }
+
+    fn meta(&self, p: &Path) -> io::Result<Option<Meta>> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let Some(m) = not_found_ok(std::fs::symlink_metadata(p).map(Some))? else {
+            return Ok(None);
+        };
+        let t = m.file_type();
+        let kind = if t.is_file() {
+            Kind::File
+        } else if t.is_dir() {
+            Kind::Dir
+        } else if t.is_symlink() {
+            Kind::Symlink
+        } else if t.is_char_device() && m.rdev() == 0 {
+            Kind::Whiteout
+        } else {
+            Kind::Other
+        };
+        Ok(Some(Meta {
+            kind,
+            mode: m.mode() & 0o7777,
+            size: m.size(),
+            mtime: m.mtime() * 1_000_000_000 + m.mtime_nsec(),
+            id: (m.dev(), m.ino()),
+            nlink: m.nlink(),
+            opaque: kind == Kind::Dir && is_opaque(p),
+        }))
+    }
+
+    fn set_opaque(&self, dir: &Path, on: bool) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let c = c_path(dir)?;
+            // SAFETY: valid C strings and a buffer of the length given.
+            let r = unsafe {
+                if on {
+                    libc::lsetxattr(c.as_ptr(), OPAQUE.as_ptr(), b"y".as_ptr().cast(), 1, 0)
+                } else {
+                    libc::lremovexattr(c.as_ptr(), OPAQUE.as_ptr())
+                }
+            };
+            if r != 0 {
+                let e = io::Error::last_os_error();
+                if on || e.raw_os_error() != Some(libc::ENODATA) {
+                    return Err(e);
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (dir, on);
+            Ok(())
+        }
+    }
+
+    fn sync(&self, p: &Path) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open(p)?;
+        #[cfg(target_os = "linux")]
+        // SAFETY: a valid descriptor.
+        let r = unsafe { libc::syncfs(f.as_raw_fd()) };
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: a valid descriptor.
+        let r = unsafe { libc::fsync(f.as_raw_fd()) };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Takes the tree's overlay lock (V8): exclusively, then shared for a plain session once its
+/// start is done. Says once on `waiting` when another session holds it.
+/// A plain session (`!overlay`) joins plain sessions that run without waiting: shared, and
+/// false, as their start settled the state already.
+pub fn lock_tree(
+    paths: &Paths,
+    overlay: bool,
+    waiting: impl FnOnce(),
+) -> io::Result<(std::fs::File, bool)> {
+    use std::fs::TryLockError::{Error, WouldBlock};
+    RealDisk.mkdir_all(&paths.state())?;
+    let f = crate::workdir::open_lock(&paths.state())?;
+    match f.try_lock() {
+        Ok(()) => return Ok((f, true)),
+        Err(WouldBlock) => {}
+        Err(Error(e)) => return Err(e),
+    }
+    if !overlay {
+        match f.try_lock_shared() {
+            Ok(()) => return Ok((f, false)),
+            Err(WouldBlock) => {}
+            Err(Error(e)) => return Err(e),
+        }
+    }
+    waiting();
+    f.lock()?;
+    Ok((f, true))
+}
+
+/// Removes the upper layer, the journal and any stale marker; the caller holds the tree's
+/// lock. False if there was nothing to remove.
+pub fn drop_outputs(disk: &dyn Disk, paths: &Paths) -> io::Result<bool> {
+    let mut any = false;
+    for p in [paths.upper(), paths.journal()] {
+        if disk.meta(&p)?.is_some() {
+            disk.remove_all(&p)?;
+            any = true;
+        }
+    }
+    for p in markers(disk, paths)? {
+        disk.remove(&p)?;
+    }
+    disk.mkdir_all(&paths.upper())?;
+    disk.sync(&paths.state())?;
+    Ok(any)
+}
+
+/// The session markers in the state directory.
+fn markers(disk: &dyn Disk, paths: &Paths) -> io::Result<Vec<PathBuf>> {
+    let state = paths.state();
+    Ok(disk
+        .list(&state)?
+        .into_iter()
+        .filter(|n| n.starts_with(b"session-"))
+        .map(|n| state.join(OsStr::from_bytes(&n)))
+        .collect())
+}

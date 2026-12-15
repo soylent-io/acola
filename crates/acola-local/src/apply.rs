@@ -338,6 +338,10 @@ pub struct Applier {
     stopped: Arc<AtomicBool>,
     /// Setuid and setgid in the build's modes are applied (`--keep-setid`).
     keep_setid: bool,
+    /// Durable applies (overlay-mode V5): each file synced before its rename, its directory
+    /// recorded in the log before a temporary file is made there (the set: those noted), the
+    /// volume flushed at the end.
+    durable: Option<std::sync::Mutex<(crate::templog::TempLog, HashSet<NodeRef>)>>,
     /// Directories given a mode without the owner's read, write or search permission: they keep
     /// all three until [`Applier::finish`], so files still on the way can be placed in them. The mode and
     /// the operation that set it.
@@ -375,6 +379,7 @@ impl Applier {
             hashed: Vec::new(),
             stopped: Arc::default(),
             keep_setid: false,
+            durable: None,
             held_modes: HashMap::new(),
             #[cfg(test)]
             on_hash: None,
@@ -390,6 +395,21 @@ impl Applier {
     pub fn keep_setid(mut self, keep: bool) -> Applier {
         self.keep_setid = keep;
         self
+    }
+
+    /// Makes applies durable when given a log, recording temporary files' directories in it.
+    #[must_use]
+    pub fn durable(mut self, log: Option<crate::templog::TempLog>) -> Applier {
+        self.durable = log.map(|l| std::sync::Mutex::new((l, HashSet::new())));
+        self
+    }
+
+    /// Syncs `f` before it is renamed into place, when applies are durable.
+    fn sync(&self, f: &File) -> io::Result<()> {
+        match self.durable {
+            Some(_) => platform::sync_file(f.as_fd()),
+            None => Ok(()),
+        }
     }
 
     /// The permission bits of `mode` to set on an object of `kind`: without
@@ -536,6 +556,15 @@ impl Applier {
         // Removing a temporary file needs its directory's write permission.
         self.discard_all();
         self.release_modes();
+        if self.durable.is_some()
+            && let Err(e) = platform::sync_volume(self.tree.root_fd())
+        {
+            self.failures.push(Failure {
+                seq: 0,
+                errno: platform::linux_errno(&e),
+                detail: format!("syncing the results to disk: {e}"),
+            });
+        }
         &self.failures
     }
 
@@ -652,6 +681,14 @@ impl Applier {
     /// A temporary file in directory `parent`.
     fn temp(&self, parent: NodeRef, content: u64) -> io::Result<Upload> {
         let dir = self.tree.dir_fd(parent)?;
+        if let Some(log) = &self.durable {
+            let mut g = log.lock().unwrap_or_else(|e| e.into_inner());
+            let (log, noted) = &mut *g;
+            if !noted.contains(&parent) {
+                log.note(&self.tree.path_bytes(parent)?)?;
+                noted.insert(parent);
+            }
+        }
         loop {
             let name = temp_name(content)?;
             match platform::create_excl_at(dir.as_fd(), &name, 0o600) {
@@ -1547,6 +1584,7 @@ impl Applier {
             drop(f.set_permissions(Permissions::from_mode(back)));
         })?;
         set_attrs(&f, p.truncate, Some(mode), p.atime, p.mtime)
+            .and_then(|()| self.sync(&f))
             .inspect_err(|_| drop(f.set_permissions(Permissions::from_mode(mode))))
             .at(path)?;
         platform::fstat(f.as_fd()).at(path)
@@ -1591,6 +1629,7 @@ impl Applier {
         let f = &up.file;
         let mode = p.mode.map(|m| self.allowed(m, Kind::File));
         set_attrs(f, p.truncate, mode, p.atime, p.mtime).at(path)?;
+        self.sync(f).at(path)?;
         let dir = self.dir(parent)?;
         let replaces = p.replaced.contains(&(parent, name.into()));
         if replaces && self.changed_at(dir.as_fd(), name) {

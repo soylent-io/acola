@@ -60,8 +60,7 @@ pub struct Params {
     pub keep_setid: bool,
     /// Threads of the breadth walk (D12, source 5); 0 turns it off.
     pub breadth: usize,
-    /// In-tree output directories, relative to the tree root: the walk skips them, and
-    /// `pull_files` names files in them.
+    /// In-tree output directories, relative to the tree root: the walk skips them.
     pub output_dirs: Vec<PathBuf>,
     /// The files whose contents the walk pushes (D12, source 6).
     pub push_files: Option<breadth::Matcher>,
@@ -82,6 +81,21 @@ pub struct Params {
     pub same_path_explicit: bool,
     /// Reaches the agent's lane socket; none: no extra lanes.
     pub dial: Option<MakeDial>,
+    /// What `.acola` keeps on the host and whether it asks for the overlay mode
+    /// (change overlay-mode V1, V2).
+    pub outputs: Outputs,
+    /// Durable applies, with their temporary files' directories recorded here (overlay-mode V5).
+    pub temp_log: Option<acola_local::templog::TempLog>,
+}
+
+/// `.acola`'s overlay setting and what stays on the build host, for RUN.
+#[derive(Debug, Default, Clone)]
+pub struct Outputs {
+    pub overlay: bool,
+    /// In-tree output directories, resolved, relative to the tree root.
+    pub dirs: Vec<PathBuf>,
+    /// File globs with `**`.
+    pub globs: Vec<String>,
 }
 
 fn pull_kind(k: acola_tools::Kind) -> PullKind {
@@ -495,7 +509,7 @@ pub fn run(
 }
 
 fn run_with(
-    p: Params,
+    mut p: Params,
     reader: impl Read + Send + 'static,
     writer: impl Write + Send + 'static,
     stdout: Box<dyn Write + Send>,
@@ -578,11 +592,11 @@ fn run_with(
     let new_pool = Pool::new(p.tree.clone(), served.clone(), threads)?;
     let waiting = new_pool.waiting();
     *lock(&pool) = Some(new_pool);
-    let (s, o, applier) = (
-        shared.clone(),
-        out.clone(),
-        Applier::new(p.tree.clone()).keep_setid(p.keep_setid),
-    );
+    let durable = p.temp_log.is_some();
+    let applier = Applier::new(p.tree.clone())
+        .keep_setid(p.keep_setid)
+        .durable(p.temp_log.take());
+    let (s, o) = (shared.clone(), out.clone());
     let stop_applying = applier.stopper();
     // Ends when the queue is closed and applied; `applied` disconnects then.
     let (done, applied) = channel::<()>();
@@ -620,11 +634,6 @@ fn run_with(
             value: v.as_bytes(),
         })
         .collect();
-    let outputs = p
-        .output_dirs
-        .iter()
-        .map(|d| d.as_os_str().as_bytes())
-        .collect();
     let pull_text: Vec<(String, PullKind)> = (p.pull_files.iter())
         .map(|f| (f.text(), pull_kind(f.kind)))
         .collect();
@@ -637,7 +646,17 @@ fn run_with(
         log_waits: p.log_waits.then_some(true),
         same_path: p.same_path.as_ref().map(|s| s.as_os_str().as_bytes()),
         same_path_explicit: p.same_path_explicit.then_some(true),
-        outputs: Some(outputs),
+        // Always sent: it tells the agent this client sends its outputs.
+        overlay: Some(p.outputs.overlay),
+        outputs: (!p.outputs.dirs.is_empty()).then(|| {
+            p.outputs
+                .dirs
+                .iter()
+                .map(|d| d.as_os_str().as_bytes())
+                .collect()
+        }),
+        output_globs: (!p.outputs.globs.is_empty())
+            .then(|| p.outputs.globs.iter().map(|g| g.as_bytes()).collect()),
         pull_files: (!pull_text.is_empty()).then(|| {
             (pull_text.iter())
                 .map(|(t, kind)| PullFile {
@@ -768,7 +787,11 @@ fn run_with(
         if let Some(a) = &mut applier {
             let _ = a.report().send(&out);
         }
-        out.send(&LocalMsg::Bye(Bye {}));
+        // BYE confirms that every result is on disk here (overlay-mode V5): after a failure
+        // the agent keeps them for the next session's reconcile.
+        if !(durable && !failures.is_empty()) {
+            out.send(&LocalMsg::Bye(Bye {}));
+        }
     }
     h.close();
     // Ends when the agent closes its side after BYE, or the connection goes; a signal now gives
@@ -1236,6 +1259,8 @@ mod tests {
             same_path: None,
             same_path_explicit: false,
             dial: None,
+            outputs: Outputs::default(),
+            temp_log: None,
         }
     }
 

@@ -9,6 +9,8 @@
 //! presets = ["cargo"]                 # replaces detection
 //! output_dirs = ["out", { dir = "obj", var = "OBJDIR" }]
 //! pull_files = ["out/*.bin", { pattern = "out/bin/*", kind = "executable" }, "!out/tmp"]
+//! outputs = ["target", "**/*.o"]     # output_dirs, plus file globs with `**` (overlay-mode V2)
+//! overlay = true                      # the build on an overlay where the host allows it
 //! push = [{ from = "kernel.config", to = "linux/.config" }]
 //! vars = { CFLAGS = "-O2" }
 //! breadth = false                     # no listings pushed ahead (native-protocol D12)
@@ -56,6 +58,12 @@ pub struct Config {
     /// Added to the presets' output directories.
     #[serde(default)]
     pub output_dirs: Vec<OutputDir>,
+    /// Added to `output_dirs`, whose entries it takes; an entry with `**` is a file glob
+    /// (change overlay-mode V2).
+    #[serde(default)]
+    pub outputs: Vec<OutputDir>,
+    /// `true`: the build runs on an overlay where the build host allows it (overlay-mode V1).
+    pub overlay: Option<bool>,
     /// Files of output directories that come back, relative to the tree root; they apply to
     /// every output directory, the presets' too (change pull-files P2).
     #[serde(default)]
@@ -227,7 +235,7 @@ impl Config {
     /// The tree's own rules: added to the presets'.
     pub fn rules(&self) -> Rules {
         Rules {
-            output_dirs: self.output_dirs.clone(),
+            output_dirs: self.all_output_dirs().cloned().collect(),
             pull_files: self.pull_files.clone(),
             vars: user_vars(&self.vars).collect(),
             ..Rules::default()
@@ -248,7 +256,8 @@ impl Config {
         for name in self.vars.keys().chain(override_vars) {
             var_name(name)?;
         }
-        check_rules(&self.output_dirs, &self.pull_files)?;
+        let own: Vec<OutputDir> = self.all_output_dirs().cloned().collect();
+        check_rules(&own, &self.pull_files)?;
         for t in &self.push {
             relative("from", &t.from)?;
             if !t.to.is_empty() {
@@ -263,6 +272,11 @@ impl Config {
             )?;
         }
         Ok(())
+    }
+
+    /// `output_dirs` and `outputs` together.
+    pub fn all_output_dirs(&self) -> impl Iterator<Item = &OutputDir> {
+        self.output_dirs.iter().chain(&self.outputs)
     }
 
     /// The matcher of `push_files`; None when it is empty.
@@ -291,6 +305,10 @@ impl Config {
 fn check_rules(output_dirs: &[OutputDir], pulls: &[Pull]) -> Result<(), Error> {
     for s in output_dirs {
         match s {
+            OutputDir::InTree(p) if is_file_glob(p) => {
+                relative("outputs", p)?;
+                crate::plan::glob_set([p.as_str()])?;
+            }
             OutputDir::InTree(p) => {
                 relative("output_dirs", p)?;
                 let parent = Path::new(p)
@@ -329,6 +347,12 @@ fn entry(text: &str) -> (&str, bool) {
         Some(p) => (p, true),
         None => (text, false),
     }
+}
+
+/// Whether an in-tree output entry is a file glob: it has `**`, so it matches files and
+/// directories at any depth instead of naming directories (overlay-mode V2).
+pub fn is_file_glob(p: &str) -> bool {
+    p.contains("**")
 }
 
 /// A name that can be set in an environment.

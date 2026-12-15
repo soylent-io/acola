@@ -155,6 +155,28 @@ pub fn case_sensitive(dir: BorrowedFd) -> bool {
     unsafe { libc::fpathconf(dir.as_raw_fd(), libc::_PC_CASE_SENSITIVE) != 0 }
 }
 
+/// Orders a file's content before later writes to the disk (`F_BARRIERFSYNC`): `fsync` does
+/// not reach the disk on macOS (overlay-mode V5).
+pub fn sync_file(fd: BorrowedFd) -> io::Result<()> {
+    // SAFETY: valid fd; the call takes no pointer.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0 {
+        return Ok(());
+    }
+    // Not every file system has it.
+    // SAFETY: as above.
+    cvt(unsafe { libc::fsync(fd.as_raw_fd()) }).map(drop)
+}
+
+/// Flushes the volume holding `fd` to the disk (`F_FULLFSYNC`), before results are confirmed.
+pub fn sync_volume(fd: BorrowedFd) -> io::Result<()> {
+    // SAFETY: valid fd; the call takes no pointer.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_FULLFSYNC) } == 0 {
+        return Ok(());
+    }
+    // SAFETY: as above.
+    cvt(unsafe { libc::fsync(fd.as_raw_fd()) }).map(drop)
+}
+
 /// The client's data directory: `~/Library/Application Support/acola`.
 pub fn data_dir(home: PathBuf) -> PathBuf {
     home.join("Library/Application Support/acola")

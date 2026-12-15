@@ -1179,3 +1179,33 @@ fn usage_examples_parse() {
         Plan::load(dir.path(), None).unwrap_or_else(|e| panic!("{b}: {e}"));
     }
 }
+
+/// `outputs` adds to `output_dirs`, and its entries with `**` are file globs (overlay-mode V2).
+#[test]
+fn outputs_take_directories_and_file_globs() {
+    let t = tree(&["Makefile", "build-x/", "obj/"]);
+    let p = plan_with(
+        &t,
+        "overlay = true\noutput_dirs = [\"obj\"]\noutputs = [\"build-*\", \"**/*.o\", \"**/.deps\", \"obj\"]\n",
+    );
+    assert_eq!(p.output_dirs, paths(&["build-x", "obj"]));
+    assert_eq!(p.output_globs, ["**/*.o", "**/.deps"]);
+    let c = Config::parse("outputs = [\"target\"]").unwrap();
+    assert_eq!(c.overlay, None);
+    assert_eq!(c.all_output_dirs().count(), 1);
+    // The alias alone gives the same plan.
+    let a = plan_with(&tree(&[]), "output_dirs = [\"target\"]");
+    let b = plan_with(&tree(&[]), "outputs = [\"target\"]");
+    assert_eq!(a.output_dirs, b.output_dirs);
+    assert!(a.output_globs.is_empty());
+    // A glob above the last component without `**` stays an error, as do paths out of the tree.
+    for bad in [
+        "outputs = [\"a*/b\"]",
+        "outputs = [\"../**/*.o\"]",
+        "outputs = [\"/**/x\"]",
+        "outputs = [\"**/[\"]",
+        "overlay = 1",
+    ] {
+        assert!(Config::parse(bad).is_err(), "{bad}");
+    }
+}

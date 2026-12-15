@@ -325,6 +325,9 @@ struct Node {
     /// The next chunk a sequential reader asks for, and the readahead window in chunks.
     ra_next: u64,
     ra_window: u64,
+    /// The client's version as first learned, before any later change: the base of a
+    /// copy-back (overlay-mode V4). None for an object the build made.
+    first: Option<crate::overlay::Seen>,
 }
 
 impl Node {
@@ -946,6 +949,29 @@ impl Fs {
         self.lock().path_of(node)
     }
 
+    /// What the client had at `rel` (`/`-separated, below the root) when this session first
+    /// learned of it, from the listings it holds: absent where a complete listing lacks the
+    /// name, unknown where no listing tells (overlay-mode V4).
+    pub fn base_of(&self, rel: &[u8]) -> crate::overlay::Base {
+        use crate::overlay::Base;
+        let s = self.lock();
+        let mut ino = ROOT;
+        for name in rel.split(|&b| b == b'/') {
+            let Some(l) = s.nodes.get(&ino).and_then(|n| n.listing.as_ref()) else {
+                return Base::Unknown;
+            };
+            match l.entries.get(name) {
+                Some(&child) => ino = child,
+                None if l.is_complete() => return Base::Absent,
+                None => return Base::Unknown,
+            }
+        }
+        match s.nodes.get(&ino).and_then(|n| n.first) {
+            Some(seen) => Base::Present(seen),
+            None => Base::Absent,
+        }
+    }
+
     /// Files whose last close is `UPLOAD_DELAY` old, or all written files with `all`, frozen
     /// for their CLOSE_WRITE.
     pub fn take_due(&self, all: bool) -> Vec<Due> {
@@ -1138,6 +1164,7 @@ impl State {
             lookups: 0,
             ra_next: 0,
             ra_window: 1,
+            first: None,
         }
     }
 
@@ -1167,6 +1194,11 @@ impl State {
         (n.size, n.mtime, n.ctime, n.version) = (a.size, a.mtime, a.ctime, a.ctime as u64);
         n.nlink = a.nlink;
         n.target = a.target.into();
+        n.first = Some(crate::overlay::Seen {
+            kind: a.kind,
+            size: a.size,
+            mtime: a.mtime,
+        });
         self.nodes.insert(ino, n);
         self.by_ref.insert(r, ino);
         ino
@@ -2780,7 +2812,7 @@ impl State {
     }
 }
 
-fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
         match file.read_at(&mut buf[n..], offset + n as u64) {

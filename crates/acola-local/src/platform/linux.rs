@@ -153,6 +153,19 @@ pub fn case_sensitive(_dir: BorrowedFd) -> bool {
     true
 }
 
+/// Writes a file's content to the disk (overlay-mode V5).
+pub fn sync_file(fd: BorrowedFd) -> io::Result<()> {
+    // SAFETY: valid fd.
+    cvt(unsafe { libc::fdatasync(fd.as_raw_fd()) }).map(drop)
+}
+
+/// Writes the file system holding `fd` to the disk, names included, before results are
+/// confirmed.
+pub fn sync_volume(fd: BorrowedFd) -> io::Result<()> {
+    // SAFETY: valid fd.
+    cvt(unsafe { libc::syncfs(fd.as_raw_fd()) }).map(drop)
+}
+
 /// The client's data directory: `$XDG_DATA_HOME/acola`, or `~/.local/share/acola`.
 pub fn data_dir(home: PathBuf) -> PathBuf {
     match std::env::var_os("XDG_DATA_HOME").filter(|d| std::path::Path::new(d).is_absolute()) {
