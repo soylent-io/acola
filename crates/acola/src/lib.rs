@@ -453,7 +453,7 @@ fn run_build(
     let same_path_set = tree_config.same_path.or(host_config.same_path);
     let same_path = same_path_set
         .unwrap_or(true)
-        .then(|| std::fs::canonicalize(&root))
+        .then(|| client_path(&root))
         .transpose()?;
     // The agent reports an invalid `push_files`; here it only means none. The hints leave out
     // what it names even with the walk off.
@@ -798,6 +798,12 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
     lines
 }
 
+/// The path the build sees the tree root at (change same-path P2): its canonical path, as
+/// `getcwd` gives it, with the spelling stored on disk on a case-insensitive volume.
+fn client_path(root: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(root)
+}
+
 /// What the build got for the client's path (change same-path), as the agent's `same_path`
 /// statistic says; none from an agent before it.
 fn same_path_got(stats: &[(String, u64)]) -> Option<&str> {
@@ -1126,11 +1132,45 @@ pub fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, Instant, agent_candidates, breadth_threads, drop_reasons, exit_or_kill,
-        fuse_line, fuse_queues, fuse_requests_line, install_command, store_size,
+        Duration, Instant, agent_candidates, breadth_threads, client_path, drop_reasons,
+        exit_or_kill, fuse_line, fuse_queues, fuse_requests_line, install_command, store_size,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    /// The client path is the one `getcwd` gives for each spelling of the root, on a
+    /// case-insensitive volume and on a case-sensitive one (`TMPDIR` on each).
+    #[test]
+    fn the_client_path_is_the_spelling_on_disk() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("Proj");
+        std::fs::create_dir_all(real.join("Sub")).unwrap();
+        std::os::unix::fs::symlink(&real, t.path().join("link")).unwrap();
+        let canon = client_path(&real).unwrap();
+        assert!(canon.ends_with("Proj") && canon.is_absolute());
+        let getcwd = |dir: &Path| {
+            let out = Command::new("/bin/pwd")
+                .arg("-P")
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            PathBuf::from(String::from_utf8(out.stdout).unwrap().trim_end())
+        };
+        assert_eq!(getcwd(&real), canon);
+        let link = t.path().join("link");
+        assert_eq!(
+            (client_path(&link).unwrap(), getcwd(&link)),
+            (canon.clone(), canon.clone())
+        );
+        let other = t.path().join("pROJ");
+        if other.exists() {
+            // Case-insensitive: the spelling on disk, not the one typed.
+            assert_eq!(client_path(&other).unwrap(), canon);
+            assert_eq!(getcwd(&other), canon);
+        } else {
+            assert!(client_path(&other).is_err());
+        }
+    }
 
     #[test]
     fn drop_reasons_name_each_nonzero_count() {

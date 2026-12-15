@@ -77,8 +77,11 @@
 
 - The client's path is the canonical path of the tree root (D24's rule): `realpath` of the
   root, as `getcwd` on the client reports it. On macOS `/tmp/x` is `/private/tmp/x`, and on a
-  case-insensitive volume the spelling is the one stored on disk, not the one typed
-  [?] task 1.3.
+    case-insensitive volume the spelling is the one stored on disk, not the one typed
+  [v] 2026-12-15, on an older Intel Mac (macOS 26, APFS): `realpath`, and so Rust's
+  `fs::canonicalize`, equals `getcwd` and the shell's `pwd -P` for the root typed in another
+  case, under `/tmp` and `/TMP`, and through a symlinked parent: `/private/tmp/...` with the
+  stored spelling each time.
 - The build runs in the same subdirectory below the root as today, at
   `<client path>/<subdirectory>`, with `PWD` set to it.
 - A Windows path (`C:\...`) has no form a Linux build could write that is valid on Windows, so
