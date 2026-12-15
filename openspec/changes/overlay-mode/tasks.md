@@ -14,7 +14,7 @@ many-core Linux build host over a LAN link. Everything else is unit tests with f
 
 ## 2. Settings
 
-- [ ] 2.1 `overlay` and `host_outputs` in `.acola` (V2): file globs with `**`, `output_dirs` as an alias adding up with it, presets filling it, the warning for file globs in staging mode; verify with acola-tools unit tests (parsing, matching paths against globs and directory entries, alias and preset merging)
+- [ ] 2.1 `overlay` and `outputs` in `.acola` (V2): file globs with `**`, `output_dirs` as an alias adding up with it, presets filling it, the warning for file globs in staging mode; verify with acola-tools unit tests (parsing, matching paths against globs and directory entries, alias and preset merging)
 - [ ] 2.2 Compatibility (V11): a new client with an older agent and an older client with a new agent, with the settings present; verify that neither builds with globs taken as directories and that the mode is off with a notice, with acola-proto compatibility tests and one run against an older agent on a Linux build host
 
 ## 3. Build host
@@ -44,7 +44,7 @@ many-core Linux build host over a LAN link. Everything else is unit tests with f
 
 - [ ] 6.1 The smoke suite with `overlay = true` against a Linux build host that allows the mode, and against one that does not; verify the same results as without it (0 failed)
 - [ ] 6.2 Measurement, native-protocol task 9.5: over a LAN link to a many-core Linux build host, the Rust workspace (cold, then warm) with `target` as a host output, and an in-tree build (Linux `defconfig`) with `**/*.o` and the kernel's generated dot files as host outputs, each with staging and with the mode (counter: wall time, bytes back to the client, the results line, FUSE requests; failures); record in native-protocol D23 and decide whether presets turn the mode on where it is faster with no failures
-- [ ] 6.3 Docs: the mode, `host_outputs`, reconcile messages and `--drop-outputs` in `docs/usage.md`; D13, D23 and D24 updated to point here; verify the examples run as written against a Linux build host
+- [ ] 6.3 Docs: the mode, `outputs`, reconcile messages and `--drop-outputs` in `docs/usage.md`; D13, D23 and D24 updated to point here; verify the examples run as written against a Linux build host
 
 ## 7. Later environments (blocks nothing)
 

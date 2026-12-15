@@ -59,7 +59,7 @@
 
 ### V2. Host outputs by pattern
 
-- `host_outputs` lists what stays on the host: directories (as `output_dirs` today, with its
+- `outputs` lists what stays on the host: directories (as `output_dirs` today, with its
   forms: paths, globs in the last component, `{ marker, dir }`) and file globs with `**`
   (`"**/*.o"`, `"**/.deps"`, matched against the path from the tree root). `output_dirs` stays
   an alias; both may be given, and their entries add up. Presets fill it as they fill
@@ -118,7 +118,7 @@
   the local version after the apply, as D25 does): a file rewritten after it came back is
   compared with what the client has now.
 - An upper entry without a record (the agent died before writing it, or a pattern removed from
-  `host_outputs` releases files that were kept) has an unknown base.
+  `outputs` releases files that were kept) has an unknown base.
 
 ### V5. Phases
 

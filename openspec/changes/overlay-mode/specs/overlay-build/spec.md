@@ -17,18 +17,18 @@ setting and say so once.
   why the mode is off
 
 ### Requirement: Host outputs by pattern
-`host_outputs` in `.acola` SHALL list directories and file globs whose files stay on the build
+`outputs` in `.acola` SHALL list directories and file globs whose files stay on the build
 host between builds; `output_dirs` SHALL remain an alias. In the overlay mode matching files
 SHALL stay on the host without bind mounts, and only what `returns` names SHALL come back.
 
 #### Scenario: Objects next to sources
-- **WHEN** an in-tree make build with `host_outputs = ["**/*.o"]` runs twice in the overlay
+- **WHEN** an in-tree make build with `outputs = ["**/*.o"]` runs twice in the overlay
   mode with no local change
 - **THEN** no `.o` file appears in the local tree, and the second build compiles nothing
 
 #### Scenario: Alias
 - **WHEN** `.acola` lists `output_dirs = ["target"]` only
-- **THEN** `target` stays on the host as with `host_outputs = ["target"]`
+- **THEN** `target` stays on the host as with `outputs = ["target"]`
 
 ### Requirement: Results leave the host
 In the overlay mode every file, directory and deletion the build makes outside host outputs

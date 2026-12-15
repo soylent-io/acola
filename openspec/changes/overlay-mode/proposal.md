@@ -19,7 +19,7 @@ ones, and a local edit must never stay hidden behind the host's copy.
   an overlay with acola's FUSE mount, read-only, as its lower layer and the upper layer on the
   host's disk under `~/.acola/work/<tree id>/`. Elsewhere today's FUSE and staging, with a
   notice.
-- `host_outputs` in `.acola` generalizes `output_dirs` (kept as an alias): directories and file
+- `outputs` in `.acola` generalizes `output_dirs` (kept as an alias): directories and file
   globs (`["target", "**/*.o", "**/.deps"]`) that stay on the host. In the overlay mode they
   need no bind mounts; matching files stay in the upper layer for incremental builds.
 - Everything else the build writes, deletions included (whiteouts, opaque directories), comes
@@ -53,7 +53,7 @@ content at rest change only in the overlay mode; the new capability says how.
 
 ## Impact
 
-- Code: `acola-tools` (`.acola`: `overlay`, `host_outputs`), `acola-remote` (mount stack,
+- Code: `acola-tools` (`.acola`: `overlay`, `outputs`), `acola-remote` (mount stack,
   upper-layer watcher, journal, reconcile), `acola-local` (durable apply, temp-file journal,
   reconcile checks), `acola` (reporting, the cleanup offer).
 - Protocol: messages for the pending list and its verdicts before the build, and a durable
