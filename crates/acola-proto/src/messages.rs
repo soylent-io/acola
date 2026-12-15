@@ -230,6 +230,8 @@ protocol! {
             /// Readers of `/dev/fuse`, from the host's `fuse_queues` setting; 0: one per online
             /// CPU; absent: the agent's default (fuse-dispatch F2).
             4 => fuse_queues: u32,
+            /// Extra lanes the client wants (D4); absent: none.
+            5 => lanes: u32,
         }
         /// First frame on a direct socket (D17).
         Connect {
@@ -343,11 +345,14 @@ protocol! {
             cache: Option<JournalToken>,
             /// Free bytes in staging.
             staging_free: u64,
-            /// Direct sockets only: the token further lanes present (D17).
+            /// The token further lanes present in CONNECT (D4, D17): on a direct socket, and
+            /// over ssh when the client asked for lanes and the agent opened a lane socket.
             lane_token: Option<Secret<32>>;
             /// Local → remote message codes the agent decodes (`hello::Codes`); absent: protocol
             /// 1's. Tag 1 is kept for capabilities past 64 bits.
             2 => decodes: [u8; 32],
+            /// Over ssh: the path of the agent's lane socket (D4); absent: no extra lanes.
+            3 => lane_socket: &'a [u8],
         }
         /// `tcp-plain` only: the listener's nonce and signature (D17).
         RemoteAuth {

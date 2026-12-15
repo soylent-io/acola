@@ -12,6 +12,7 @@ pub mod cipher;
 pub mod codec;
 pub mod io;
 pub mod lane;
+pub mod lanes;
 pub mod pace;
 pub mod sched;
 pub mod settings;

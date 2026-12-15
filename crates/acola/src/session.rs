@@ -12,8 +12,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use acola_link::io::{Handle, Link};
+use acola_link::io::Link;
 use acola_link::lane::Config;
+use acola_link::lanes::Router;
 use acola_link::{Error, Job, Result, codec};
 use acola_local::{Applier, Breadth, Failure, Op, Pool, Request, Transport, TreeEntry};
 use acola_local::{Tree, breadth, push_path, root_attr};
@@ -24,6 +25,7 @@ use acola_proto::{
     Signal, Stream, Wait,
 };
 
+use crate::lanes::{Extra, MakeDial, Report};
 use crate::queue::Bounded;
 
 /// The scheduler key that keeps pushed listings in order.
@@ -69,6 +71,10 @@ pub struct Params {
     pub store_size: Option<u64>,
     /// Readers of `/dev/fuse`, from the host's `fuse_queues` setting; none: the agent's default.
     pub fuse_queues: Option<u32>,
+    /// Lanes of the session, lane 0 included (D4); 1 runs on lane 0 alone.
+    pub lanes: u32,
+    /// Reaches the agent's lane socket; none: no extra lanes.
+    pub dial: Option<MakeDial>,
 }
 
 /// How the build ended.
@@ -105,6 +111,8 @@ pub struct Outcome {
     pub waits: Option<Vec<Wait>>,
     /// From RUN to EXIT, or to the end of the session without one.
     pub elapsed: Duration,
+    /// The extra lanes, when the session asked for them.
+    pub lanes: Option<Report>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,7 +180,8 @@ impl Trace {
 /// The link as the tree server's and applier's transport.
 #[derive(Clone)]
 struct Out {
-    h: Handle,
+    /// Lane 0, and the extra lanes for pushed contents.
+    lanes: Router,
     trace: Option<Arc<Trace>>,
     counts: Arc<Counts>,
     room: Arc<Room>,
@@ -215,12 +224,13 @@ impl Out {
         if let Some(t) = &self.trace {
             t.note(">", msg);
         }
-        self.counts.sent[msg.priority() as usize].fetch_add(1, Ordering::Relaxed);
-        self.h.send(job_for(msg));
+        let class = msg.priority();
+        self.counts.sent[class as usize].fetch_add(1, Ordering::Relaxed);
+        self.lanes.lane(class).send(job_for(msg));
     }
 
     fn ending(&self) -> bool {
-        self.h.stopped() || self.room.closing.load(Ordering::SeqCst)
+        self.lanes.zero.stopped() || self.room.closing.load(Ordering::SeqCst)
     }
 }
 
@@ -257,7 +267,8 @@ impl Transport for Out {
                 break Err(session_ending());
             }
             if self
-                .h
+                .lanes
+                .zero
                 .wait_below(Class::C2, DATA_ROOM, Duration::from_millis(50))
             {
                 break Ok(());
@@ -271,7 +282,7 @@ impl Transport for Out {
         if self.ending() {
             return Err(session_ending());
         }
-        Ok(self.h.wait_below(class, PUSH_ROOM, wait))
+        Ok(self.lanes.lane(class).wait_below(class, PUSH_ROOM, wait))
     }
 }
 
@@ -284,6 +295,8 @@ struct Exited {
 
 struct State {
     exit: Option<Exited>,
+    /// The agent's lane socket and token, from its HELLO (D4).
+    lane_offer: Option<(String, Secret<32>)>,
     /// Why the agent's frames were refused: the session ends as lost, even after EXIT.
     refused: Option<String>,
 }
@@ -477,6 +490,7 @@ fn run_with(
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
             exit: None,
+            lane_offer: None,
             refused: None,
         }),
         cv: Condvar::new(),
@@ -508,13 +522,18 @@ fn run_with(
     let room = Arc::new(Room::new(threads));
     let (s, pl, tr, c) = (shared.clone(), pool.clone(), trace.clone(), counts.clone());
     let rm = room.clone();
+    let extra = Arc::new(Extra::default());
+    let set = extra.set.clone();
     let link = Link::start(
         Config::new(true, codec::Config::default()),
         reader,
         writer,
         move |h, ty, body| {
             let out = Out {
-                h: h.clone(),
+                lanes: Router {
+                    zero: h.clone(),
+                    extra: set.clone(),
+                },
                 trace: tr.clone(),
                 counts: c.clone(),
                 room: rm.clone(),
@@ -524,7 +543,10 @@ fn run_with(
     )?;
     let h = link.handle();
     let out = Out {
-        h: h.clone(),
+        lanes: Router {
+            zero: h.clone(),
+            extra: extra.set.clone(),
+        },
         trace: trace.clone(),
         counts: counts.clone(),
         room: room.clone(),
@@ -575,7 +597,9 @@ fn run_with(
         decodes: acola_proto::hello::decodes::<RemoteMsg>(),
         store_size: p.store_size,
         fuse_queues: p.fuse_queues,
+        lanes: (p.lanes > 1 && p.dial.is_some()).then(|| p.lanes - 1),
     }));
+    let mut dial = p.dial.filter(|_| p.lanes > 1);
     let cwd = push_path(&p.tree, &*served, &p.cwd)?;
     let argv: Vec<&[u8]> = p.argv.iter().map(|a| a.as_bytes()).collect();
     let env = p
@@ -603,7 +627,18 @@ fn run_with(
     let mut g = lock(&shared.state);
     let mut forwarded = false;
     let mut gave_up = false;
+    let mut lane_failed = None;
     while g.exit.is_none() && !h.stopped() {
+        if let Some((socket, token)) = g.lane_offer.take()
+            && let Some(make) = dial.take()
+        {
+            let start = extra_lane_start(&out, &shared, &pool);
+            extra.open(make, socket, token, p.lanes - 1, start);
+        }
+        if let Some(why) = extra.failed() {
+            lane_failed = Some(why);
+            break;
+        }
         if let Some(sig) = signal() {
             if forwarded {
                 gave_up = true;
@@ -625,14 +660,23 @@ fn run_with(
         stats,
         waits,
     } = g.exit.take().unwrap_or_else(|| Exited {
-        end: End::Lost(
+        end: End::Lost(lane_failed.unwrap_or_else(|| {
             link.error()
-                .unwrap_or_else(|| "the connection ended".into()),
-        ),
+                .unwrap_or_else(|| "the connection ended".into())
+        })),
         stats: Vec::new(),
         waits: None,
     });
     drop(g);
+    // The extra lanes' result data comes before their ends, which the agent sends before EXIT:
+    // once each has ended, every result is queued (change ssh-lanes L7).
+    if !gave_up && matches!(end, End::Exit { .. }) {
+        gave_up =
+            !extra.drain(&mut || signal().is_some() && std::mem::replace(&mut forwarded, true));
+        if let Some(why) = extra.failed() {
+            end = End::Lost(why);
+        }
+    }
     // Every listing the build could use has been asked for.
     let breadth = walk.as_mut().map(Breadth::stop);
     // Every output frame before EXIT is queued (the reader handles frames in order): it is
@@ -700,12 +744,22 @@ fn run_with(
     if !gave_up {
         let _ = link.join();
     }
+    let lanes = extra.end(if gave_up {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(10)
+    });
     // A refusal ends the session as lost, also when it came after EXIT.
     let end = match lock(&shared.state).refused.take() {
         Some(why) => End::Lost(why),
         None => end,
     };
-    let (wire, rtt, rate) = h.with(|o| (o.stats().wire, o.pacer().rtt(), o.pacer().rate()));
+    let (mut wire, rtt, rate) = h.with(|o| (o.stats().wire, o.pacer().rtt(), o.pacer().rate()));
+    for (_, sent, _) in lanes.iter().flat_map(|r| &r.lanes) {
+        for (w, s) in wire.iter_mut().zip(sent) {
+            *w += s;
+        }
+    }
     let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
     let classes = Class::ALL
         .iter()
@@ -733,6 +787,32 @@ fn run_with(
         breadth,
         waits,
         elapsed,
+        lanes,
+    })
+}
+
+/// Starts an extra lane: its frames are result data only (D4), handled as lane 0's are.
+fn extra_lane_start(
+    out: &Out,
+    s: &Arc<Shared>,
+    pool: &Arc<Mutex<Option<Pool>>>,
+) -> crate::lanes::StartLane {
+    let (out, s, pool) = (out.clone(), s.clone(), pool.clone());
+    Arc::new(move |n, stream| {
+        let (out, s, pool) = (out.clone(), s.clone(), pool.clone());
+        let cfg = Config {
+            lane: n,
+            ..Config::new(true, codec::Config::default())
+        };
+        Link::start(
+            cfg,
+            stream.reader,
+            stream.writer,
+            move |_, ty, body| match RemoteMsg::decode(ty, body)? {
+                RemoteMsg::WData(_) => frame(&out, &s, &pool, ty, body),
+                m => Err(Error::Peer(format!("{} on lane {n}", m.name()))),
+            },
+        )
     })
 }
 
@@ -778,7 +858,15 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
     }
     match msg {
         RemoteMsg::Hello(hello) => {
-            acola_proto::hello::settle::<LocalMsg>(&hello.head, hello.decodes)?;
+            let agreed = acola_proto::hello::settle::<LocalMsg>(&hello.head, hello.decodes)?;
+            if let (true, Some(socket), Some(token)) = (
+                agreed.has(acola_proto::hello::caps::LANES),
+                hello.lane_socket,
+                &hello.lane_token,
+            ) {
+                let socket = String::from_utf8_lossy(socket).into_owned();
+                lock(&s.state).lane_offer = Some((socket, Secret(token.0)));
+            }
         }
         RemoteMsg::Exit(e) => {
             let mut g = lock(&s.state);
@@ -805,6 +893,7 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
 #[cfg(test)]
 mod tests {
     use super::*;
+    use acola_link::io::Handle;
     use acola_proto::{
         CloseWrite, Exit, Io, NewNode, NodeRef, Read as ReadReq, RemoteHello, WData,
     };
@@ -993,6 +1082,8 @@ mod tests {
         /// HELLO's store size and FUSE queues.
         store_size: Option<u64>,
         fuse_queues: Option<u32>,
+        /// HELLO's extra lanes.
+        lanes: Option<u32>,
         /// The pushed listings: each directory and its entries' nodes.
         dirs: Vec<(NodeRef, Vec<NodeRef>)>,
         run_body: Vec<u8>,
@@ -1104,6 +1195,8 @@ mod tests {
             log_waits: false,
             store_size: None,
             fuse_queues: None,
+            lanes: 1,
+            dial: None,
         }
     }
 
@@ -1126,6 +1219,8 @@ mod tests {
         let (from_agent, to_client) = io::pipe().unwrap();
         let (from_client, to_agent) = io::pipe().unwrap();
         let (h, rx, link) = agent(from_client, to_client);
+        // An agent asked for lanes offers its socket.
+        let offer = params.lanes > 1;
         let client = std::thread::spawn(move || {
             run_with(params, from_agent, to_agent, stdout, stderr, signal, hooks).unwrap()
         });
@@ -1150,8 +1245,9 @@ mod tests {
             cpu: 0,
             cache: None,
             staging_free: 1 << 30,
-            lane_token: None,
+            lane_token: offer.then_some(LANE_TOKEN),
             decodes: acola_proto::hello::decodes::<LocalMsg>(),
+            lane_socket: offer.then_some(&b"/run/x.sock"[..]),
         })));
         // The listings down to the working directory, and RUN naming it.
         let (mut dirs, mut run_body) = (Vec::new(), None);
@@ -1169,6 +1265,7 @@ mod tests {
             root: hello.root,
             store_size: hello.store_size,
             fuse_queues: hello.fuse_queues,
+            lanes: hello.lanes,
             h,
             rx,
             link,
@@ -1275,6 +1372,173 @@ mod tests {
         assert_eq!(*stdout.0.lock().unwrap(), b"out\n");
         assert_eq!(*stderr.0.lock().unwrap(), b"err\n");
         assert_eq!(std::fs::read(t.path().join("sub/new")).unwrap(), b"hello");
+    }
+
+    const LANE_TOKEN: Secret<32> = Secret([5; 32]);
+
+    /// Extra lanes over socket pairs: the agent's ends go to the test. The forward fails, or
+    /// its lanes close before the agent answers, when told to.
+    struct PairDial {
+        to_agent: mpsc::Sender<std::os::unix::net::UnixStream>,
+        forward: bool,
+        streamlocal_closes: bool,
+    }
+
+    impl acola_link::lanes::Dial for PairDial {
+        fn forward(&mut self) -> std::result::Result<(), String> {
+            match self.forward {
+                true => Ok(()),
+                false => Err("refused".into()),
+            }
+        }
+        fn streamlocal(&mut self) -> io::Result<acola_link::lanes::Stream> {
+            let (a, b) = std::os::unix::net::UnixStream::pair()?;
+            if !self.streamlocal_closes {
+                let _ = self.to_agent.send(b);
+            }
+            acola_link::lanes::Stream::socket(a)
+        }
+        fn stub(&mut self) -> io::Result<acola_link::lanes::Stream> {
+            let (a, b) = std::os::unix::net::UnixStream::pair()?;
+            let _ = self.to_agent.send(b);
+            acola_link::lanes::Stream::socket(a)
+        }
+        fn cancel(&mut self) {}
+    }
+
+    fn lane_params(t: &Path, forward: bool, streamlocal_closes: bool) -> (Params, LaneConns) {
+        let (tx, rx) = mpsc::channel();
+        let p = Params {
+            lanes: 3,
+            dial: Some(Box::new(move |socket: &str| {
+                assert_eq!(socket, "/run/x.sock");
+                Box::new(PairDial {
+                    to_agent: tx,
+                    forward,
+                    streamlocal_closes,
+                }) as Box<dyn acola_link::lanes::Dial + Send>
+            })),
+            ..params(t, false)
+        };
+        (p, rx)
+    }
+
+    type LaneConns = mpsc::Receiver<std::os::unix::net::UnixStream>;
+
+    /// The agent's side of the next extra lane: its number and link.
+    fn agent_lane(conns: &LaneConns) -> (u32, Link) {
+        let c = conns.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut r = c.try_clone().unwrap();
+        let n = acola_link::lanes::read_connect(&mut r, &LANE_TOKEN).unwrap();
+        let cfg = Config {
+            lane: n,
+            ..Config::new(false, codec::Config::default())
+        };
+        let link =
+            Link::start(cfg, r, acola_link::lanes::SocketWriter(c), |_, _, _| Ok(())).unwrap();
+        (n, link)
+    }
+
+    /// A result whose content comes in two halves on the two extra lanes, after EXIT has left
+    /// on lane 0: the client applies it whole, since it waits for the lanes' ends.
+    fn results_on_extra_lanes(forward: bool, streamlocal_closes: bool) -> Outcome {
+        let t = tree();
+        let (p, conns) = lane_params(t.path(), forward, streamlocal_closes);
+        let a = start(p, Box::new(io::sink()), Box::new(io::sink()), || None);
+        assert_eq!(a.lanes, Some(2));
+        let mut lanes = vec![agent_lane(&conns), agent_lane(&conns)];
+        lanes.sort_by_key(|l| l.0);
+        assert_eq!(lanes.iter().map(|l| l.0).collect::<Vec<_>>(), [1, 2]);
+        let sub = a.dirs[0].1[0];
+        let obj = NodeRef::remote(1);
+        a.send(RemoteMsg::Create(NewNode {
+            seq: 1,
+            parent: sub,
+            name: b"new",
+            object: obj,
+            mode: 0o644,
+        }));
+        a.send(RemoteMsg::CloseWrite(CloseWrite {
+            seq: 2,
+            object: obj,
+            content: 7,
+            size: 10,
+            hash: None,
+        }));
+        a.exit(Some(0), None, vec![]);
+        std::thread::sleep(Duration::from_millis(200));
+        for ((_, l), (offset, bytes)) in lanes.iter().zip([(0, b"hello"), (5, b"world")]) {
+            l.handle().send(Job::wdata(acola_link::WDataOut {
+                content: 7,
+                offset,
+                bytes: bytes.to_vec(),
+            }));
+            l.handle().close();
+        }
+        next(&a.rx, "BYE");
+        let outcome = a.end();
+        assert_eq!(
+            outcome.code(),
+            0,
+            "{:?} {:?}",
+            outcome.end,
+            outcome.failures
+        );
+        assert_eq!(
+            std::fs::read(t.path().join("sub/new")).unwrap(),
+            b"helloworld"
+        );
+        for (_, l) in lanes {
+            l.join().unwrap();
+        }
+        outcome
+    }
+
+    #[test]
+    fn results_on_extra_lanes_over_streamlocal() {
+        let o = results_on_extra_lanes(true, false);
+        let r = o.lanes.unwrap();
+        assert_eq!(
+            (r.mechanism, r.why.len()),
+            (acola_link::lanes::Mechanism::Streamlocal, 0)
+        );
+        // Result data came on lanes 1 and 2, none of the client's demand traffic went there.
+        assert!(r.lanes.iter().all(|l| l.2 > 0), "{r:?}");
+        for (_, sent, _) in &r.lanes {
+            assert_eq!(sent[Class::C1 as usize] + sent[Class::C2 as usize], 0);
+        }
+    }
+
+    #[test]
+    fn the_stub_after_a_refused_forward_or_a_closed_first_lane() {
+        let r = results_on_extra_lanes(false, false).lanes.unwrap();
+        assert_eq!(r.mechanism, acola_link::lanes::Mechanism::Stub);
+        assert_eq!(r.why, ["streamlocal: refused"]);
+        let r = results_on_extra_lanes(true, true).lanes.unwrap();
+        assert_eq!(r.mechanism, acola_link::lanes::Mechanism::Stub);
+        assert_eq!(r.why, ["streamlocal: closed before the agent answered"]);
+    }
+
+    #[test]
+    fn a_failed_extra_lane_loses_the_session() {
+        let t = tree();
+        let (p, conns) = lane_params(t.path(), true, false);
+        let a = start(p, Box::new(io::sink()), Box::new(io::sink()), || None);
+        let (_, l1) = agent_lane(&conns);
+        let (_, _l2) = agent_lane(&conns);
+        // The agent sends a demand request on an extra lane: the client refuses it.
+        l1.handle()
+            .send(Job::message(&RemoteMsg::GetAttr(acola_proto::GetAttr {
+                req: 1,
+                node: a.root,
+            })));
+        // The client ends the session itself; closing lane 0 only lets it finish.
+        std::thread::sleep(Duration::from_secs(1));
+        let outcome = a.end();
+        match &outcome.end {
+            End::Lost(why) => assert!(why.contains("GETATTR on lane"), "{why}"),
+            e => panic!("{e:?}"),
+        }
     }
 
     #[test]
@@ -1878,6 +2142,7 @@ mod tests {
             breadth: None,
             waits: None,
             elapsed: Duration::ZERO,
+            lanes: None,
         };
         let exit = |code, signal| End::Exit { code, signal };
         assert_eq!(o(exit(Some(2), None), vec![]).code(), 2);

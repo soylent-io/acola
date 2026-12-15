@@ -1,0 +1,449 @@
+//! Extra lanes (design.md D4, change ssh-lanes): routing the bulk classes over them, the CONNECT
+//! that opens each, and the client's choice between streamlocal forwarding and the stub.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use acola_proto::{Class, Connect, Frame, LaneJoin, LocalMsg, Message, Secret};
+
+use crate::io::Handle;
+use crate::{Error, Result};
+
+/// How long a new lane may take to bring the agent's first frame.
+pub const FIRST_FRAME: Duration = Duration::from_secs(10);
+/// A CONNECT frame is far smaller; a peer sending more before one is not a lane.
+const CONNECT_MAX: usize = 256;
+
+/// The extra lanes that are up, for routing; cheap to clone.
+#[derive(Clone, Default)]
+pub struct LaneSet(Arc<Mutex<Vec<Handle>>>);
+
+impl LaneSet {
+    fn lock(&self) -> MutexGuard<'_, Vec<Handle>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn add(&self, h: Handle) {
+        self.lock().push(h);
+    }
+
+    /// The running lane with the fewest bytes queued in `class`.
+    pub fn pick(&self, class: Class) -> Option<Handle> {
+        self.lock()
+            .iter()
+            .filter(|h| !h.stopped())
+            .min_by_key(|h| h.queued(class))
+            .cloned()
+    }
+
+    pub fn handles(&self) -> Vec<Handle> {
+        self.lock().clone()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    /// An extra lane stopped: the peer closed it, or it failed.
+    pub fn any_stopped(&self) -> bool {
+        self.lock().iter().any(Handle::stopped)
+    }
+
+    /// Bytes queued in `class` on all of them.
+    pub fn queued(&self, class: Class) -> usize {
+        self.lock().iter().map(|h| h.queued(class)).sum()
+    }
+
+    /// Writes what is queued on each, then closes their write sides.
+    pub fn close(&self) {
+        for h in self.lock().iter() {
+            h.close();
+        }
+    }
+}
+
+/// Routes bulk messages of one side over its extra lanes, the rest over lane 0.
+#[derive(Clone)]
+pub struct Router {
+    pub zero: Handle,
+    pub extra: LaneSet,
+}
+
+impl Router {
+    pub fn new(zero: Handle) -> Router {
+        Router {
+            zero,
+            extra: LaneSet::default(),
+        }
+    }
+
+    /// The lane `class` goes on: the least-filled extra lane for a bulk data class (C4, C5, U4),
+    /// else lane 0.
+    pub fn lane(&self, class: Class) -> Handle {
+        match class {
+            Class::C4 | Class::C5 | Class::U4 => self.extra.pick(class),
+            _ => None,
+        }
+        .unwrap_or_else(|| self.zero.clone())
+    }
+}
+
+/// The CONNECT that opens lane `lane`, as a raw frame: it goes before the lane's link starts, so
+/// the lane's compression streams start after it on both sides.
+pub fn connect_frame(lane: u32, token: &Secret<32>) -> Vec<u8> {
+    let mut out = Vec::new();
+    LocalMsg::Connect(Connect {
+        lane: Some(LaneJoin {
+            lane,
+            token: Secret(token.0),
+        }),
+        plain: None,
+    })
+    .encode_frame(&mut out)
+    .expect("a CONNECT frame fits");
+    out
+}
+
+/// Reads the raw CONNECT a lane starts with and returns its lane number, once its token is
+/// `token`; reads no byte past the frame.
+pub fn read_connect(r: &mut impl Read, token: &Secret<32>) -> Result<u32> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8];
+    let frame = loop {
+        if let Some((f, _)) = Frame::split(&buf)? {
+            break f;
+        }
+        if buf.len() >= CONNECT_MAX {
+            return Err(Error::Peer("a lane sent no CONNECT".into()));
+        }
+        r.read_exact(&mut byte)?;
+        buf.push(byte[0]);
+    };
+    match LocalMsg::decode_frame(frame)? {
+        LocalMsg::Connect(Connect {
+            lane: Some(j),
+            plain: None,
+        }) if j.lane > 0 && same(&j.token.0, &token.0) => Ok(j.lane),
+        _ => Err(Error::Peer("a lane's CONNECT was refused".into())),
+    }
+}
+
+/// Compares in time independent of where the bytes differ.
+fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// Waits until the lane has received a byte from the peer: true when it has, false when it
+/// stopped or `timeout` passed first.
+pub fn first_frame(h: &Handle, timeout: Duration) -> bool {
+    let end = Instant::now() + timeout;
+    loop {
+        if h.with(|o| o.received_bytes()) > 0 {
+            return true;
+        }
+        if h.stopped() || Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A lane's writing half on a Unix socket: dropping it shuts the socket's write side, which a
+/// close would not while the reading half holds the same socket.
+pub struct SocketWriter(pub UnixStream);
+
+impl Write for SocketWriter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Drop for SocketWriter {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+/// A byte stream to the agent for one lane.
+pub struct Stream {
+    pub reader: Box<dyn Read + Send>,
+    pub writer: Box<dyn Write + Send>,
+    /// The stub's ssh process, stopped with the lane.
+    pub child: Option<std::process::Child>,
+}
+
+impl Stream {
+    /// Both halves of a connected Unix socket.
+    pub fn socket(s: UnixStream) -> std::io::Result<Stream> {
+        Ok(Stream {
+            reader: Box::new(s.try_clone()?),
+            writer: Box::new(SocketWriter(s)),
+            child: None,
+        })
+    }
+}
+
+/// How the extra lanes reach the agent.
+pub trait Dial {
+    /// Sets up the streamlocal forward; `Err` says why there is none.
+    fn forward(&mut self) -> std::result::Result<(), String>;
+    /// A new lane through the forward.
+    fn streamlocal(&mut self) -> std::io::Result<Stream>;
+    /// A new lane through the stub.
+    fn stub(&mut self) -> std::io::Result<Stream>;
+    /// Removes the forward, if one was set up.
+    fn cancel(&mut self);
+    /// What the master logged about a refused channel, if anything.
+    fn refusal(&mut self) -> Option<String> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mechanism {
+    Streamlocal,
+    Stub,
+    /// No extra lane opened.
+    None,
+}
+
+impl Mechanism {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mechanism::Streamlocal => "streamlocal",
+            Mechanism::Stub => "stub",
+            Mechanism::None => "none",
+        }
+    }
+}
+
+/// The extra lanes that opened and how.
+pub struct Opened<L> {
+    pub lanes: Vec<L>,
+    pub mechanism: Mechanism,
+    /// Why the mechanisms before it did not run, e.g. "streamlocal: refused".
+    pub why: Vec<String>,
+}
+
+/// Opens lanes 1 to `extra`: through the forward, or through the stub when the forward cannot
+/// be set up or its first lane fails. `join` sends CONNECT on a stream and waits for the agent's
+/// first frame; a later lane that fails ends the opening with the lanes before it.
+pub fn open<L>(
+    dial: &mut dyn Dial,
+    extra: u32,
+    mut join: impl FnMut(u32, Stream) -> std::result::Result<L, String>,
+) -> Opened<L> {
+    let mut why = Vec::new();
+    let mut try_with = |dial: &mut dyn Dial,
+                        new: fn(&mut dyn Dial) -> std::io::Result<Stream>,
+                        why: &mut Vec<String>,
+                        name: &str|
+     -> Option<Vec<L>> {
+        let mut lanes = Vec::new();
+        for n in 1..=extra {
+            let r = new(dial)
+                .map_err(|e| e.to_string())
+                .and_then(|s| join(n, s));
+            match r {
+                Ok(l) => lanes.push(l),
+                Err(e) if n == 1 => {
+                    why.push(format!("{name}: {e}"));
+                    return None;
+                }
+                Err(_) => break,
+            }
+        }
+        Some(lanes)
+    };
+    match dial.forward() {
+        Ok(()) => {
+            if let Some(lanes) = try_with(dial, |d| d.streamlocal(), &mut why, "streamlocal") {
+                return Opened {
+                    lanes,
+                    mechanism: Mechanism::Streamlocal,
+                    why,
+                };
+            }
+            if let Some(r) = dial.refusal()
+                && let Some(w) = why.last_mut()
+            {
+                w.push_str(&format!(" ({r})"));
+            }
+            dial.cancel();
+        }
+        Err(e) => why.push(format!("streamlocal: {e}")),
+    }
+    match try_with(dial, |d| d.stub(), &mut why, "stub") {
+        Some(lanes) => Opened {
+            lanes,
+            mechanism: Mechanism::Stub,
+            why,
+        },
+        None => Opened {
+            lanes: Vec::new(),
+            mechanism: Mechanism::None,
+            why,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_round_trips_and_checks_the_token() {
+        let token = Secret([7; 32]);
+        let mut f = connect_frame(3, &token);
+        f.extend_from_slice(b"after");
+        let mut r = &f[..];
+        assert_eq!(read_connect(&mut r, &token).unwrap(), 3);
+        assert_eq!(r, b"after", "no byte past the frame is read");
+        let mut other = Secret([7; 32]);
+        other.0[31] = 8;
+        assert!(read_connect(&mut &f[..], &other).is_err());
+        assert!(read_connect(&mut &connect_frame(0, &token)[..], &token).is_err());
+    }
+
+    #[test]
+    fn anything_but_connect_is_refused() {
+        let token = Secret([1; 32]);
+        let mut bye = Vec::new();
+        LocalMsg::Bye(acola_proto::Bye {})
+            .encode_frame(&mut bye)
+            .unwrap();
+        assert!(read_connect(&mut &bye[..], &token).is_err());
+        // A stream that never finishes a frame stops at the cap, or at its end.
+        assert!(read_connect(&mut &[0xff; 600][..], &token).is_err());
+        assert!(read_connect(&mut &connect_frame(1, &token)[..5], &token).is_err());
+    }
+
+    /// A fake dial: whether the forward is set up, and how many lanes of each kind open.
+    struct Fake {
+        forward: std::result::Result<(), String>,
+        streamlocal_ok: u32,
+        stub_ok: u32,
+        cancelled: bool,
+    }
+
+    fn pipe_stream() -> Stream {
+        let (r, w) = std::io::pipe().unwrap();
+        Stream {
+            reader: Box::new(r),
+            writer: Box::new(w),
+            child: None,
+        }
+    }
+
+    fn take(left: &mut u32, why: &str) -> std::io::Result<Stream> {
+        if *left == 0 {
+            return Err(std::io::Error::other(why.to_string()));
+        }
+        *left -= 1;
+        Ok(pipe_stream())
+    }
+
+    impl Dial for Fake {
+        fn forward(&mut self) -> std::result::Result<(), String> {
+            self.forward.clone()
+        }
+        fn streamlocal(&mut self) -> std::io::Result<Stream> {
+            take(&mut self.streamlocal_ok, "closed before the agent answered")
+        }
+        fn stub(&mut self) -> std::io::Result<Stream> {
+            take(&mut self.stub_ok, "no agent")
+        }
+        fn cancel(&mut self) {
+            self.cancelled = true;
+        }
+        fn refusal(&mut self) -> Option<String> {
+            Some("open failed: administratively prohibited".into())
+        }
+    }
+
+    fn fake(forward: bool, streamlocal_ok: u32, stub_ok: u32) -> Fake {
+        Fake {
+            forward: if forward {
+                Ok(())
+            } else {
+                Err("no master".into())
+            },
+            streamlocal_ok,
+            stub_ok,
+            cancelled: false,
+        }
+    }
+
+    fn run(f: &mut Fake, extra: u32) -> Opened<u32> {
+        open(f, extra, |n, _| Ok(n))
+    }
+
+    #[test]
+    fn streamlocal_when_the_forward_works() {
+        let mut f = fake(true, 3, 3);
+        let o = run(&mut f, 3);
+        assert_eq!(
+            (o.lanes, o.mechanism),
+            (vec![1, 2, 3], Mechanism::Streamlocal)
+        );
+        assert!(o.why.is_empty() && !f.cancelled);
+    }
+
+    #[test]
+    fn the_stub_when_the_forward_cannot_be_set_up() {
+        let mut f = fake(false, 3, 3);
+        let o = run(&mut f, 2);
+        assert_eq!((o.lanes, o.mechanism), (vec![1, 2], Mechanism::Stub));
+        assert_eq!(o.why, ["streamlocal: no master"]);
+    }
+
+    #[test]
+    fn the_stub_when_the_first_forwarded_lane_fails() {
+        let mut f = fake(true, 0, 3);
+        let o = run(&mut f, 2);
+        assert_eq!((o.lanes, o.mechanism), (vec![1, 2], Mechanism::Stub));
+        assert_eq!(
+            o.why,
+            [
+                "streamlocal: closed before the agent answered (open failed: administratively prohibited)"
+            ]
+        );
+        assert!(f.cancelled, "the forward is removed");
+        // A join that fails (no first frame) counts as a failed lane too.
+        let mut f = fake(true, 3, 3);
+        let mut first = true;
+        let o = open(&mut f, 2, |n, _| {
+            if std::mem::take(&mut first) {
+                Err("no frame in 10 s".to_string())
+            } else {
+                Ok(n)
+            }
+        });
+        assert_eq!(o.mechanism, Mechanism::Stub);
+        assert!(
+            o.why[0].starts_with("streamlocal: no frame in 10 s"),
+            "{:?}",
+            o.why
+        );
+    }
+
+    #[test]
+    fn a_later_lane_that_fails_keeps_the_ones_before() {
+        let mut f = fake(true, 2, 3);
+        let o = run(&mut f, 4);
+        assert_eq!((o.lanes, o.mechanism), (vec![1, 2], Mechanism::Streamlocal));
+    }
+
+    #[test]
+    fn lane_zero_alone_when_the_stub_fails_too() {
+        let mut f = fake(false, 0, 0);
+        let o = run(&mut f, 3);
+        assert_eq!((o.lanes.len(), o.mechanism), (0, Mechanism::None));
+        assert_eq!(o.why, ["streamlocal: no master", "stub: no agent"]);
+    }
+}

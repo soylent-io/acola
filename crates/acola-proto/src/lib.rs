@@ -58,6 +58,8 @@ pub const MIN_STORE: u64 = 64 << 20;
 
 /// The most readers of `/dev/fuse` HELLO's `fuse_queues` asks for.
 pub const FUSE_QUEUES_MAX: u32 = 256;
+/// The most lanes of a session, lane 0 included (D4).
+pub const LANES_MAX: u32 = 8;
 
 /// The longest name, in bytes, either side takes: what Linux and macOS file systems take.
 pub const NAME_MAX: usize = 255;

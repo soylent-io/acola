@@ -1,6 +1,7 @@
 //! The acola client and agent: the `acola` binary runs [`main`]; `cargo-acola` runs the client
 //! in-process with [`run_on`] and [`install_on`].
 
+mod lanes;
 mod queue;
 mod release;
 mod session;
@@ -23,12 +24,12 @@ use acola_local::{Registry, Tree, tree_root};
 use acola_proto::{ItemKind, NodeRef, SigNum};
 use acola_tools::hints;
 
-const USAGE: &str = "usage: acola [--stats] [--trace-out FILE] [-R] [--keep-setid] [--ssh CMD | --connect CMD] [--agent PATH] HOST [--] CMD [ARG...]
+const USAGE: &str = "usage: acola [--stats] [--trace-out FILE] [-R] [--keep-setid] [--lanes N] [--ssh CMD | --connect CMD] [--agent PATH] HOST [--] CMD [ARG...]
        acola --install [--ssh CMD | --connect CMD] [--agent PATH] HOST [FILE]
        acola --forget [--ssh CMD | --connect CMD] [--agent PATH] [HOST]
        acola --version
        acola bench-link [--ssh CMD | --connect CMD] [--agent PATH] [--secs N] [--idle-secs N] HOST
-       acola-agent session [--read-only] | forget TREE-ID | --bench-link | --bench-sink | --bench-source SECS
+       acola-agent session [--read-only] | lane SOCKET | forget TREE-ID | --bench-link | --bench-sink | --bench-source SECS
        acola agent ARGS                 (as acola-agent)";
 
 /// The agent's default path on the host, relative to the login directory.
@@ -97,6 +98,7 @@ fn agent(args: &[String]) -> ExitCode {
                 agent_session(!flags.is_empty())
             }
             ["--mount", src] => agent_mount(Path::new(src)),
+            ["lane", socket] => agent_lane(Path::new(socket)),
             ["--output-dirs", src] => agent_output_dirs(Path::new(src)),
             ["forget", id] => agent_forget(id),
             _ => return usage(),
@@ -156,6 +158,12 @@ fn agent_session(read_only: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `acola-agent lane SOCKET`: an extra lane's stub (D4).
+#[cfg(target_os = "linux")]
+fn agent_lane(socket: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    Ok(acola_remote::lanes::stub(socket)?)
+}
+
 #[cfg(target_os = "linux")]
 fn agent_mount(src: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(acola_remote::platform::mount_helper(src)?)
@@ -190,6 +198,11 @@ const NOT_A_HOST: &str = "build hosts run Linux for now";
 
 #[cfg(not(target_os = "linux"))]
 fn agent_session(_: bool) -> Result<(), Box<dyn std::error::Error>> {
+    Err(NOT_A_HOST.into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn agent_lane(_: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Err(NOT_A_HOST.into())
 }
 
@@ -325,6 +338,8 @@ struct RunOptions {
     read_only: bool,
     /// `--keep-setid`.
     keep_setid: bool,
+    /// `--lanes N`.
+    lanes: Option<u32>,
 }
 
 /// `acola HOST CMD`. Options and HOST are text; CMD goes to the host as it is.
@@ -351,6 +366,10 @@ fn run(args: &[OsString]) -> ExitCode {
             "--keep-setid" => opts.keep_setid = true,
             "--trace-out" => match it.next() {
                 Some(f) => opts.trace = Some(f.clone()),
+                None => return usage(),
+            },
+            "--lanes" => match it.next().and_then(|n| n.parse().ok()) {
+                Some(n) => opts.lanes = Some(n),
                 None => return usage(),
             },
             h if !h.starts_with('-') => break h.to_string(),
@@ -392,6 +411,7 @@ fn run_build(
         trace,
         read_only,
         keep_setid,
+        lanes,
     }: RunOptions,
 ) -> Result<u8, Box<dyn std::error::Error>> {
     let umask = umask();
@@ -411,6 +431,7 @@ fn run_build(
     let breadth = breadth_threads(tree_config.breadth, &host_config)?;
     let store_size = store_size(&host_config)?;
     let fuse_queues = fuse_queues(&host_config)?;
+    let lanes = lane_count(lanes, &host_config)?;
     // The agent reports an invalid `push_files`; here it only means none. The hints leave out
     // what it names even with the walk off.
     let push_files = tree_config.push_files().ok().flatten();
@@ -457,6 +478,14 @@ fn run_build(
         log_waits,
         store_size,
         fuse_queues,
+        lanes,
+        dial: {
+            let (l, agent) = (launcher.clone(), reach.agent().to_string());
+            Some(Box::new(move |socket: &str| {
+                Box::new(ssh::LaneDial::new(l, &agent, socket))
+                    as Box<dyn acola_link::lanes::Dial + Send>
+            }))
+        },
     };
     let outcome = session::run(
         params,
@@ -527,6 +556,15 @@ fn breadth_threads(tree: Option<bool>, host: &settings::HostSettings) -> Result<
         Some(n) if n > max => Err(format!("breadth_threads: 0 to {max}, not {n}")),
         _ if tree == Some(false) || host.breadth == Some(false) => Ok(0),
         n => Ok(n.unwrap_or(1)),
+    }
+}
+
+/// The session's lanes: `--lanes`, else the host's `lanes`, else 1 (D4).
+fn lane_count(cli: Option<u32>, host: &settings::HostSettings) -> Result<u32, String> {
+    let max = acola_proto::LANES_MAX;
+    match cli.or(host.lanes).unwrap_or(1) {
+        n if (1..=max).contains(&n) => Ok(n),
+        n => Err(format!("lanes: 1 to {max}, not {n}")),
     }
 }
 
@@ -648,6 +686,9 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
         .rate
         .map_or("-".into(), |r| format!("{:.0} kB/s", r / 1e3));
     lines.push(format!("rtt {rtt}, rate {rate}"));
+    if let Some(r) = &o.lanes {
+        lines.extend(r.lines());
+    }
     let (meta, data) = (stat("stall_meta_ns"), stat("stall_data_ns"));
     lines.push(format!(
         "stall {:.1} ms: metadata (C1) {:.1} ms, data (C2) {:.1} ms",

@@ -6,6 +6,8 @@ pub mod fs;
 #[cfg(target_os = "linux")]
 mod fuse;
 #[cfg(target_os = "linux")]
+pub mod lanes;
+#[cfg(target_os = "linux")]
 mod meter;
 pub mod platform;
 pub mod staging;

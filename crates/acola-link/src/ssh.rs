@@ -368,6 +368,207 @@ impl Launcher {
     }
 }
 
+/// macOS caps a socket path at 104 bytes with its NUL.
+const SOCKET_PATH_MAX: usize = 103;
+
+/// The forwards of one master, `<master socket>.forwards`: a line `<pid> <local> <remote>` per
+/// forward a session set up, so a later session cancels those of processes that are gone.
+fn forwards_path(control: &Control) -> PathBuf {
+    control.socket.with_extension("forwards")
+}
+
+fn alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks the process.
+    unsafe {
+        libc::kill(pid, 0) == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+/// Splits the forwards file into the entries to keep and those whose process is gone.
+fn stale_forwards(text: &str, alive: impl Fn(u32) -> bool) -> (String, Vec<(String, String)>) {
+    let mut keep = String::new();
+    let mut stale = Vec::new();
+    for line in text.lines() {
+        let mut w = line.splitn(3, ' ');
+        let (Some(pid), Some(local), Some(remote)) = (w.next(), w.next(), w.next()) else {
+            continue;
+        };
+        match pid.parse() {
+            Ok(pid) if alive(pid) => keep.extend([line, "\n"]),
+            _ => stale.push((local.to_string(), remote.to_string())),
+        }
+    }
+    (keep, stale)
+}
+
+/// The extra lanes of one session over ssh or a connect command (change ssh-lanes L4, L5).
+pub struct LaneDial {
+    launcher: Launcher,
+    /// `acola-agent`'s path on the host.
+    agent: String,
+    /// The agent's lane socket.
+    remote: String,
+    /// The forward's local socket, once set up.
+    local: Option<PathBuf>,
+}
+
+impl LaneDial {
+    pub fn new(launcher: Launcher, agent: &str, remote: &str) -> LaneDial {
+        LaneDial {
+            launcher,
+            agent: agent.to_string(),
+            remote: remote.to_string(),
+            local: None,
+        }
+    }
+
+    fn ssh(&self) -> Option<(&[String], &Control)> {
+        match &self.launcher.route {
+            Route::Ssh { words, control, .. } => Some((words, control)),
+            Route::Connect { .. } => None,
+        }
+    }
+
+    /// Runs `ssh -O op -L local:remote host` on the master.
+    fn control_op(&self, op: &str, local: &Path, remote: &str) -> std::result::Result<(), String> {
+        let (words, control) = self.ssh().ok_or("a connect command has no ssh master")?;
+        let spec = format!("{}:{remote}", local.display());
+        let o = output(
+            words,
+            &[
+                "-o",
+                &control_path(control),
+                "-O",
+                op,
+                "-L",
+                &spec,
+                &self.launcher.host,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        if o.status.success() {
+            return Ok(());
+        }
+        let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+        Err(match msg.is_empty() {
+            true => format!("ssh -O {op}: {}", o.status),
+            false => format!("ssh -O {op}: {msg}"),
+        })
+    }
+
+    /// Cancels the forwards of sessions that are gone and lists this one's.
+    fn list_forward(&self, control: &Control, local: &Path) -> std::io::Result<()> {
+        let path = forwards_path(control);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let (mut keep, stale) = stale_forwards(&text, alive);
+        for (l, r) in stale {
+            let _ = self.control_op("cancel", Path::new(&l), &r);
+            let _ = std::fs::remove_file(&l);
+        }
+        keep.push_str(&format!(
+            "{} {} {}\n",
+            std::process::id(),
+            local.display(),
+            self.remote
+        ));
+        std::fs::write(path, keep)
+    }
+
+    fn unlist_forward(&self, control: &Control, local: &Path) {
+        let path = forwards_path(control);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let entry = format!("{} {} {}", std::process::id(), local.display(), self.remote);
+        let keep: String = text
+            .lines()
+            .filter(|l| *l != entry)
+            .flat_map(|l| [l, "\n"])
+            .collect();
+        let _ = std::fs::write(path, keep);
+    }
+}
+
+impl crate::lanes::Dial for LaneDial {
+    fn forward(&mut self) -> std::result::Result<(), String> {
+        let (_, control) = self.ssh().ok_or("a connect command has no ssh master")?;
+        let id = Path::new(&self.remote)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or("the agent's lane socket has no name")?;
+        let local = PathBuf::from(format!("{}.{id}", control.socket.display()));
+        if local.as_os_str().len() > SOCKET_PATH_MAX {
+            return Err(format!(
+                "{}: longer than {SOCKET_PATH_MAX} bytes",
+                local.display()
+            ));
+        }
+        let control = control.clone();
+        let _ = std::fs::remove_file(&local);
+        self.list_forward(&control, &local)
+            .map_err(|e| format!("{}: {e}", forwards_path(&control).display()))?;
+        if let Err(e) = self.control_op("forward", &local, &self.remote) {
+            self.unlist_forward(&control, &local);
+            return Err(e);
+        }
+        self.local = Some(local);
+        Ok(())
+    }
+
+    fn streamlocal(&mut self) -> std::io::Result<crate::lanes::Stream> {
+        let local = self
+            .local
+            .as_ref()
+            .ok_or(std::io::ErrorKind::NotConnected)?;
+        crate::lanes::Stream::socket(std::os::unix::net::UnixStream::connect(local)?)
+    }
+
+    fn stub(&mut self) -> std::io::Result<crate::lanes::Stream> {
+        let cmd = crate::words::command(
+            &self.agent,
+            &format!("lane {}", crate::words::quote(&self.remote)),
+        );
+        let s = self
+            .launcher
+            .spawn(&cmd, Terminal::Session)
+            .map_err(std::io::Error::other)?;
+        Ok(crate::lanes::Stream {
+            reader: Box::new(s.stdout),
+            writer: Box::new(s.stdin),
+            child: Some(s.child),
+        })
+    }
+
+    fn cancel(&mut self) {
+        let Some(local) = self.local.take() else {
+            return;
+        };
+        let _ = self.control_op("cancel", &local, &self.remote);
+        let _ = std::fs::remove_file(&local);
+        if let Some((_, control)) = self.ssh() {
+            let control = control.clone();
+            self.unlist_forward(&control, &local);
+        }
+    }
+
+    fn refusal(&mut self) -> Option<String> {
+        let (_, control) = self.ssh()?;
+        let log = std::fs::read_to_string(&control.log).ok()?;
+        log.lines()
+            .rev()
+            .find(|l| l.contains("open failed"))
+            .map(|l| l.trim_start_matches("debug1: ").trim().to_string())
+    }
+}
+
+impl Drop for LaneDial {
+    fn drop(&mut self) {
+        crate::lanes::Dial::cancel(self);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,6 +676,34 @@ mod tests {
         assert!(s.child.wait().unwrap().success());
         assert_eq!(l.cipher(), None);
         assert_eq!((l.transport(), l.ssh_version()), ("connect", None));
+    }
+
+    #[test]
+    fn forwards_of_gone_processes_are_stale() {
+        let text = "1 /a.1 /r/1.sock\n2 /a.2 /r/2.sock\nbad line\n3 /a.3 /r/3.sock\n";
+        let (keep, stale) = stale_forwards(text, |pid| pid != 2);
+        assert_eq!(keep, "1 /a.1 /r/1.sock\n3 /a.3 /r/3.sock\n");
+        assert_eq!(stale, [("/a.2".to_string(), "/r/2.sock".to_string())]);
+        assert!(alive(std::process::id()));
+    }
+
+    #[test]
+    fn a_connect_command_has_no_forward() {
+        use crate::lanes::Dial;
+        let l = Launcher::new(
+            Via::Connect(words(&["sh", "-c"])),
+            "h",
+            Path::new("/nonexistent"),
+            true,
+        )
+        .unwrap();
+        let mut d = LaneDial::new(l, "acola-agent", "/home/u/.acola/run/00.sock");
+        assert_eq!(
+            d.forward(),
+            Err("a connect command has no ssh master".into())
+        );
+        assert!(d.streamlocal().is_err());
+        assert_eq!(d.refusal(), None);
     }
 
     #[test]

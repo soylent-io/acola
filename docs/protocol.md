@@ -160,6 +160,7 @@ Tagged fields:
 | 2 | `decodes` | [u8; 32] | Remote → local message codes the client decodes (`hello::Codes`); absent: protocol 1's. Tag 1 is kept for capabilities past 64 bits. |
 | 3 | `store_size` | u64 | The content store's size in bytes, from the host's `store_size` setting, which the agent bounds; absent: the agent's default. |
 | 4 | `fuse_queues` | u32 | Readers of `/dev/fuse`, from the host's `fuse_queues` setting; 0: one per online CPU; absent: the agent's default (fuse-dispatch F2). |
+| 5 | `lanes` | u32 | Extra lanes the client wants (D4); absent: none. |
 
 ### 0x02 ACK
 
@@ -408,13 +409,14 @@ Class U0, body `RemoteHello`.
 | `cpu` | u32 | CPU crypto features (`cpu` bits, D20). |
 | `cache` | option of [`JournalToken`](#journaltoken) | Token of the metadata cache; none when there is no cache (D11). |
 | `staging_free` | u64 | Free bytes in staging. |
-| `lane_token` | option of [u8; 32] | Direct sockets only: the token further lanes present (D17). |
+| `lane_token` | option of [u8; 32] | The token further lanes present in CONNECT (D4, D17): on a direct socket, and over ssh when the client asked for lanes and the agent opened a lane socket. |
 
 Tagged fields:
 
 | Tag | Field | Encoding | Notes |
 |---|---|---|---|
 | 2 | `decodes` | [u8; 32] | Local → remote message codes the agent decodes (`hello::Codes`); absent: protocol 1's. Tag 1 is kept for capabilities past 64 bits. |
+| 3 | `lane_socket` | bytes | Over ssh: the path of the agent's lane socket (D4); absent: no extra lanes. |
 
 ### 0x02 ACK
 

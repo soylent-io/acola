@@ -14,14 +14,16 @@ use std::time::{Duration, Instant};
 
 use acola_link::io::{Handle, Link};
 use acola_link::lane::Config;
+use acola_link::lanes::{LaneSet, Router};
 use acola_link::{Error, Job, Result, WDataOut, codec};
-use acola_proto::hello::{OFFER, cpu};
+use acola_proto::hello::{OFFER, caps, cpu};
 use acola_proto::{
-    Class, Exit, HelloHead, Io, LocalMsg, Message, NodeRef, RemoteHello, RemoteMsg, SigNum, Stat,
-    Stream,
+    Class, Exit, HelloHead, Io, LocalMsg, Message, NodeRef, RemoteHello, RemoteMsg, Secret, SigNum,
+    Stat, Stream,
 };
 
 use crate::fs::{CopyThread, Fs, Upstream};
+use crate::lanes::LaneSocket;
 use crate::platform::{self, Launch};
 use crate::staging::{OPEN_CAP, Staging};
 use crate::{store, workdir};
@@ -44,22 +46,22 @@ pub struct Options {
     pub read_only: bool,
 }
 
-/// The lane as the file system's upstream.
-struct Lane(Handle);
+/// The lanes as the file system's upstream: result data on the extra lanes, when there are.
+struct Lane(Router);
 
 impl Upstream for Lane {
     fn send(&self, msg: &RemoteMsg<'_>) {
-        self.0.send(Job::message(msg));
+        self.0.zero.send(Job::message(msg));
     }
     fn wdata(&self, content: u64, offset: u64, bytes: Vec<u8>) {
-        self.0.send(Job::wdata(WDataOut {
+        self.0.lane(Class::U4).send(Job::wdata(WDataOut {
             content,
             offset,
             bytes,
         }));
     }
     fn queued(&self, class: Class) -> usize {
-        self.0.queued(class)
+        self.0.lane(class).queued(class)
     }
 }
 
@@ -86,6 +88,12 @@ struct Shared {
     bye: AtomicBool,
     cv: Condvar,
     lock: Mutex<()>,
+    /// The extra lanes that joined (D4), their links, and the socket they join on.
+    extra: LaneSet,
+    /// The extra lanes were closed at the end: their stop no longer means a lost session.
+    extra_closed: AtomicBool,
+    extra_links: Mutex<Vec<Link>>,
+    lane_socket: OnceLock<LaneSocket>,
 }
 
 impl Shared {
@@ -94,12 +102,12 @@ impl Shared {
         self.cv.notify_all();
     }
 
-    /// Waits until `ready` holds or `link` has stopped; false if it stopped first.
+    /// Waits until `ready` holds or a lane has stopped; false if one stopped first.
     fn wait(&self, h: &Handle, timeout: Duration, ready: impl Fn() -> bool) -> bool {
         let end = Instant::now() + timeout;
         let mut g = self.lock.lock().unwrap();
         while !ready() {
-            if h.stopped() || Instant::now() >= end {
+            if self.lost(h) || Instant::now() >= end {
                 return false;
             }
             g = self
@@ -109,6 +117,83 @@ impl Shared {
                 .0;
         }
         true
+    }
+
+    /// Lane 0 or an extra lane has stopped: queued results may be gone, so the session is.
+    fn lost(&self, h: &Handle) -> bool {
+        h.stopped() || (!self.extra_closed.load(Ordering::SeqCst) && self.extra.any_stopped())
+    }
+
+    fn close_extra(&self) {
+        self.extra_closed.store(true, Ordering::SeqCst);
+        self.extra.close();
+    }
+
+    /// Opens the lane socket for up to `wanted` extra lanes; its path and the lane token.
+    fn open_lanes(self: &Arc<Self>, home: &Path, wanted: u32) -> io::Result<(Vec<u8>, Secret<32>)> {
+        let mut token = [0u8; 32];
+        crate::lanes::random(&mut token)?;
+        let socket = LaneSocket::bind(home)?;
+        let path = socket.path.as_os_str().as_encoded_bytes().to_vec();
+        let taken = Mutex::new(std::collections::HashSet::new());
+        let weak = Arc::downgrade(self);
+        let key = Secret(token);
+        socket.serve(move |conn| {
+            let Ok((n, (r, w))) = crate::lanes::accept(conn, &key) else {
+                return;
+            };
+            let Some(s) = weak.upgrade() else { return };
+            if n > wanted || !taken.lock().unwrap().insert(n) {
+                return;
+            }
+            let cfg = Config {
+                lane: n,
+                ..Config::new(false, codec::Config::default())
+            };
+            let s2 = Arc::downgrade(&s);
+            match Link::start(cfg, r, w, move |_, ty, body| extra_frame(&s2, n, ty, body)) {
+                Ok(link) => {
+                    s.extra.add(link.handle());
+                    s.extra_links.lock().unwrap().push(link);
+                    s.notify();
+                }
+                Err(e) => warn(format!("lane {n}: {e}")),
+            }
+        })?;
+        let _ = self.lane_socket.set(socket);
+        Ok((path, Secret(token)))
+    }
+
+    /// Ends the extra lanes after the session: no more joins, the socket removed, and their
+    /// links joined once the client has closed them (at most 10 s).
+    fn end_lanes(&self) {
+        if let Some(s) = self.lane_socket.get() {
+            s.stop();
+            let _ = std::fs::remove_file(&s.path);
+        }
+        self.close_extra();
+        let links = std::mem::take(&mut *self.extra_links.lock().unwrap());
+        let end = Instant::now() + Duration::from_secs(10);
+        for l in links {
+            while !l.finished() && Instant::now() < end {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if l.finished() {
+                let _ = l.join();
+            }
+        }
+    }
+}
+
+/// A frame on an extra lane: pushed contents only (D4).
+fn extra_frame(s: &std::sync::Weak<Shared>, lane: u32, ty: u8, body: &[u8]) -> Result<()> {
+    let msg = LocalMsg::decode(ty, body)?;
+    match (&msg, s.upgrade().and_then(|s| s.fs.get().cloned())) {
+        (LocalMsg::Data(d), Some(fs)) if d.req.is_none() => {
+            fs.on_msg(&msg);
+            Ok(())
+        }
+        _ => Err(Error::Peer(format!("{} on lane {lane}", msg.name()))),
     }
 }
 
@@ -130,6 +215,7 @@ pub fn run(
     )?;
     let h = link.handle();
     let result = session(&h, &shared, &opts);
+    shared.end_lanes();
     // The staged files go now, not with the last reference to the file system.
     if let Some(fs) = shared.fs.get() {
         fs.remove_staging();
@@ -159,11 +245,11 @@ pub fn run(
     result
 }
 
-fn frame(h: &Handle, s: &Shared, opts: &Options, ty: u8, body: &[u8]) -> Result<()> {
+fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Result<()> {
     let msg = LocalMsg::decode(ty, body)?;
     match &msg {
         LocalMsg::Hello(hello) => {
-            acola_proto::hello::settle::<RemoteMsg>(&hello.head, hello.decodes)?;
+            let agreed = acola_proto::hello::settle::<RemoteMsg>(&hello.head, hello.decodes)?;
             let root = workdir::work_root(&opts.home);
             let (work, tree) = workdir::open_tree(&root, &hello.tree_id)?;
             let root = root.clone();
@@ -179,7 +265,10 @@ fn frame(h: &Handle, s: &Shared, opts: &Options, ty: u8, body: &[u8]) -> Result<
                 staging,
                 store::cap(hello.store_size),
                 opts.read_only,
-                Arc::new(Lane(h.clone())),
+                Arc::new(Lane(Router {
+                    zero: h.clone(),
+                    extra: s.extra.clone(),
+                })),
                 Arc::new(CopyThread::new()?),
             );
             let _ = s.fs.set(fs);
@@ -187,6 +276,15 @@ fn frame(h: &Handle, s: &Shared, opts: &Options, ty: u8, body: &[u8]) -> Result<
             let _ = s.fuse_queues.set(fuse_queues(hello.fuse_queues, cpus));
             let _ = s.work.set(work);
             let _ = s.tree.set(tree);
+            let wanted = hello.lanes.unwrap_or(0).min(acola_proto::LANES_MAX - 1);
+            let lanes = if agreed.has(caps::LANES) && wanted > 0 {
+                s.open_lanes(&opts.home, wanted)
+                    .inspect_err(|e| warn(format!("no extra lanes: {e}")))
+                    .ok()
+            } else {
+                None
+            };
+            let (lane_socket, lane_token) = lanes.unzip();
             h.send(Job::message(&RemoteMsg::Hello(RemoteHello {
                 head: HelloHead::ours(OFFER),
                 system: std::env::consts::OS.as_bytes(),
@@ -198,8 +296,9 @@ fn frame(h: &Handle, s: &Shared, opts: &Options, ty: u8, body: &[u8]) -> Result<
                 },
                 cache: None,
                 staging_free: free,
-                lane_token: None,
+                lane_token,
                 decodes: acola_proto::hello::decodes::<LocalMsg>(),
+                lane_socket: lane_socket.as_deref(),
             })));
         }
         LocalMsg::Run(r) => {
@@ -334,6 +433,10 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let finishing = Arc::new(AtomicBool::new(false));
     let uploader = {
         let (fs, stop, finishing, h) = (fs.clone(), stop.clone(), finishing.clone(), h.clone());
+        let router = Router {
+            zero: h.clone(),
+            extra: s.extra.clone(),
+        };
         thread::Builder::new()
             .name("acola-upload".into())
             .spawn(move || {
@@ -343,7 +446,9 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
                     // tick: on a fast link 2 MiB leave in a few milliseconds. A stopped lane
                     // ends the wait at once, so the tick is slept then.
                     if full && !h.stopped() {
-                        h.wait_below(Class::U4, UPLOAD_ROOM / 2, UPLOAD_TICK);
+                        router
+                            .lane(Class::U4)
+                            .wait_below(Class::U4, UPLOAD_ROOM / 2, UPLOAD_TICK);
                     } else {
                         thread::sleep(UPLOAD_TICK);
                     }
@@ -378,7 +483,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
             break Some(build.child.wait()?);
         }
         let signalled = s.signal.lock().unwrap().1.is_some();
-        if h.stopped() {
+        if s.lost(h) {
             platform::kill_build(&mut build.child);
             let _ = build.child.wait();
             break None;
@@ -404,6 +509,10 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let Some(status) = status else {
         stop.store(true, Ordering::SeqCst);
         let _ = uploader.join();
+        // Lane 0 still up: the client waits for EXIT, so the session ends with an error.
+        if !h.stopped() {
+            return Err(Error::Peer("an extra lane ended during the session".into()));
+        }
         return Ok(());
     };
 
@@ -414,10 +523,17 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
             && [Class::U1, Class::U3, Class::U4]
                 .iter()
                 .all(|&c| h.queued(c) == 0)
+            && s.extra.queued(Class::U4) == 0
     };
-    s.wait(h, Duration::from_secs(24 * 3600), drained);
+    let done = s.wait(h, Duration::from_secs(24 * 3600), drained);
     stop.store(true, Ordering::SeqCst);
     let _ = uploader.join();
+    if !done && s.extra.any_stopped() {
+        return Err(Error::Peer("an extra lane ended during the session".into()));
+    }
+    // The extra lanes end before EXIT: the client takes the results as complete once each has
+    // reached its end (change ssh-lanes L7).
+    s.close_extra();
     let stats = fs.stats();
     let mut list: Vec<(&str, u64)> = stats.list();
     list.extend(fuse_meter.list());
@@ -596,6 +712,7 @@ mod tests {
             decodes: Some(acola_proto::hello::Codes::of(&[0x01]).0),
             store_size: None,
             fuse_queues: None,
+            lanes: None,
         })));
         h.close();
         let e = agent.join().unwrap().unwrap_err().to_string();

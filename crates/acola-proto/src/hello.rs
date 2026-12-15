@@ -27,7 +27,7 @@ const _: () =
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
 /// The capabilities this release offers. A feature is used only when both sides offer it (D5).
-pub const OFFER: u64 = caps::ZSTD | caps::FAST_CODEC;
+pub const OFFER: u64 = caps::ZSTD | caps::FAST_CODEC | caps::LANES;
 
 /// Capability bits in HELLO. A peer ignores bits it does not know.
 pub mod caps {
@@ -313,6 +313,7 @@ mod tests {
             staging_free: 1 << 30,
             lane_token: None,
             decodes: None,
+            lane_socket: None,
         }
     }
 
@@ -511,6 +512,7 @@ mod tests {
             decodes: None,
             store_size: Some(1 << 30),
             fuse_queues: Some(2),
+            lanes: Some(3),
         };
         let remote = remote_hello(head(5, 3, b"y", caps::LANES));
         let mut frames = Vec::new();
