@@ -1696,6 +1696,7 @@ ssh_command = ["ssh", "-o", "ProxyCommand=virtctl port-forward --stdio=true vmi/
 | npm, TypeScript | the TypeScript compiler | `npm ci && npx hereby local` | tsc, ESLint |
 | Bun | a Bun-built project, for example Elysia or Hono's monorepo | `bun install && bun run build` | `bun test` |
 | .NET | Jellyfin, or PowerShell | `dotnet build -c Release` | `dotnet format --verify-no-changes` |
+| SwiftPM, cross-built for macOS | Apple's Containerization | `swift build -c release --swift-sdk x86_64-apple-macosx` | — |
 | Python with native extensions | pydantic-core (maturin), or NumPy (Meson) | `uv build --wheel` | Ruff, mypy, pip-audit |
 | all | the whole corpus | — | Trivy, Semgrep |
 
@@ -1714,14 +1715,14 @@ ssh_command = ["ssh", "-o", "ProxyCommand=virtctl port-forward --stdio=true vmi/
   many-core host. [?] Which projects take 5–10 minutes on the Intel Mac client (task 1.5's
   selection), and the sshfs and prototype columns.
 - A second set, timed when their presets come (tool-integration task 2.4): Meson (GLib), Zig
-  (Ghostty), SwiftPM (swift-nio, or SwiftPM itself), sbt (Cats, or the Scala 3 compiler), Mix
+  (Ghostty), sbt (Cats, or the Scala 3 compiler), Mix
   (Plausible Analytics, with Credo and Dialyzer).
 - Later, on hosts that can take them: the Linux kernel (`defconfig`, on a 2-CPU and a many-core
   build host) and the FreeBSD kernel (`GENERIC`, natively on a FreeBSD runner and from Linux through
   `make.py`) (tool-integration T6).
 - Download caches warm, build caches clean. Downloaded dependencies (the Cargo registry and git
   checkouts, Go modules, `~/.m2`, the npm cache, NuGet packages, Gradle's downloaded jars and
-  wrapper) come from the host's own caches, warmed once before timing, so the corpus measures the
+  wrapper, SwiftPM's repository cache with the checkouts in `.build`) come from the host's own caches, warmed once before timing, so the corpus measures the
   tree's traffic, not the registries'. Caches of compiled output (Go's build cache, Gradle's
   transforms and build cache, any target or object directory outside `$obj`) are emptied before
   every timed build, with Gradle's daemon stopped, so no column reuses an earlier build's work.

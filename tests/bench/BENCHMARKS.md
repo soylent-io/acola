@@ -66,7 +66,7 @@ The analysis is in [linux-wan.md](linux-wan.md).
   row with 3f2e4cc (pushes capped at half the store), on 2026-12-14; push counts and those pairs
   are in [linux-wan.md](linux-wan.md). git (Meson), Apache Maven and Linux `defconfig` are queued
   ("…"): their 3f2e4cc runs failed, and the pairs run again once the WAN link is back to its
-  rate of that day.
+  rate of that day. Containerization, added later, is queued too.
 - **LAN acola 26.12.3**: as LAN acola 26.12.0, with release v26.12.3 as client and agent and
   the corpus of the WAN acola push-all column. Over v26.12.1 it keeps OPEN and RELEASE in the
   kernel where it offers `NO_OPEN_SUPPORT` (change fuse-no-open), answers FLUSH with ENOSYS, and
@@ -79,6 +79,7 @@ The analysis is in [linux-wan.md](linux-wan.md).
 |---|---|
 | LAN sshfs | sshfs 3.7.3 with libfuse 3.18.2<br>OpenSSH 10.2p1 `sftp-server` |
 | WAN sshfs | sshfs 3.7.3 with libfuse 3.18.2<br>OpenSSH 10.5p1 `sftp-server` |
+| Containerization | Swift 6.3.3 (swift.org's Ubuntu 24.04 build, through swiftly) with the Swift SDK `macosx`: MacOSX26.5.sdk and swift-6.3.3-RELEASE's macOS runtime; LLVM 21's `ld64.lld` |
 
 The 26.12.0 columns ran after the builder's toolchain environment was rebuilt
 (Python's `build` and `maturin` now come through uv); the Local column predates that, which is
@@ -96,6 +97,7 @@ why some of them are faster than Local.
 | pydantic-core (v2.41.5) | maturin wheel | warm download | — | 104.8 s | 115.7 s (+10%) | 196.0 s (+87%) | 71.2 s (-32%) | 97.0 s (-7%) | 71.3 s (-32%) | 88.0 s (-16%)⁹ | 84.0 s (-20%) | 71.9 s (-31%) |
 | TypeScript (v6.0.3) | npm, hereby | warm download | — | 18.5 s⁴ | 19.7 s (+6%)⁴ | 120.0 s (+549%) | 18.8 s (+2%)⁶ | 22.0 s (+19%) | 19.2 s (+4%) | 35.0 s (+89%)⁹ | 20.0 s (+8%) | 19.8 s (+7%) |
 | TypeScript (v6.0.3) | Bun, hereby | cold | — | 15.4 s | 16.6 s (+8%) | 109.0 s (+608%) | 15.6 s (+1%) | 19.0 s (+23%) | 16.0 s (+4%) | 24.0 s (+56%)⁹ | 19.0 s (+23%) | 16.2 s (+5%) |
+| Containerization (0.60.1), cross-built for macOS x86_64 | SwiftPM, Swift SDK `macosx` | warm download | — | 217.0 s | — | — | — | — | — | — | … | 231.8 s (+7%)¹¹ |
 | **No output dirs on the host** |  |  |  |  |  |  |  |  |  |  |  |  |
 | Apache Maven (v3.10.2) | Maven, `-T 1C` | warm download | — | 23.4 s | ❌ failed¹ | — | 25.6 s (+9%)⁷ | 213.0 s (+810%)⁷ | 25.3 s (+8%)⁷ | 221.0 s (+844%)⁷,⁹ | … | 24.6 s (+5%)¹⁰ |
 | JUnit 5 (v5.14.5) | Gradle, `--parallel` | warm download | — | 123.3 s | 141.1 s (+14%) | — | 124.7 s (+1%) | 270.0 s (+119%) | 124.8 s (+1%) | 251.0 s (+104%)⁹ | 125.0 s (+1%) | 127.6 s (+3%) |
@@ -205,6 +207,9 @@ the link back to the client. What each writes, from a Local build's tree on the 
    of 4,946 (67.9 MB).
 10. The first run failed apache-rat as in footnote 1 (4 unapproved files in `maven-settings`'
     `target/`), after 6.9 s; the time shown is a second run, cold again after `acola --forget`.
+11. `acola --forget` drops the builder's `.build` too, so SwiftPM refills its 30 dependency
+    checkouts from its own cache on the builder within the timed build. A run without the
+    forget, after the warm-up, took 218.4 s (+1%).
 
 ## FUSE requests
 

@@ -118,6 +118,19 @@ warm = "cargo fetch"
 clean = "git clean -fdxq"
 build = "CARGO_TARGET_DIR=$obj python3 -m build --wheel --no-isolation"
 
+# SwiftPM, macOS only (Virtualization): cross-built from Linux with the Swift SDK `macosx` and
+# Swift 6.3.3, the toolchain that SDK fits; `swiftly run … +6.3.3` overrides the repository's
+# `.swift-version` (6.4.3). Its download cache is SwiftPM's ~/.cache/org.swift.swiftpm plus the
+# dependency checkouts in .build, which the clean step keeps.
+[containerization]
+repo = "https://github.com/apple/containerization"
+tag = "0.60.1"
+commit = "a483ade31353f8c61f7ce68582cc51a0f1b06c5b"
+warm = "swiftly run swift package resolve +6.3.3"
+clean = "git clean -fdxq -e /.build && { [ ! -d .build ] || find .build -mindepth 1 -maxdepth 1 ! -name checkouts ! -name repositories ! -name artifacts ! -name workspace-state.json -exec rm -rf {} +; }"
+output_dirs = ".build"
+build = "swiftly run swift build -c release --swift-sdk x86_64-apple-macosx --disable-get-task-allow-entitlement -j $jobs +6.3.3"
+
 # acola's own Rust workspace. The commit is not public yet: its tree is cloned into place
 # from a bundle of this repository. The target directory is on the build host. At that commit the
 # workspace is still in native/.
