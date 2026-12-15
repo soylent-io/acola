@@ -16,6 +16,7 @@ also needs persistent-mode. Tests run on a Windows 11 machine from the user agai
 - [ ] 2.3 Applier (W5): name checks, POSIX-semantics rename, retry on FAT; verify the "Reserved name" scenario, a case collision, and replacing an output an editor holds open
 - [ ] 2.4 Journal and watcher (W6): USN token, CACHE_DELTA, `notify` live events, VALIDATE on gaps and on volumes without a journal; verify the "Warm start on Windows" and "Volume without a journal" scenarios
 - [ ] 2.5 Console (W8): Ctrl-C, Ctrl-Break and console close, UTF-8 output to a console, bytes unchanged to pipes, the autocrlf warning; verify the "Ctrl-C on Windows" and "UTF-8 output" scenarios
+- [ ] 2.6 same-path for a Windows client (change same-path P2, P9): a Windows path (`C:\...`) turns `same_path` off with a notice and the build runs at the host path; verify with a unit test of the client's path and the notice in a build; record whether a mapping is wanted
 
 ## 3. Gate
 
