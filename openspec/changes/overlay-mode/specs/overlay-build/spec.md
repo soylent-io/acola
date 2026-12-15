@@ -1,0 +1,105 @@
+## ADDED Requirements
+
+### Requirement: Opt-in overlay mode
+With `overlay = true` in the tree's `.acola`, acola SHALL run the build on an overlay whose
+lower layer is acola's file system and whose upper layer is on the build host's disk, where the
+build host allows it without privileges; elsewhere it SHALL run the build as without the
+setting and say so once.
+
+#### Scenario: Linux build host that allows it
+- **WHEN** a tree with `overlay = true` builds on a Linux build host that mounts an
+  unprivileged overlay in the agent's user namespace
+- **THEN** `--stats` shows the mode on, and the build's writes reach no FUSE request
+
+#### Scenario: Build host that does not
+- **WHEN** the same tree builds on a host where the overlay cannot be mounted
+- **THEN** the build runs with staging, gives the same results, and stderr has one line saying
+  why the mode is off
+
+### Requirement: Host outputs by pattern
+`host_outputs` in `.acola` SHALL list directories and file globs whose files stay on the build
+host between builds; `output_dirs` SHALL remain an alias. In the overlay mode matching files
+SHALL stay on the host without bind mounts, and only what `returns` names SHALL come back.
+
+#### Scenario: Objects next to sources
+- **WHEN** an in-tree make build with `host_outputs = ["**/*.o"]` runs twice in the overlay
+  mode with no local change
+- **THEN** no `.o` file appears in the local tree, and the second build compiles nothing
+
+#### Scenario: Alias
+- **WHEN** `.acola` lists `output_dirs = ["target"]` only
+- **THEN** `target` stays on the host as with `host_outputs = ["target"]`
+
+### Requirement: Results leave the host
+In the overlay mode every file, directory and deletion the build makes outside host outputs
+SHALL come back to the client, and SHALL then be removed from the host's upper layer, so the
+local tree is what the next build sees.
+
+#### Scenario: Deletion comes back
+- **WHEN** the build removes a tracked file and replaces a directory with a new one of the same
+  name
+- **THEN** locally the file is gone and the directory holds only what the build put there
+
+#### Scenario: A local edit after the build is seen
+- **WHEN** the build rewrites `gen.h`, the user then edits `gen.h` locally, and builds again
+- **THEN** the second build reads the user's `gen.h`
+
+### Requirement: Local edits during an overlay build
+In the overlay mode acola SHALL keep the lower layer as the kernel first cached it while the
+overlay is mounted, and a file both changed by the build and edited locally during it SHALL keep
+the local edit, with the build's file set aside and reported.
+
+#### Scenario: Edit of a file the build also writes
+- **WHEN** the user edits `config.h` while the build rewrites it
+- **THEN** the local `config.h` keeps the edit, the build's version is beside it as
+  `config.h.acola-build-<id>`, and acola reports the conflict
+
+### Requirement: Interrupted builds are reconciled
+After a build in the overlay mode ends by Ctrl-C, a lost connection or a killed agent, the
+next build of the tree SHALL settle every result left on the host before the build starts: copy
+it back where the local file is unchanged since the build read it, remove it where the local
+file already equals it, and keep a locally changed file and report a conflict otherwise. Every
+step SHALL be repeatable.
+
+#### Scenario: Ctrl-C during copy-back
+- **WHEN** the user presses Ctrl-C while results are coming back, and builds again
+- **THEN** before the second build starts every result is in the local tree, and nothing it
+  copied back is left in the upper layer
+
+#### Scenario: Local change before the next build
+- **WHEN** a build is interrupted after writing `a.txt`, the user edits `a.txt` locally, and
+  builds again
+- **THEN** the local edit stays, the build's file is set aside beside it, and acola reports a
+  conflict
+
+### Requirement: Host power loss
+When the build host lost power during a build in the overlay mode, the next build SHALL send
+none of that session's unconfirmed results, SHALL list them, and SHALL warn that host outputs
+written in that session may be torn.
+
+#### Scenario: Power cut mid-build
+- **WHEN** the build host loses power while the build rewrites a lockfile, and the next build
+  of the tree starts after the reboot
+- **THEN** the local lockfile is unchanged, acola lists the dropped results, and warns about
+  host outputs
+
+### Requirement: Client power loss
+In the overlay mode the client SHALL make each result durable before confirming it, so a file
+in the local tree is the build's whole file or the file it had before, and SHALL remove its own
+leftover temporary files at the next session's start.
+
+#### Scenario: Power cut while applying
+- **WHEN** the client loses power while results are being applied, and builds again after the
+  reboot
+- **THEN** no temporary file of acola is left in the tree, every result is whole or absent,
+  and the second build reconciles the rest
+
+### Requirement: One overlay build per tree
+acola SHALL run at most one build of a tree in the overlay mode on a build host at a time; a
+second SHALL wait and say why.
+
+#### Scenario: Two builds of one tree
+- **WHEN** a second build of a tree in the overlay mode starts on the same host while the first
+  runs
+- **THEN** it says that another build of the tree holds the host's copy and starts when the
+  first has finished

@@ -1,0 +1,253 @@
+# Design: overlayfs mode for Linux build hosts
+
+## Context
+
+- Today (native-protocol D13, D23, D25): the build's writes go through acola's FUSE file system
+  into `~/.acola/work/<tree id>/staging/<session>/` and come back to the client 100 ms after
+  their last close; `output_dirs` are bind mounts in the build's namespace from
+  `~/.acola/work/<tree id>/output/` that never come back unless `returns` names them. A staged
+  file of a killed session goes with the next session, unsent.
+- overlayfs can be mounted without privileges in a user namespace since Linux 5.11 with
+  `userxattr`: its xattrs are `user.overlay.*` on the upper layer [?] task 1.1.
+- With `userxattr` the kernel turns `redirect_dir` to `nofollow` and `metacopy` off [?] task
+  1.1: renaming a directory that exists in the lower layer then fails with EXDEV, and any
+  copy-up, a `chmod` or `touch` too, copies the whole file.
+- `index` needs file handles of the lower layer, which acola's FUSE file system does not give
+  [?] task 1.1; without it a copy-up breaks hard links of the lower layer: the build's write to
+  one name does not reach the other.
+- Unprivileged overlayfs creates whiteouts (character device 0/0) itself; the kernel allows
+  that device without `CAP_MKNOD` since 5.8 [?] task 1.1.
+- A FUSE file system is accepted as a lower layer, and overlayfs calls its `d_revalidate` for
+  entries not copied up [?] task 1.2. The kernel documentation calls changes to a layer while
+  mounted undefined, "though it will not result in a crash or deadlock".
+- The upper and work directories must be on one file system that has `user.*` xattrs and
+  `RENAME_WHITEOUT` (ext4, XFS, btrfs; tmpfs from 6.6) [?] task 1.3.
+- A process killed or a connection lost leaves the upper layer's files as written (the page
+  cache stays); a power loss can leave files the build wrote 0 bytes long or torn, and the
+  workdir with leftovers.
+- `/proc/sys/kernel/random/boot_id` changes at every boot.
+
+## Goals / Non-Goals
+
+- Goals: in-tree builds keep objects on the host; writes at disk speed; after any interrupt or
+  power loss on either side, the next build starts from a known state, no torn file replaces a
+  good local file, and no local edit stays hidden behind the host's copy of a file that comes
+  back.
+- Non-goals: the mode on FreeBSD or macOS hosts (no overlayfs; staging stays); privileged
+  overlay features (`redirect_dir`, `metacopy`, `index`); two builds of one tree at once in the
+  mode.
+
+## Decisions
+
+### V1. Turning the mode on, and the mount stack
+
+- `overlay = true` in `.acola` turns the mode on; it is a project setting, read by the agent
+  through the mount as `output_dirs` is today. Off by default; task 6.2 decides whether
+  presets turn it on.
+- In the build's namespace the agent mounts acola's FUSE file system read-only at
+  `~/.acola/work/<tree id>/lower` and the overlay at the mount path `src` (D24), with
+  `lowerdir=lower`, `upperdir=upper`, `workdir=ovl-work` (both under the tree's directory) and
+  `userxattr`. The mount path stays the same, so absolute paths in outputs stay valid.
+- The overlay never writes the lower layer, so the FUSE mount is read-only: staging, journaling
+  of writes and fuse-no-open's append invalidations are unused in the mode.
+- No probe of the kernel version: the agent tries the mount. Any failure (an older kernel, an
+  upper file system without `user.*` xattrs, a lower layer refused) falls back to staging for
+  the session with one line on stderr and `overlay=off <reason>` in `--stats`. The fallback
+  never fails a build that staging can run.
+- Before mounting, with the tree's lock held (V8), the agent empties `ovl-work`: it may hold
+  leftovers of a power loss, and nothing in it is needed.
+
+### V2. Host outputs by pattern
+
+- `host_outputs` lists what stays on the host: directories (as `output_dirs` today, with its
+  forms: paths, globs in the last component, `{ marker, dir }`) and file globs with `**`
+  (`"**/*.o"`, `"**/.deps"`, matched against the path from the tree root). `output_dirs` stays
+  an alias; both may be given, and their entries add up. Presets fill it as they fill
+  `output_dirs` (tool-integration T3).
+- In the overlay mode nothing is bind-mounted: matching entries are written to the upper layer
+  by the kernel and stay there. A directory entry's upper directory is made opaque when the
+  agent first creates it (before the mount), so local content under it stays hidden from the
+  build, as the bind mount hides it today. A file glob hides nothing: a local file that matches
+  is read from the client until the build writes it.
+- In staging mode directory entries keep their bind mounts; file globs have no effect there,
+  with a warning naming them: their files come back as other results do.
+- `returns` applies to host outputs as to output directories: a matching file comes back and
+  also stays in the upper layer.
+- Switching the mode moves directory entries between `output/` and the upper layer (renames on
+  one file system), so warm state stays.
+
+### V3. Copy-back
+
+- What comes back: every upper entry that matches no host output pattern (or matches
+  `returns`): regular files and symlinks with their mode and the build's mtime, new directories,
+  whiteouts as deletions, opaque directories as the deletion of every lower entry beneath them
+  that the upper directory does not hold. Directory times do not come back, as in staging mode.
+  A file renamed by the build comes back as a new file and a deletion: overlayfs keeps no
+  rename. Files of the upper layer sharing an inode come back as hard links.
+- The agent reads the upper layer directly, never through the overlay, and never writes it while
+  the overlay is mounted.
+- Streaming: the agent watches every upper directory outside directory host outputs with
+  inotify (`IN_CLOSE_WRITE`, `IN_MOVED_TO`, `IN_CREATE`, `IN_DELETE`, `IN_ATTRIB` for the opaque
+  xattr), adding a watch to each new directory and listing it after adding the watch. A file is
+  sent 100 ms after its last close or move, as D13 sends; a change during the read (size or
+  mtime moved, or an event) sends it again. The client applies during the build, as today.
+- At the build's end the agent unmounts the overlay, scans the upper layer, which is the truth,
+  and sends what the stream missed or sent stale. Without inotify (a watch limit, a queue
+  overflow) everything goes at the end.
+- Removal: an entry leaves the upper layer only once the client confirmed it (V5) and the
+  overlay is unmounted: whiteouts and copied-back files are removed, the opaque xattr is taken
+  off directories that stay (they hold host outputs), and upper directories left with neither
+  host outputs nor a reason to stay go, deepest first. Then the lower layer, now the local
+  tree with the results, is what the next build sees.
+- D25's kept outputs still apply to files that came back.
+
+### V4. Base versions
+
+- The base of an upper entry is what the client had at that path when the build changed it:
+  the version (file id, birth time, mtime, size, D3) the agent last served for the path in the
+  session, with the content's hash where the agent holds it, or "absent" for a path the agent
+  answered ENOENT for or never served under a listed parent.
+- The agent learns of a copy-up, a new file, a whiteout or an opaque directory from the watch
+  and appends `(path, base)` to the tree's journal `~/.acola/work/<tree id>/overlay/journal`;
+  without the watch it writes the bases at the end from its node table. Records are batched
+  and fsynced before the agent sends the entry's content or deletion. The journal, not xattrs
+  on upper files, because the upper layer is not written while mounted and one fsync covers a
+  batch.
+- After a confirmed apply, the entry's base becomes what the client reported (APPLIED carries
+  the local version after the apply, as D25 does): a file rewritten after it came back is
+  compared with what the client has now.
+- An upper entry without a record (the agent died before writing it, or a pattern removed from
+  `host_outputs` releases files that were kept) has an unknown base.
+
+### V5. Phases
+
+Each pending entry is in one phase, recorded in the journal:
+
+| Phase | Reached when | The step to repeat after an interrupt |
+|---|---|---|
+| based | base record fsynced | send |
+| sent | content or deletion queued to the client | reconcile (V6) |
+| applied | the client's confirmation fsynced in the journal | remove from upper |
+| removed | removed from upper, the directory fsynced | none; the record is dropped at compaction |
+
+- The client applies by temporary file (D13's `.acola-<content id>-<random>.tmp`), `fsync`,
+  atomic rename, `fsync` of the directory, and only then confirms. On macOS `fsync` does not
+  reach the disk: a file gets `F_BARRIERFSYNC` before its rename, and the client issues one
+  `F_FULLFSYNC` before each batch of confirmations [?] task 4.1 measures the cost.
+- Before it creates a temporary file, the client records its path in
+  `<data directory>/pending-<tree id>` (fsynced); at the start of every session of the tree it
+  removes the temporary files listed there, then clears the list. This closes D13's open point
+  of temporary files left by a killed acola, for this mode.
+- Every step is repeatable: sending an applied file again meets "client equals upper" (V6);
+  removing a removed entry finds nothing.
+
+### V6. Reconcile at the next build's start
+
+- At the start of a session in the mode, with the tree's lock held and before the mount, the
+  agent reads the journal and scans the upper layer for entries outside host outputs. If any
+  are pending, it sends their paths with their bases and the upper content's hash; the client
+  answers per entry from its tree:
+
+| Client's file at the path | Verdict |
+|---|---|
+| equals the base | copy back (V3), then remove |
+| equals the upper entry (content and mode, or both absent) | remove |
+| neither (changed locally since the base) | keep the local file; the upper file goes beside it as D13's `<name>.acola-build-<content id>`; remove; report a conflict |
+| unknown base, client absent | copy back, then remove |
+| unknown base, client present and differs | as "neither" |
+
+- Deletions follow the same table: a whiteout over a file that equals its base removes it; one
+  over a changed file keeps it and reports. Setting the build's file aside, as D13 does for a
+  file edited during the build, means an interrupt never loses the build's output without the
+  user seeing it.
+- A partial file from an interrupted build comes back as it is, as a killed local build leaves
+  it.
+- Then host outputs are checked: a kept file whose path the client reports changed since the
+  last session (D11's delta, or a version check where the delta cannot tell) is dropped from
+  the upper layer, so a local file that matches a glob is not hidden by an older host copy. A
+  kept entry whose parent directory is gone from the client goes too.
+- The verdicts and conflicts appear on stderr and in `--stats` (`reconciled`, `conflicts`).
+
+### V7. Blackouts
+
+- Session marker: before the mount the agent writes `~/.acola/work/<tree id>/overlay/session`
+  holding the boot id and the start time, fsyncs it and its directory. At a clean end, after the
+  last removal, it calls `syncfs` on the upper file system, so host outputs are on disk, then
+  removes the marker and fsyncs the directory.
+- At the next start, a marker with the current boot id means an interrupt (Ctrl-C, client gone,
+  agent killed): reconcile as V6. A marker with another boot id means the host lost power during
+  that session: its entries in phase based or sent, and upper entries without a record, are
+  dropped without being sent and listed on stderr. Their files may be 0 bytes or torn, and must
+  not replace good local files such as a lockfile. Entries in phase applied are only removed.
+- Host outputs stay after a power loss, with a warning that files written in the lost session
+  may be torn; if that build then fails, acola offers a one-shot cleanup of the tree's host
+  outputs (V9). Files from earlier sessions were synced at their clean end.
+- The journal and the marker are written by temporary file or append, then fsynced, before the
+  agent acts on them, so after a reboot every entry is in a known phase. A torn last journal
+  record (checked by its length and checksum) is dropped as never written.
+- Client power loss is a disconnect for the host: the session ends as for Ctrl-C, and the next
+  build reconciles. The client's files are whole or absent (V5). Both down: each side recovers
+  as above, the host by the boot id, the client by its temp-file list.
+
+### V8. One build per tree
+
+- A session in the mode takes `~/.acola/work/<tree id>/overlay/lock` exclusively (`flock`)
+  from before the reconcile until its last removal, besides D24's shared tree lock. A second
+  session of the tree waits for it, saying which session holds it. Expiry and `--forget` take
+  the tree lock as today, which the session holds.
+
+### V9. Local edits while mounted
+
+- While the overlay is mounted the agent holds every FUSE invalidation of the lower layer (D11's
+  INVAL, persistent mode's watcher): the kernel's cached entries, attributes and pages stay as
+  the build first saw them, so the overlay's view does not change under it. A lookup or read
+  the kernel had not cached reaches the agent and gets the client's current version.
+- So an edit during the build is seen by the build where the kernel had not cached the file,
+  and not where it had; remote-tree-view's "Local edits during a build" does not hold in the
+  mode. After the build the invalidations are dropped with the mount. A file the build changed
+  and the user edited meanwhile is a conflict at copy-back (V6's third row, D13's check).
+- Holding invalidations rather than sending them avoids overlayfs's undefined case. Task 1.2
+  checks what sending them would do; if overlayfs only revalidates entries not copied up, as
+  expected, sending could become the default later.
+
+### V10. Cleanup offer
+
+- After a host power loss, when the next build fails, acola prints the command that drops the
+  tree's host outputs on that host (`acola --drop-outputs [HOST]`), which removes them under
+  the tree's lock at the next session's start; it runs only when the user runs it.
+
+### V11. Protocol
+
+- New: `PENDING` (agent → client: path, base, upper hash, kind) and `VERDICTS` (client →
+  agent), before the build starts; APPLIED gains a flag saying its files were fsynced and
+  renamed (V5). Negotiated (native-protocol D5): with a peer that lacks them the mode is off,
+  with a notice. Whether an older agent rejects `.acola` with the new keys or ignores them [?]
+  task 2.2; either way it must not build with file globs taken as directories.
+
+## Risks / Trade-offs
+
+- [Renaming a directory of the lower layer fails with EXDEV] → `mv` copies instead; tools that
+  call `rename(2)` on a source directory fail. Builds rarely rename directories they did not
+  make; task 1.1 lists what fails, and task 6.2's corpus runs show whether any build does.
+- [Every copy-up copies the whole file, a `chmod` too] → files the build changes are outputs or
+  generated sources; large lower files appended to are read whole once.
+- [Hard links of the lower layer split at copy-up] → the build writing one name of a linked
+  source file is rare; reported in docs.
+- [The lower layer frozen in the kernel's cache during the build] → V9; staging stays the
+  default.
+- [Results come back late when inotify cannot keep up] → all at the end, the same results.
+- [More fsyncs on the client] → only in the mode; task 4.1 measures them.
+- [Upper layer content at rest] → as staging and output directories today: results until they
+  come back, and host outputs; remote-tree-view's rule names the upper layer in the mode.
+
+## Verification
+
+- Unit tests with fakes (a filesystem that can drop unsynced writes, a clock, a boot id): the
+  reconcile table, the phases, the boot-id check, torn files and torn journal records, the
+  client's temp-file list.
+- Crash injection: the agent and the client killed at each phase, and a power loss of the host,
+  the client and both, simulated by dropping unsynced writes in the fake (task 5.1); kills on a
+  Linux build host (task 5.2).
+- Host checks only for kernel behaviour (group 1): overlay over FUSE in a user namespace,
+  whiteouts, copy-up, `redirect_dir`, inotify on the upper layer, lower changes while mounted.
+- Measurement against staging (task 6.2, native-protocol task 9.5).
