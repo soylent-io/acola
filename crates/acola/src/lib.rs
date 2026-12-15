@@ -121,7 +121,7 @@ fn agent_output_dirs(src: &Path) -> Result<(), Box<dyn std::error::Error>> {
 /// `acola-agent --same-path WORK SRC`, in the build's namespaces: gives the build the client's
 /// path where it can, and prints the directory the build runs below.
 fn agent_same_path(work: &Path, src: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        // The agent runs on Linux only: elsewhere the build stays at `src`.
+    // The agent runs on Linux only: elsewhere the build stays at `src`.
     #[cfg(target_os = "linux")]
     let base = acola_remote::samepath::helper(work, src)?;
     #[cfg(not(target_os = "linux"))]
@@ -546,7 +546,7 @@ fn run_build(
     {
         let _ = writeln!(
             err,
-            "acola: same_path is off: the agent on {host} is too old; update it with `acola --install {host}`"
+            "acola: same_path is off: the agent on {host} did not say how the build saw the tree; it is too old (`acola --install {host}` updates it), or the build stopped before"
         );
     }
     let hints = if log_waits {
@@ -786,7 +786,7 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
     lines.extend(fuse_line(&o.stats));
     lines.push(format!(
         "same_path: {}",
-        same_path_got(&o.stats).unwrap_or("off: the agent is too old for same_path")
+        same_path_got(&o.stats).unwrap_or("off: not reported by the agent")
     ));
     lines.extend(fuse_requests_line(&o.stats, o.elapsed));
     for c in &o.classes {

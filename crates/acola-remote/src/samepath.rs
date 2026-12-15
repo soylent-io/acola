@@ -27,6 +27,8 @@ const SYSTEM: &[&str] = &[
 ];
 /// Why the path is off when the client did not ask for it.
 const NOT_ASKED: &str = "not asked by the client";
+/// Why a tree from before same-path stays at the host path.
+const KEPT: &str = "kept the host path of a tree built before same_path";
 
 /// The agent's request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,16 +41,18 @@ pub struct Request {
 
 impl Request {
     /// The request for a session of the tree at `work`, the client having asked for `asked`.
-    /// A tree with host state from before same-path, which never recorded a path, keeps the
-    /// host path unless the setting was explicit (design.md P1).
+    /// A tree with host state from before same-path, which has no request, keeps the host path
+    /// unless the setting was explicit (design.md P1).
     pub fn for_tree(work: &Path, asked: Option<PathBuf>, explicit: bool) -> Request {
-        // Every session of an agent with same-path writes the request first.
-        let older = work.join("src").exists() && !work.join(REQUEST).exists();
+        // Every session of an agent with same-path writes the request first; a kept tree's
+        // request says so, for the next session to keep it too.
+        let older = match fs::read(work.join(REQUEST)) {
+            Ok(b) => Request::decode(&b).is_some_and(|r| r.path == Err(KEPT.into())),
+            Err(_) => work.join("src").exists(),
+        };
         let path = match asked {
             None => Err(NOT_ASKED.into()),
-            Some(_) if older && !explicit => {
-                Err("kept the host path of a tree built before same_path".into())
-            }
+            Some(_) if older && !explicit => Err(KEPT.into()),
             Some(p) => Ok(p),
         };
         Request { explicit, path }
@@ -332,17 +336,16 @@ pub fn note_made(work: &Path, dirs: &[PathBuf]) -> io::Result<()> {
     f.write_all(&buf)
 }
 
-/// Records the path the build sees; returns the one the last session saw, if it differs.
-pub fn record(work: &Path, seen: &Path) -> io::Result<Option<PathBuf>> {
-    let path = work.join(RECORD);
-    let last = fs::read(&path)
+/// The path the tree's last build saw, or the one this session's build is getting.
+pub fn recorded(work: &Path) -> Option<PathBuf> {
+    fs::read(work.join(RECORD))
         .ok()
-        .map(|b| PathBuf::from(OsString::from_vec(b)));
-    if last.as_deref() == Some(seen) {
-        return Ok(None);
-    }
-    fs::write(&path, seen.as_os_str().as_bytes())?;
-    Ok(last)
+        .map(|b| PathBuf::from(OsString::from_vec(b)))
+}
+
+/// Records `seen` as the tree's path: another tree's expiry keeps the directories on it.
+pub fn record(work: &Path, seen: &Path) -> io::Result<()> {
+    fs::write(work.join(RECORD), seen.as_os_str().as_bytes())
 }
 
 /// The agent's side before the build starts: writes the request for the tree at `work`, the
@@ -363,10 +366,11 @@ pub fn outcome(work: &Path) -> Option<String> {
 }
 
 /// Writes what the build got and the path it saw, and says on stderr when that path changed
-/// since the last session.
-fn report(work: &Path, base: &Path, got: &str) -> io::Result<()> {
+/// from `last`, the one the last session saw.
+fn report(work: &Path, base: &Path, got: &str, last: Option<PathBuf>) -> io::Result<()> {
     fs::write(work.join(GOT), got)?;
-    if let Some(last) = record(work, base)? {
+    record(work, base)?;
+    if let Some(last) = last.filter(|l| l != base) {
         eprintln!(
             "acola: the build's path changed from {} to {}: output directories may hold paths of the old one (`acola --forget HOST` drops the tree's state on the host)",
             last.display(),
@@ -375,8 +379,6 @@ fn report(work: &Path, base: &Path, got: &str) -> io::Result<()> {
     }
     Ok(())
 }
-
-
 
 #[cfg(target_os = "linux")]
 pub use linux::{RealHost, helper};
@@ -476,12 +478,17 @@ mod linux {
                 explicit: false,
                 path: Err(NOT_ASKED.into()),
             });
+        let last = recorded(work);
+        // Recorded before it is planned, so that no other tree's expiry removes it meanwhile.
+        if let Ok(p) = &req.path {
+            record(work, p)?;
+        }
         let got = req
             .path
             .map_err(Off::Fallback)
             .and_then(|p| give(work, src, p));
         match got {
-            Ok((p, got)) => report(work, &p, got).map(|()| p),
+            Ok((p, got)) => report(work, &p, got, last).map(|()| p),
             Err(Off::Fallback(why)) => {
                 if req.explicit {
                     eprintln!(
@@ -489,7 +496,7 @@ mod linux {
                         src.display()
                     );
                 }
-                report(work, src, &format!("off: {why}")).map(|()| src.to_path_buf())
+                report(work, src, &format!("off: {why}"), last).map(|()| src.to_path_buf())
             }
             Err(Off::Fatal(why)) => {
                 fs::write(work.join(GOT), format!("off: {why}"))?;

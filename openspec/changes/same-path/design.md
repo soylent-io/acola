@@ -67,7 +67,8 @@
     of two clients at different paths share fewer entries. Today each tree has its own host path,
     which shares none.
 - Existing trees: a tree whose host state has `src` but no same-path request (P11) was built
-  before this change, at the host path. It keeps the host path, and the agent records that, until `.acola` or
+  before this change, at the host path; the request it then gets says it kept that path, so later
+  sessions keep it too. It keeps the host path, and the agent records that, until `.acola` or
   `config.toml` sets `same_path` explicitly or `acola --forget` drops its state. An upgrade never
   turns stale caches into build failures (clang's module cache, SwiftPM's `.build`).
 - The client sends the path in RUN unless the setting is off (P8).

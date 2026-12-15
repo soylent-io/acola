@@ -270,11 +270,11 @@ fn requests_round_trip() {
 }
 
 #[test]
-fn records_say_when_the_path_changed() {
+fn records_hold_the_last_path() {
     let t = tempfile::tempdir().unwrap();
-    assert_eq!(record(t.path(), Path::new("/a")).unwrap(), None);
-    assert_eq!(record(t.path(), Path::new("/a")).unwrap(), None);
-    assert_eq!(record(t.path(), Path::new("/b")).unwrap(), Some(p("/a")));
+    assert_eq!(recorded(t.path()), None);
+    record(t.path(), Path::new("/a")).unwrap();
+    assert_eq!(recorded(t.path()), Some(p("/a")));
 }
 
 #[test]
@@ -317,7 +317,11 @@ fn a_tree_from_before_keeps_the_host_path_unless_explicit() {
     fs::create_dir(w.path().join("src")).unwrap();
     assert!(req(false).unwrap_err().contains("kept the host path"));
     assert_eq!(req(true), Ok(p("/Users/u/proj")));
-    // Once a session of this agent ran, the default applies.
+    // Later sessions keep it, as the last request says.
+    let kept = Request::for_tree(w.path(), asked(), false);
+    fs::write(w.path().join(REQUEST), kept.encode()).unwrap();
+    assert!(req(false).unwrap_err().contains("kept the host path"));
+    // Once a session took the client's path, or was off for another reason, the default applies.
     fs::write(w.path().join(REQUEST), "off\ndefault\nx").unwrap();
     assert_eq!(req(false), Ok(p("/Users/u/proj")));
 }
