@@ -131,7 +131,8 @@ if $proto; then
 	skip "separate stdout and stderr" "prototype: the build's stdout goes to stderr, stdout carries SFTP"
 else
 	run smoke "$host" sh -c 'echo OUT; echo ERR >&2' >"$tmp/o" 2>"$tmp/e"
-	check "separate stdout and stderr" test "$(cat "$tmp/o")/$(cat "$tmp/e")" = OUT/ERR
+	# acola's own notices (a host that refuses the overlay mode) are not the build's output.
+	check "separate stdout and stderr" test "$(cat "$tmp/o")/$(grep -v '^acola: ' "$tmp/e")" = OUT/ERR
 fi
 
 # The file is there in one run (else exit 3), and gone in the next.

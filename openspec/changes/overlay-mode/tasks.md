@@ -42,7 +42,7 @@ many-core Linux build host over a LAN link. Everything else is unit tests with f
 
 ## 6. Smoke suite, measurement and docs
 
-- [ ] 6.1 The smoke suite with `overlay = true` against a Linux build host that allows the mode, and against one that does not; verify the same results as without it (0 failed) (2026-12-15, partly: 0 failed against a Linux build host that allows the mode; a host that does not is still to do)
+- [x] 6.1 The smoke suite with `overlay = true` against a Linux build host that allows the mode, and against one that does not; verify the same results as without it (0 failed) (2026-12-15: 0 failed against a Linux build host that allows the mode, and against the same host with the agent's `mount` refusing `-t overlay`, which stands in for a kernel without unprivileged overlayfs: every build ran plain, said why on stderr and in `--stats` (`overlay: off, refused by the host`); the smoke check of separate streams skips acola's own `acola: ` lines; a kernel that refuses the mount itself is task 7.3)
 - [ ] 6.2 Measurement, native-protocol task 9.5: over a LAN link to a many-core Linux build host, the Rust workspace (cold, then warm) with `target` as a host output, and an in-tree build (Linux `defconfig`) with `**/*.o` and the kernel's generated dot files as host outputs, each with staging and with the mode (counter: wall time, bytes back to the client, the results line, FUSE requests; failures); record in native-protocol D23 and decide whether presets turn the mode on where it is faster with no failures (2026-12-15, partly: measured and recorded in D23, 12 runs without failures; the presets decision is still to do)
 - [ ] 6.3 Docs: the mode, `outputs`, reconcile messages and `--drop-outputs` in `docs/usage.md`; D13, D23 and D24 updated to point here; verify the examples run as written against a Linux build host (2026-12-15, partly: docs/usage.md "Overlay mode"; the D13, D23 and D24 pointers are still to do)
 
@@ -50,3 +50,4 @@ many-core Linux build host over a LAN link. Everything else is unit tests with f
 
 - [ ] 7.1 Task 6.2 over a WAN link from the same client
 - [ ] 7.2 Task 4.1's apply cost on an Apple Silicon client
+- [ ] 7.3 Task 6.1 against a Linux build host whose kernel refuses the unprivileged mount (older than 5.11, or user namespaces without overlayfs)

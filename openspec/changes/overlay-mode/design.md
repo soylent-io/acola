@@ -55,7 +55,7 @@
   of writes and fuse-no-open's append invalidations are unused in the mode.
 - No probe of the kernel version: the agent tries the mount. Any failure (an older kernel, an
   upper file system without `user.*` xattrs, a lower layer refused) falls back to staging for
-  the session with one line on stderr and `overlay=off <reason>` in `--stats`. The fallback
+  the session with one line on stderr and `overlay: off, refused by the host` in `--stats`. The fallback
   never fails a build that staging can run.
 - Before mounting, with the tree's lock held (V8), the agent empties `ovl-work`: it may hold
   leftovers of a power loss, and nothing in it is needed.

@@ -647,6 +647,8 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     list.push(("fuse_no_open", fs.no_open() as u64));
     list.extend(pulled.iter().flat_map(|c| c.list()));
     list.extend(overlay::stats(mounted, &started, back.as_ref()));
+    // Asked for, but the host refused the mount; ns.sh said why on stderr.
+    list.push(("overlay_refused", (want_overlay && !mounted) as u64));
     // One entry per FUSE option the kernel did not grant; an older client ignores them.
     let skipped: Vec<String> = fuse_skipped
         .lock()

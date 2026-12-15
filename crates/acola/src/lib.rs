@@ -638,7 +638,7 @@ fn run_build(
     Ok(outcome.code())
 }
 
-/// The overlay mode's line, for a build that ran in it or settled an earlier one.
+/// The overlay mode's line, for a build that ran in it, settled an earlier one, or was refused it.
 fn overlay_line(stat: &dyn Fn(&str) -> u64) -> Option<String> {
     let names = [
         "overlay",
@@ -646,12 +646,17 @@ fn overlay_line(stat: &dyn Fn(&str) -> u64) -> Option<String> {
         "overlay_conflicts",
         "overlay_reconciled",
         "overlay_lost",
+        "overlay_refused",
     ];
-    let [on, sent, conflicts, reconciled, lost] = names.map(stat);
-    (on + reconciled + lost + conflicts > 0).then(|| {
+    let [on, sent, conflicts, reconciled, lost, refused] = names.map(stat);
+    (on + reconciled + lost + conflicts + refused > 0).then(|| {
+        let mode = match (on, refused) {
+            (1.., _) => "on",
+            (0, 1..) => "off, refused by the host",
+            _ => "off",
+        };
         format!(
-            "overlay: {}, {sent} copied back, {conflicts} conflicts, {reconciled} reconciled, {lost} lost",
-            if on > 0 { "on" } else { "off" }
+            "overlay: {mode}, {sent} copied back, {conflicts} conflicts, {reconciled} reconciled, {lost} lost"
         )
     })
 }
@@ -1346,6 +1351,11 @@ mod tests {
         assert_eq!(
             overlay_line(&some).unwrap(),
             "overlay: on, 3 copied back, 0 conflicts, 0 reconciled, 0 lost"
+        );
+        let refused = |n: &str| (n == "overlay_refused") as u64;
+        assert_eq!(
+            overlay_line(&refused).unwrap(),
+            "overlay: off, refused by the host, 0 copied back, 0 conflicts, 0 reconciled, 0 lost"
         );
     }
 
