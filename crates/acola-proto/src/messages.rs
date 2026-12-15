@@ -252,7 +252,7 @@ protocol! {
             env: Vec<EnvVar<'a>>;
             /// The client's umask, which the build runs under; absent: the agent's own.
             1 => umask: u32,
-                        /// Log the build's waits on the link and send them in EXIT (push hints); absent:
+                                    /// Log the build's waits on the link and send them in EXIT (push hints); absent:
             /// none.
             2 => log_waits: bool,
             /// The client's canonical tree root path, for the build to see the tree at (change

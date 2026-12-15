@@ -156,7 +156,7 @@ pub fn forget(work_root: &Path, id: &[u8; 16]) -> io::Result<bool> {
     }
 }
 
-fn is_tree_id(name: &str) -> bool {
+pub(crate) fn is_tree_id(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

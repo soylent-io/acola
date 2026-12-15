@@ -66,8 +66,8 @@
   - Host caches outside the tree (ccache, sccache, Go's build cache) name client paths, so trees
     of two clients at different paths share fewer entries. Today each tree has its own host path,
     which shares none.
-- Existing trees: a tree whose host state has no `mount-path` record (P6) was built before this
-  change, at the host path. It keeps the host path, and the agent records that, until `.acola` or
+- Existing trees: a tree whose host state has `src` but no same-path request (P11) was built
+  before this change, at the host path. It keeps the host path, and the agent records that, until `.acola` or
   `config.toml` sets `same_path` explicitly or `acola --forget` drops its state. An upgrade never
   turns stale caches into build failures (clang's module cache, SwiftPM's `.build`).
 - The client sends the path in RUN unless the setting is off (P8).
@@ -240,6 +240,8 @@ Where the implementation differs from P1–P10; the decisions above stand otherw
   symlinked component's whole target when the rest of the path can be made there
   (`/home -> var/home`: `/var/home` bound at `/home`), and builds a view of it only where it
   cannot.
+- `same_path` in `acola-tools`' `Settings` is gone: the client resolves `.acola` over the
+  host's `config.toml` entry (`acola-link`'s `HostSettings`) itself.
 - Directories the agent made are removed at expiry and `--forget` when empty and when no other
   tree on the host lists them or saw a path below them (`mount-path`), so a running build of
   another tree at the same client path keeps its mount point.

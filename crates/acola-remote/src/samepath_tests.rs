@@ -281,7 +281,7 @@ fn records_say_when_the_path_changed() {
 fn release_removes_only_empty_unneeded_directories() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().join("work");
-    let (a, b) = (work.join("a"), work.join("b"));
+    let (a, b) = (work.join("a".repeat(32)), work.join("b".repeat(32)));
     let host = root.path().join("host");
     let made = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(|n| host.join(n)).collect() };
     for d in [&a, &b] {
@@ -313,11 +313,11 @@ fn a_tree_from_before_keeps_the_host_path_unless_explicit() {
     // A new tree.
     assert_eq!(req(false), Ok(p("/Users/u/proj")));
     assert!(Request::for_tree(w.path(), None, false).path.is_err());
-    // Host state from an agent before same-path: `src` without a record.
+    // Host state from an agent before same-path: `src` without a request.
     fs::create_dir(w.path().join("src")).unwrap();
     assert!(req(false).unwrap_err().contains("kept the host path"));
     assert_eq!(req(true), Ok(p("/Users/u/proj")));
-    // Once a session recorded a path, the default applies.
-    fs::write(w.path().join(RECORD), "/x").unwrap();
+    // Once a session of this agent ran, the default applies.
+    fs::write(w.path().join(REQUEST), "off\ndefault\nx").unwrap();
     assert_eq!(req(false), Ok(p("/Users/u/proj")));
 }

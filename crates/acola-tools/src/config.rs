@@ -122,7 +122,6 @@ impl PushFiles {
 pub struct Settings {
     pub store: Store,
     pub store_fallback: Store,
-    pub same_path: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -252,7 +251,6 @@ impl Config {
         Settings {
             store: pick(self, host, |c| c.output_store).unwrap_or_default(),
             store_fallback: pick(self, host, |c| c.output_store_fallback).unwrap_or_default(),
-            same_path: pick(self, host, |c| c.same_path).unwrap_or_default(),
         }
     }
 }

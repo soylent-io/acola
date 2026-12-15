@@ -419,7 +419,6 @@ fn config_parses() {
         Settings {
             store: Store::Encrypted,
             store_fallback: Store::Tmpfs,
-            same_path: true
         }
     );
     assert!(back(&p, "out/fw.bin", false));
@@ -514,19 +513,15 @@ fn top_level_output_dirs_take_top_level_returns() {
 fn store_resolution() {
     let host = Config::parse("output_store = \"tmpfs\"\nsame_path = true").unwrap();
     let tree_cfg = Config::parse("output_store = \"encrypted\"\nsame_path = false").unwrap();
-    let s = |store, same_path| Settings {
+    let s = |store| Settings {
         store,
         store_fallback: Store::Disk,
-        same_path,
     };
-    assert_eq!(tree_cfg.settings(Some(&host)), s(Store::Encrypted, false));
-    assert_eq!(
-        Config::default().settings(Some(&host)),
-        s(Store::Tmpfs, true)
-    );
+    assert_eq!(tree_cfg.settings(Some(&host)), s(Store::Encrypted));
+    assert_eq!(Config::default().settings(Some(&host)), s(Store::Tmpfs));
     assert_eq!(Config::default().settings(None), Settings::default());
     let p = Plan::new(tree(&[]).path(), &Config::default(), Some(&host)).unwrap();
-    assert_eq!(p.settings, s(Store::Tmpfs, true));
+    assert_eq!(p.settings, s(Store::Tmpfs));
 }
 
 #[test]

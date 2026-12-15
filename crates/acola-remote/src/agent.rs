@@ -381,9 +381,8 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         .map(|n| OsString::from_vec(n.to_vec()))
         .collect();
     let work = s.work.get().unwrap().clone();
-    let request = samepath::Request::for_tree(&work, run.same_path, run.same_path_explicit);
-    let _ = std::fs::remove_file(work.join(samepath::GOT));
-    std::fs::write(work.join(samepath::REQUEST), request.encode())?;
+    samepath::begin(&work, run.same_path, run.same_path_explicit)?;
+
     let launch = Launch {
         agent: opts.agent.clone(),
         work: work.clone(),
@@ -557,9 +556,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         .map(|s| format!("{}{s}", acola_proto::FUSE_SKIPPED))
         .collect();
     // What the build got for the client's path; nothing when the namespace never said.
-    let same_path = std::fs::read_to_string(work.join(samepath::GOT))
-        .ok()
-        .map(|got| format!("{}{got}", acola_proto::SAME_PATH));
+    let same_path = samepath::outcome(&work).map(|got| format!("{}{got}", acola_proto::SAME_PATH));
     h.send(Job::message(&RemoteMsg::Exit(Exit {
         code: status.code(),
         signal: status.signal().map(|s| s as u32),
