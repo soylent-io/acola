@@ -98,8 +98,8 @@ enabled = false
 | SwiftPM | `Package.swift` | `.build/` | products named in `pull_files` (default: the executables of `.build/release/` and `.build/debug/`) | `~/.cache/org.swift.swiftpm` |
 | sbt (Scala) | `build.sbt` | `target/` and `project/target/` in each module | `*.jar` in `target/scala-*/` | `~/.ivy2`, `~/.cache/coursier`, `~/.sbt` |
 | Mix (Elixir), rebar3 (Erlang) | `mix.exs`, `rebar.config` | `_build/`, `deps/` | releases in `_build/<env>/rel/` | `~/.hex`, `~/.mix`, `~/.cache/rebar3` |
-| Linux kernel | `Kbuild` and `MAINTAINERS` | `$ACOLA_OUTPUT/linux` as `KBUILD_OUTPUT` | `arch/*/boot/*Image` (open: change pull-files pulls only from in-tree output directories, so the object directory moves into the tree) | — |
-| FreeBSD src | `Makefile.inc1` and `sys/conf` | `$ACOLA_OUTPUT/obj` as `MAKEOBJDIRPREFIX` | the kernel (open, as for Linux) | — |
+| Linux kernel | `Kbuild` and `MAINTAINERS` | `$ACOLA_OUTPUT/linux` as `KBUILD_OUTPUT` | what `make install INSTALL_PATH=` and `modules_install INSTALL_MOD_PATH=` put in an in-tree directory | — |
+| FreeBSD src | `Makefile.inc1` and `sys/conf` | `$ACOLA_OUTPUT/obj` as `MAKEOBJDIRPREFIX` | what `installkernel` and `installworld` put in an in-tree `DESTDIR` | — |
 
 - Presets that point a tool at the output root do it through variables the tool reads
   (`KBUILD_OUTPUT`, `MAKEOBJDIRPREFIX`), never by changing its command line.
@@ -133,10 +133,10 @@ enabled = false
   place in the tree (native-protocol D23). Out-of-tree outputs (a kernel's output directory,
   FreeBSD's object tree, a CMake `-B` directory outside the tree) go under it by preset or by the
   user's variables.
-- Out-of-tree outputs have no tree path, so `pull_files` cannot name them (change pull-files,
-  P1, which replaced `fetch` rules): a preset whose files are wanted locally places its output
-  directory in the tree instead, where a local build would leave it, and pulls from there.
-  Open for the kernel and FreeBSD presets.
+- Nothing of an out-of-tree output directory comes back: it has no tree path, so `pull_files`
+  cannot name it (change pull-files, P1, which replaced `fetch` rules). What is wanted locally is
+  what the build's install step writes into the tree (`DESTDIR`, `INSTALL_PATH`), which comes
+  back as any result does.
 - `acola --clean-output [HOST]` empties a tree's output root.
 
 ### T10. Where output directories are stored
@@ -224,12 +224,16 @@ text. The setting `output_store` per host or tree picks the store:
   refuses an out-of-tree build when the source tree has a `.config`). The configuration lives in
   the output directory: `make defconfig`, `make olddefconfig` with a `.config` copied there by a
   pull rule in reverse (`push = [{ from = "kernel.config", to = "linux/.config" }]`), or a
-  `KCONFIG_CONFIG` file in the tree. Cross builds use `ARCH` and `CROSS_COMPILE` or `LLVM=1` from a
+  `KCONFIG_CONFIG` file in the tree. Images and modules come back through `make install
+  INSTALL_PATH=` and `modules_install INSTALL_MOD_PATH=` into a directory in the tree; whether
+  `make install` calls a distribution's `installkernel` on the host, which may need root [?]
+  task 4.2. Cross builds use `ARCH` and `CROSS_COMPILE` or `LLVM=1` from a
   build environment (build-environments E5).
 - FreeBSD: on a FreeBSD host, `make buildworld buildkernel` with `MAKEOBJDIRPREFIX` under the output root. On
   Linux and macOS hosts, FreeBSD's own cross-build path, `tools/build/make.py`, with LLVM from a
-  build environment [?] task 4.3. Installing goes to a staging root with `-DNO_ROOT` and a
-  metadata log, never to the host's `/`.
+  build environment [?] task 4.3. Installing goes to a staging root in the tree
+  (`DESTDIR`) with `-DNO_ROOT` and a metadata log, never to the host's `/`, so the installed
+  kernel and world come back as results.
 - Scale: about 80,000 files (Linux) and 100,000 (FreeBSD src) [?] task 4.1; a first build reads
   tens of thousands of headers. Metadata cache, kept outputs and predictive push
   (native-protocol M2–M4) carry these builds; symlinks and hard links in the trees pass as such.

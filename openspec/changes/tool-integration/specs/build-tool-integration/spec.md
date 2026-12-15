@@ -205,9 +205,10 @@ tree's output root, and its images SHALL match a build of the same commit and co
 made directly on the host.
 
 #### Scenario: Kernel image
-- **WHEN** `make defconfig bzImage` runs through acola in a Linux kernel tree on a case-sensitive
-  volume, with `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_USER` and `KBUILD_BUILD_HOST` fixed
-- **THEN** the pulled `bzImage` is byte-identical to one built directly on the host from the same
+- **WHEN** `make defconfig bzImage install INSTALL_PATH=dist` runs through acola in a Linux kernel
+  tree on a case-sensitive volume, with `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_USER` and
+  `KBUILD_BUILD_HOST` fixed
+- **THEN** the image installed in the local `dist/` is byte-identical to one built directly on the host from the same
   commit and settings
 
 #### Scenario: Case-insensitive volume
@@ -220,9 +221,9 @@ host, and on a Linux host through FreeBSD's `tools/build/make.py`, with the obje
 output root and installs only into a staging root.
 
 #### Scenario: Kernel from a Linux host
-- **WHEN** `tools/build/make.py TARGET=amd64 TARGET_ARCH=amd64 buildkernel` runs through acola
-  against the build host in a FreeBSD source tree
-- **THEN** the build succeeds, and the pulled `kernel` file is a FreeBSD amd64 kernel
+- **WHEN** `tools/build/make.py TARGET=amd64 TARGET_ARCH=amd64 buildkernel installkernel
+  DESTDIR=dist -DNO_ROOT` runs through acola against the build host in a FreeBSD source tree
+- **THEN** the build succeeds, and the local `dist/boot/kernel/kernel` is a FreeBSD amd64 kernel
 
 ### Requirement: Easy start
 `acola init` SHALL write a `.acola` for the detected tools with every entry explained, and

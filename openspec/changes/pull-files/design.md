@@ -68,13 +68,14 @@
   `swift test --skip-build`) runs locally, outside the build, after acola exits; the build
   command does not change for acola.
 - So no `to`, and `fetch` goes: a file lands only at its own path, and no two patterns land on
-  one local path. `fetch` existed only because tool-integration's kernel and FreeBSD presets
-  move the object directory out of the tree, under the output root (`KBUILD_OUTPUT`,
-  `MAKEOBJDIRPREFIX`), where a file has no local path. A local build would leave it at
-  `$KBUILD_OUTPUT` or in the tree; with the object directory in the tree as an output
-  directory (`make O=build`, `output_dirs = ["build"]`, `pull_files =
-  ["build/arch/*/boot/*Image"]`), or a plain in-tree build in the overlay mode, the image comes
-  back at that path with no fetch. Out-of-tree output directories are not pulled from.
+  one local path. `fetch` existed only for tool-integration's kernel and FreeBSD presets, whose
+  object directories are out of the tree, under the output root (`KBUILD_OUTPUT`,
+  `MAKEOBJDIRPREFIX`, outside the tree in a local FreeBSD build too), where a file has no local
+  path. The object directory is not needed locally, only what its install step makes: the
+  build installs into a directory in the tree (`make installkernel DESTDIR=dist`, Linux's
+  `make install INSTALL_PATH=dist` and `modules_install INSTALL_MOD_PATH=dist`), as a local
+  build would, and those files come back as any result does, with no pull rule. Out-of-tree
+  output directories are never pulled from.
   `.acola` with `fetch` fails with an error naming `pull_files`. `push` (a file copied into the
   output root before the build) is unchanged.
 - The words: an output directory (or, in the overlay mode, a host output) stays on the host;
@@ -248,8 +249,7 @@ pull_files = ["**/target/*.jar"]
 
 - Presets' `returns` (T3: Cargo, CMake, Maven, ...) become `pull_files` from the tree root and
   take effect with this change; tool-integration's design and tasks name `pull_files` now. Its
-  kernel and FreeBSD presets would put their object directory in the tree to pull images (P1);
-  that change decides. T3's SwiftPM row can take the executables, test bundles and
+  kernel and FreeBSD presets install into the tree instead (P1). T3's SwiftPM row can take the executables, test bundles and
   resource bundles at their own paths. That change decides its presets' patterns.
 
 ## Risks / Trade-offs
