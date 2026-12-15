@@ -2,10 +2,10 @@
 
 ## Context
 
-- Linux sends OPEN and OPENDIR once each after `NO_OPEN_SUPPORT`: on ENOSYS it opens files
-  (directories) of the connection itself from then on, with handle 0, sends no RELEASE
-  (RELEASEDIR) for them, and keeps the page cache across opens [v] (native-protocol D10, task
-  1.2). CREATE still opens a handle, which gets its RELEASE [?] task 1.1.
+- Linux sends OPEN once after `NO_OPEN_SUPPORT`: on ENOSYS it opens files of the connection
+  itself from then on, with handle 0, sends no RELEASE for them, and keeps the page cache
+  across opens [v] (native-protocol D10, task 1.2). CREATE still opens a handle, which gets its
+  RELEASE [?] task 1.1. OPENDIR has its own flag (`NO_OPENDIR_SUPPORT`).
 - The agent keys write access, journaling and appends to handles today (D13): an open for
   writing copies the file up, a file is journaled 100 ms after its last writer's close, a
   direct I/O append handle writes at the end of the staged file, and a file without names
@@ -20,9 +20,11 @@
 ### N1. The mode
 
 - At INIT, where the kernel offers `NO_OPEN_SUPPORT` (Linux; not macFUSE or FreeBSD's
-  `fusefs`), the agent answers OPEN and OPENDIR with ENOSYS and leaves `ATOMIC_O_TRUNC` out.
-  Elsewhere every request keeps today's path. Passthrough, which needs the open reply, is not
-  used (D28); FUSE over io_uring carries the same requests.
+  `fusefs`), the agent answers OPEN with ENOSYS and leaves `ATOMIC_O_TRUNC` out. Elsewhere
+  every request keeps today's path. Passthrough, which needs the open reply, is not used
+  (D28); FUSE over io_uring carries the same requests. `--stats` gives `fuse_no_open`.
+- OPENDIR stays: it was a few thousand requests per build against millions of opens (task
+  9.6), and a listing read in parts keeps the snapshot its handle names.
 
 ### N2. Writes by inode
 
@@ -61,18 +63,12 @@
 ### N6. Files without names
 
 - The agent counts the kernel's lookups of each node: every entry reply (LOOKUP, CREATE,
-  MKDIR, MKNOD, SYMLINK, LINK, each READDIRPLUS entry but `.` and `..`) adds one; FORGET takes
-  its count off. The kernel holds a lookup while any descriptor is open.
-- A node without names keeps its staged content while it has lookups or handles; at the last
-  FORGET it goes, as at the last RELEASE now.
-
-### N7. Listings without a handle
-
-- A READDIRPLUS with no handle of the agent's at offset 0 fetches the listing as OPENDIR does
-  and keeps a snapshot; each entry's offset carries the snapshot's number and the entry's
-  index, so the next request continues in that snapshot. At most 4096 snapshots are kept,
-  oldest dropped first; a request naming a dropped one continues in a new snapshot at that
-  index.
+  MKDIR, SYMLINK, LINK, each READDIRPLUS entry but `.` and `..`; MKNOD is refused) adds one;
+  FORGET takes its count off. The kernel holds a lookup while any descriptor is open.
+- A node without names keeps its staged content while it has lookups or handles, in both
+  modes; at the last FORGET (or RELEASE) it goes. A lookup missed would drop the content of
+  an unlinked open file early; one counted that the kernel never took only keeps a staged
+  file until the session ends.
 
 ## Risks / Trade-offs
 
@@ -85,6 +81,6 @@
 ## Verification
 
 - acola-remote unit tests run the file system in both modes.
-- On a Linux build host: `cp` onto an existing file, D13's appends, an unlinked open file, and
-  the smoke suite with `fuse_uring` off and on.
+- On a Linux build host: `cp` onto an existing file, D13's appends and concurrent appenders,
+  an unlinked open file, and the smoke suite with `fuse_uring` off and on.
 - Task 1.5 measures the corpus through the benchmark session.

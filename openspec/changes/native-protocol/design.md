@@ -1727,6 +1727,12 @@ In order of what they remove, all without root but passthrough and FUSE over io_
   `mmap` ran at the backing file's rate either way once the page cache held the file. The
   kernel has FUSE over io_uring built in with `enable_uring` off; `fuser` 0.19 has no `splice`
   and no io_uring. So 9.2's paths serve only an agent running as root.
+- Measured (fuse-uring task 1.3, 2026-12-15, the many-core build host over the LAN, kernel 7.0
+  with `enable_uring` set, warm, one queue, runs alternating): FUSE over io_uring needs no
+  capability, only root's `enable_uring`, and cut the time to reply summed over requests to a
+  third (Linux `defconfig` 30.9–32.2 s to 10.2–11.1 s; curl 1.42–1.58 s to 0.70–0.80 s), but
+  not the wall time (Linux 115.3–116.1 s off, 116.1–116.6 s on; curl 24.5–24.8 s either way):
+  the build does not wait on the agent's dispatch. `fuse_uring` stays off by default.
 - On the data path, `splice` and `sendfile` carry only raw frames acola does not compress, hash
   or encrypt in user space (D18's zero copy; never over ssh or rustls), on Linux behind D22; task
   8.11 measures them.

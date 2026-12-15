@@ -2,13 +2,13 @@
 
 ### Requirement: Opens kept in the kernel
 Where the build host's kernel can open files on the mount without asking the file system
-(`NO_OPEN_SUPPORT`), the agent SHALL let it, for files and directories, and SHALL give the same
+(`NO_OPEN_SUPPORT`), the agent SHALL let it, and SHALL give the same
 results as with opens it answers: writes, truncations, appends, listings and files read or
 written after their last name went.
 
 #### Scenario: No opens reach the agent
 - **WHEN** a build runs against a Linux build host whose kernel offers `NO_OPEN_SUPPORT`
-- **THEN** the FUSE line of `--stats` counts at most one open and one opendir
+- **THEN** the FUSE line of `--stats` counts at most one open
 
 #### Scenario: An existing file rewritten
 - **WHEN** the build truncates and rewrites a file it did not create

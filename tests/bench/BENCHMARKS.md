@@ -279,3 +279,15 @@ on the builder's host, commit 8b7da0d, 2026-12-15, runs alternating. Queue log
 |---:|---|---:|---|
 | 1 | 76.9, 78.3, 81.4 s | 149k | 0.92–0.97 s |
 | 2 | 78.4, 76.2, 76.9 s | 149k | 1.02–1.06 s |
+
+FUSE over io_uring (native-protocol task 9.2, fuse-uring task 1.3): `fuse_uring` off and on,
+one queue, warm, `make -j32`, over the LAN, commit 2c0a778, 2026-12-15, runs alternating; the
+build host's kernel 7.0 with the `fuse` module's `enable_uring` set. Every "on" run had one
+ring. Queue log `q46-fuse-uring-1.3`.
+
+| Project | `fuse_uring` | Wall | FUSE requests | Time to reply | Agent CPU |
+|---|---|---|---:|---|---:|
+| Linux `defconfig` | off | 115.3, 115.8, 116.1 s | 9.0M | 30.9–32.2 s | 33% |
+| Linux `defconfig` | on | 116.1, 116.3, 116.6 s | 9.0M | 10.2–11.1 s | 32% |
+| curl | off | 24.5, 24.8, 24.7 s | 100k | 1.42–1.58 s | 0% |
+| curl | on | 24.8, 24.7, 24.6 s | 100k | 0.70–0.80 s | 0% |
