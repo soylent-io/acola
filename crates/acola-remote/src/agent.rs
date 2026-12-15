@@ -81,10 +81,9 @@ struct Shared {
     run: Mutex<Option<RunCmd>>,
     /// The process group to signal, once the build runs, and the signal waiting for it.
     signal: Mutex<(Option<u32>, Option<i32>)>,
-    /// Readers of `/dev/fuse`, from HELLO's `fuse_queues`.
-    fuse_queues: OnceLock<usize>,
-    /// FUSE over io_uring where the kernel offers it, from HELLO's `fuse_uring`.
-    fuse_uring: OnceLock<bool>,
+    /// Readers of `/dev/fuse` and FUSE over io_uring where the kernel offers it, from HELLO's
+    /// `fuse_queues` and `fuse_uring`.
+    fuse_opts: OnceLock<(usize, bool)>,
     bye: AtomicBool,
     cv: Condvar,
     lock: Mutex<()>,
@@ -186,8 +185,8 @@ fn frame(h: &Handle, s: &Shared, opts: &Options, ty: u8, body: &[u8]) -> Result<
             );
             let _ = s.fs.set(fs);
             let cpus = thread::available_parallelism().map_or(1, |n| n.get());
-            let _ = s.fuse_queues.set(fuse_queues(hello.fuse_queues, cpus));
-            let _ = s.fuse_uring.set(hello.fuse_uring == Some(true));
+            let queues = fuse_queues(hello.fuse_queues, cpus);
+            let _ = s.fuse_opts.set((queues, hello.fuse_uring == Some(true)));
             let _ = s.work.set(work);
             let _ = s.tree.set(tree);
             h.send(Job::message(&RemoteMsg::Hello(RemoteHello {
@@ -288,12 +287,12 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let fuse_fs = crate::fuse::Fuse::new(fs.clone());
     let fuse_skipped = fuse_fs.skipped.clone();
     let fuse_meter = fuse_fs.meter.clone();
-    let queues = s.fuse_queues.get().copied().unwrap_or(1);
+    let (queues, uring) = s.fuse_opts.get().copied().unwrap_or((1, false));
     let mut config = fuser::Config::default();
     config.n_threads = Some(queues);
     config.clone_fd = queues > 1;
     // One ring per reader; fuser falls back to `/dev/fuse` where the kernel offers no rings.
-    config.io_uring = s.fuse_uring.get().copied().unwrap_or(false);
+    config.io_uring = uring;
     let session = fuser::Session::from_fd(
         fuse_fs,
         build.fuse.try_clone()?,

@@ -69,8 +69,8 @@ pub struct Params {
     pub store_size: Option<u64>,
     /// Readers of `/dev/fuse`, from the host's `fuse_queues` setting; none: the agent's default.
     pub fuse_queues: Option<u32>,
-    /// FUSE over io_uring, from the host's `fuse_uring` setting.
-    pub fuse_uring: bool,
+    /// FUSE over io_uring, from the host's `fuse_uring` setting; none: off.
+    pub fuse_uring: Option<bool>,
 }
 
 /// How the build ended.
@@ -577,7 +577,7 @@ fn run_with(
         decodes: acola_proto::hello::decodes::<RemoteMsg>(),
         store_size: p.store_size,
         fuse_queues: p.fuse_queues,
-        fuse_uring: p.fuse_uring.then_some(true),
+        fuse_uring: p.fuse_uring,
     }));
     let cwd = push_path(&p.tree, &*served, &p.cwd)?;
     let argv: Vec<&[u8]> = p.argv.iter().map(|a| a.as_bytes()).collect();
@@ -993,7 +993,7 @@ mod tests {
         link: Link,
         client: std::thread::JoinHandle<Outcome>,
         root: NodeRef,
-        /// HELLO's store size and FUSE queues.
+        /// HELLO's store size, FUSE queues and io_uring.
         store_size: Option<u64>,
         fuse_queues: Option<u32>,
         fuse_uring: Option<bool>,
@@ -1108,7 +1108,7 @@ mod tests {
             log_waits: false,
             store_size: None,
             fuse_queues: None,
-            fuse_uring: false,
+            fuse_uring: None,
         }
     }
 
@@ -1194,7 +1194,7 @@ mod tests {
                 log_waits: true,
                 store_size: Some(1 << 30),
                 fuse_queues: Some(0),
-                fuse_uring: true,
+                fuse_uring: Some(true),
                 ..params(t.path(), false)
             },
             Box::new(stdout.clone()),
