@@ -133,9 +133,9 @@ impl Extra {
             .find_map(|j| j.link.error().map(|e| format!("lane {}: {e}", j.lane)))
     }
 
-    /// The session ended before the lanes could open.
-    pub fn not_opened(&self) {
-        *lock(&self.outcome) = Some((None, Mechanism::None, vec![lanes::ENDED_FIRST.into()]));
+    /// The lanes asked for did not open, for `why`.
+    pub fn not_opened(&self, why: &str) {
+        *lock(&self.outcome) = Some((None, Mechanism::None, vec![why.into()]));
     }
 
     /// Ends the opening and waits for it; keeps the dial for [`Extra::end`].

@@ -647,8 +647,12 @@ fn run_with(
             .unwrap_or_else(PoisonError::into_inner)
             .0;
     }
-    if g.lane_offer.take().is_some() && dial.is_some() {
-        extra.not_opened();
+    // Lanes asked for that never opened: the session ended first, or the agent offered none.
+    if dial.is_some() {
+        extra.not_opened(match g.lane_offer.take() {
+            Some(_) => acola_link::lanes::ENDED_FIRST,
+            None => "the agent opened no lane socket",
+        });
     }
     // A second signal makes it "interrupted twice", below.
     let elapsed = started.elapsed();
