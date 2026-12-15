@@ -310,38 +310,43 @@ column. The rows without `push_files` pushed listings only.
 
 ## Push everything (`push_files = "**/*"`)
 
-Every corpus row over the WAN with `push_files = "**/*"`, client and agent 3845882, `--stats`
-on, each row cold (buildkernel reuses kernel-toolchain's tree). Pushes may fill the whole store,
-and a full store evicts unread pushed files first; the store was the default 4 GiB. Each row ran
-next to the same row with 3f2e4cc, whose pushes take at most half the store, the order
-alternating from row to row (buildkernel stays with its kernel-toolchain). Totals are in
-BENCHMARKS.md's WAN acola push-all column; the 3f2e4cc column is the pair. Pushed is what the
-client sent; read is how many pushed files the build read, and reads on demand are what it still
-asked for over the link:
+Every corpus row over the WAN with `push_files = "**/*"`, client and agent release v26.12.1,
+`--stats` on, each row cold (buildkernel reuses kernel-toolchain's tree), on 2026-12-14. Pushes
+may fill the whole store, and a full store evicts unread pushed files first; the store was the
+default 4 GiB. Each row ran next to the same row with 3f2e4cc, whose pushes take at most half
+the store, the order alternating from row to row (buildkernel stays with its kernel-toolchain).
+Totals are each session's wall from `--stats`, rounded, and are in BENCHMARKS.md's WAN acola
+push-all column; the 3f2e4cc column is the pair. Pushed is what the client sent; read is how
+many pushed files the build read, and reads on demand are what it still asked for over the link:
 
 | Row | 3f2e4cc | total | pushed | MB | dropped | read | never read | evicted | reads on demand | serial wait |
 |---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|
-| acola PoC | 27 | 27 | 270 | 1.3 | 0 | 51 | 219 | 0 | 5 | 0.3 |
+| acola PoC | 27 | 27 | 270 | 1.3 | 0 | 51 | 219 | 0 | 5 | 0.4 |
 | curl | 26 | 26 | 4,640 | 19.9 | 0 | 1,326 | 3,314 | 0 | 10 | 0.6 |
-| git, Meson | 14 | 14 | 4,878 | 32.6 | 0 | 1,295 | 3,583 | 0 | 119 | 7.3 |
-| git, tarball | 23 | 11 | 4,787 | 32.2 | 0 | 1,257 | 3,530 | 0 | 87 | 4.8 |
-| Protocol Buffers | 59 | 58 | 3,520 | 35.7 | 0 | 732 | 2,788 | 0 | 18 | 1.1 |
-| Nushell | 130 | 130 | 2,590 | 17.8 | 1 read first | 2,572 | 17 | 0 | 84 | 14.1 |
-| Prometheus | 60 | 61 | 1,711 | 16.8 | 2 read first | 759 | 950 | 0 | 197 | 10.1 |
-| pydantic-core | 73 | 73 | 292 | 3.4 | 0 | 131 | 161 | 0 | 0 | 0.0 |
-| TypeScript, npm | 24 | 21 | 38,117 | 97.3 | 0 | 403 | 37,610 | 0 | 75 | 1.4 |
-| TypeScript, Bun | 20 | 20 | 32,439 | 83.7 | 6 read first | 322 | 31,516 | 0 | 237 | 3.0 |
-| Apache Maven | 27 | 28 | 2,251 | 9.5 | 0 | 1,760 | 491 | 0 | 14 | 2.5 |
-| JUnit 5 | 125 | 129 | 2,200 | 9.0 | 1 read first | 990 | 1,209 | 0 | 18 | 2.0 |
-| Jellyfin | 32 | 31 | 2,675 | 15.5 | 0 | 2,601 | 74 | 0 | 4 | 0.6 |
-| Linux `defconfig` | 277 | 260 (143 + 116) | 94,662 | 1,067.2 | 1 read first | 8,861 | 85,800 | 0 | 1,120 | 147.7 |
-| Linux `allmodconfig` | 1,587 | 1,605 (168 + 1,436) | 94,427 | 1,070.9 | 1 read first | 50,278 | 44,148 | 0 | 2,664 | 233.5 |
-| FreeBSD kernel-toolchain | 381 | 387 | 112,116 | 961.5 | 0 | 4,798 | 107,318 | 0 | 1,581 | 66.8 |
-| FreeBSD buildkernel | 137 | 163 | 99,913 | 866.5 | 0 | 6,108 | 93,711 | 0 | 4,329 | 135.9 |
-| FreeBSD buildworld | 1,510 | 1,536 | 111,726 | 962.0 | 0 | 39,063 | 72,663 | 0 | 2,856 | 155.1 |
+| git, Meson | failed | 13 | 4,885 | 32.6 | 0 | 1,302 | 3,583 | 0 | 112 | 6.7 |
+| git, tarball | 11 | 10 | 4,800 | 32.3 | 0 | 1,270 | 3,530 | 0 | 76 | 3.4 |
+| Protocol Buffers | 60 | 58 | 3,523 | 35.7 | 1 read first | 734 | 2,788 | 0 | 16 | 1.0 |
+| Nushell | 133 | 131 | 2,590 | 17.8 | 1 read first | 2,572 | 17 | 0 | 83 | 9.0 |
+| Prometheus | 62 | 58 | 1,717 | 17.0 | 2 read first | 765 | 950 | 0 | 164 | 8.6 |
+| pydantic-core | 73 | 84 | 292 | 3.4 | 0 | 131 | 161 | 0 | 0 | 0.0 |
+| TypeScript, npm | 22 | 20 | 16,831 | 49.1 | 29 read first | 296 | 16,412 | 0 | 188 | 2.3 |
+| TypeScript, Bun | 18 | 19 | 19,234 | 49.6 | 0 | 138 | 19,000 | 0 | 380 | 4.2 |
+| Apache Maven | failed | 28 | 2,251 | 9.5 | 0 | 1,760 | 491 | 0 | 14 | 2.8 |
+| JUnit 5 | 127 | 125 | 2,200 | 9.0 | 1 read first | 990 | 1,209 | 0 | 18 | 1.7 |
+| Jellyfin | 32 | 31 | 2,675 | 15.5 | 0 | 2,601 | 74 | 0 | 6 | 0.5 |
+| Linux `defconfig` | failed | 276 (158 + 118) | 94,529 | 1,068.9 | 1 read first | 8,583 | 85,945 | 0 | 1,408 | 179.3 |
+| Linux `allmodconfig` | 1,627 (134 + 1,493) | 1,656 (190 + 1,466) | 93,377 | 1,065.9 | 0 | 49,084 | 44,293 | 0 | 3,852 | 287.5 |
+| FreeBSD kernel-toolchain | 391 | 410 | 110,575 | 942.2 | 0 | 3,257 | 107,318 | 0 | 3,118 | 160.9 |
+| FreeBSD buildkernel | 196 | 156 | 83,747 | 724.5 | 9 read first | 6,330 | 77,381 | 0 | 4,170 | 141.0 |
+| FreeBSD buildworld | 1,577 | 1,560 | 111,620 | 961.3 | 0 | 38,957 | 72,663 | 0 | 2,976 | 185.0 |
 
-- git's tarball row with 3f2e4cc ran at a measured link rate of 535 kB/s, against 8.7 MB/s for
-  3845882's.
+- Three 3f2e4cc runs failed. git (Meson) lost its connection ("Broken pipe", at a round trip
+  of 18 s). Apache Maven's apache-rat counted 4 unapproved files in a module's `target/`, as in
+  BENCHMARKS.md's footnote 1. Linux `defconfig` stopped in make when the client's disk filled
+  ("No space left on device" writing the build's output). These pairs run again once the link is
+  back to that day's rate; until then BENCHMARKS.md shows "…" for them.
+- 3f2e4cc's buildkernel ran at a measured link rate of 231 kB/s, against 1.8 MB/s for
+  v26.12.1's.
 - Each session's agent starts with an empty store, so a store fills only within one run.
 
 ### First run, 3f2e4cc
