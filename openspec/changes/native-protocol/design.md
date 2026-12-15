@@ -202,12 +202,51 @@ background and in predicted order (D12).
   308 ms with a running one; `--connect "ssh -T HOST"` reached the agent too.
 - Cipher: acola puts the cheapest cipher for the local ssh build and the build host first, within
   what the user's ssh configuration allows (D20).
-- Optional bulk lanes (`--lanes N`) use the session's transport. Over ssh they are extra sessions
-  on the same master: each runs `acola-agent --lane <session> <token>`, which hands its
-  stdin/stdout to the session agent over an abstract Unix socket (SCM_RIGHTS) and then waits.
-  Over a socket they are extra connections to the listener, which present the session's lane
-  token after the handshake (D17). Lanes carry only bulk classes (C4, C5, U4); lane 0 keeps
-  control and demand.
+- Optional bulk lanes (`--lanes N`) use the session's transport. Lanes carry only bulk classes
+  (C4, C5, U4); lane 0 keeps control and demand. Every lane's first frame is CONNECT with its
+  lane number and the session's 256-bit lane token, which the session gives on lane 0; the agent
+  closes a lane that presents anything else, since any process of the build user, or of the
+  client's user, can reach the sockets below. Over a socket, lanes are extra connections to the
+  listener (D17).
+- Over ssh, lanes default to streamlocal forwarding through the master, with no process per lane:
+  - With `--lanes` above 1 the agent listens on `~/.acola/run/<session>.sock`, in a directory of
+    mode 0700 that it makes and checks is its own and no symlink, and names the path in HELLO.
+    Linux caps socket paths at 108 bytes; for a longer path it uses `/tmp/acola-<uid>/`, made and
+    checked the same way.
+  - The client asks the running master once:
+    `ssh -S <master> -O forward -L <local>:<remote>`, with `<local>` =
+    `~/.config/acola/ssh/<hash>.<session>`, next to the master's socket and under the same
+    104-byte macOS limit; acola checks the whole path's length as it does the master's. Each lane is a `connect()` to `<local>`: the master opens a new
+    `direct-streamlocal@openssh.com` channel and sshd connects it to the agent's socket.
+  - Cleanup: at the session's end the client runs `ssh -O cancel -L <local>:<remote>` and removes
+    `<local>`, and the agent removes its socket. After a crash, the next start removes stale
+    sockets on both sides: a socket file in acola's directories that refuses `connect()`
+    (ECONNREFUSED) belongs to no live session. A master that is still running keeps a forward
+    from a crashed session until it exits: acola lists each forward's paths in a file next to
+    the master's socket and cancels those of sessions that are gone.
+- Detection: `-O forward -L` sets up only the local listener; sshd sees the forward only when a
+  lane opens its channel. So the `-O forward` exit status (255, with the master's message on
+  stderr) reports only local failures, such as a path in use or too long. Refusal shows when the
+  first lane opens: the channel fails (the master's `-v` log has `open failed: administratively
+  prohibited`) and the lane's `connect()` is closed before the agent answers CONNECT. sshd refuses
+  with `AllowStreamLocalForwarding no` or `remote`, `DisableForwarding yes`, or a key with
+  `restrict` or `no-port-forwarding`, as keys with a forced command usually have. On either
+  failure the client cancels the forward and opens the lanes with the stub below; the build does
+  not fail, and with the stub failing too it runs on lane 0 alone.
+- Fallback, the stub: each lane is another ssh session on the master, running
+  `acola-agent --lane <session> <token>`, which connects to the agent's lane socket, presents the
+  token, hands its stdin and stdout over with SCM_RIGHTS, and exits. sshd keeps a session's
+  channel open while another process holds its output pipe (why `ssh host 'cmd &'` hangs), so
+  output from the build host keeps flowing. Input may not: OpenSSH's `session.c` marks the
+  channel's write side failed when the session's process exits, which would drop data to the
+  build host and EOF on it. Task 9.12 checks both directions, EOF and close on the OpenSSH versions
+  of the 2-CPU and many-core hosts; if input stops after the exit, the stub stays alive until the
+  lane closes, as the first plan had it, and this point records which [?] task 9.12.
+- `--stats` and `acola --explain` name the lane mechanism that ran (`streamlocal`, `stub`,
+  `tcp`, or none) and, after a fallback, why.
+- Channels on one master share its TCP flow, its congestion window and the cipher process of ssh
+  and of sshd, so ssh lanes lift only the per-channel window limit below. Separate TCP flows are
+  the `tcp` transport's job (task 8.2).
 - Lanes are off by default: on the 2-CPU host 4 channels or 4 connections gave no gain [v]. They help
   where one channel's window or one TCP flow caps the throughput: 1 Gbit/s at 121 ms needs about
   15 MB in flight. sshd's session window, which caps data to the build host, is 2 MiB with 32 KiB
@@ -1867,7 +1906,7 @@ Local → remote:
 | HELLO | C0 | version, capabilities, session token, tree id, cache key, root NodeRef and attributes, journal token; tagged: the message codes it decodes (D5) |
 | RUN | C0 | argv, working directory, environment variables (D21) |
 | SIGNAL | C0 | INT, TERM or HUP (D21) |
-| CONNECT | C0 | first frame on a direct socket: a new session, or a lane number and the lane token; with `tcp-plain` also the client's key and a nonce (D17) |
+| CONNECT | C0 | first frame on a direct socket: a new session, or a lane number and the lane token (also the first frame of an ssh lane, D4); with `tcp-plain` also the client's key and a nonce (D17) |
 | AUTH | C0 | `tcp-plain` only: signature over both nonces and both keys (D17) |
 | CACHE_DELTA | C0 | base token, new token, items: (NodeRef, scope: attrs, data, listing or subtree), last flag |
 | DIR | C1 or C3 | req or push flag, dir, version, page, last flag, entries: name, NodeRef, kind, mode, size, mtime, ctime, nlink, birth time, link target |

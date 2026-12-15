@@ -115,6 +115,16 @@ only predicted data and result data. Control and demand traffic SHALL stay on th
 - **THEN** the build's results are the same as with one lane, and the statistics show predicted and
   result bytes on lanes 1-3 and none of their control or demand messages
 
+#### Scenario: Forwarding refused
+- **WHEN** acola runs with `--lanes 4` over ssh against a build host that refuses streamlocal
+  forwarding
+- **THEN** the lanes open through the stub, the build's results are the same as with one lane,
+  and `--stats` names the stub as the lane mechanism
+
+#### Scenario: Wrong lane token
+- **WHEN** another process connects to a session's lane socket and presents a wrong lane token
+- **THEN** the agent closes that connection and the session carries no data from it
+
 ### Requirement: No stale data across connections
 Data for a file or directory that arrives after a newer version of it was announced SHALL be
 dropped.
