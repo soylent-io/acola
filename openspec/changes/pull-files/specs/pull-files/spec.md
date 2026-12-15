@@ -1,12 +1,10 @@
 ## ADDED Requirements
 
 ### Requirement: Pull files from output directories
-Files under the tree's output directories that the `pull_files` patterns in `.acola` name SHALL
-come back to the client at the same path relative to the tree root, and SHALL stay on the build
-host. Patterns SHALL follow `push_files`' syntax, relative to the tree root, and a pattern that
-names a directory SHALL name every file below it. Every other file of those
-directories SHALL stay on the build host only, and without `pull_files` nothing of them SHALL
-come back.
+Files under the tree's output directories that `pull_files` in `.acola` names SHALL come back to
+the client at the same path relative to the tree root, and SHALL stay on the build host. Every
+other file of those directories SHALL stay on the build host only, and without `pull_files`
+nothing of them SHALL come back.
 
 #### Scenario: Cargo executable
 - **WHEN** `.acola` has `output_dirs = ["target"]` and
@@ -14,15 +12,27 @@ come back.
 - **THEN** the local `target/debug/` holds the built executables and nothing else, the local
   `target/` holds nothing else, and a second build on the host compiles nothing
 
+#### Scenario: No pull_files
+- **WHEN** `output_dirs` lists `target` and `.acola` has no `pull_files`
+- **THEN** the local `target` stays empty
+
+### Requirement: Pull patterns
+`pull_files` patterns SHALL follow `push_files`' syntax, relative to the tree root; a pattern
+that names a directory SHALL name every file below it, an entry starting with `!` SHALL exclude
+what it names, and the last entry that matches a file SHALL decide.
+
 #### Scenario: Test bundle
 - **WHEN** `.acola` has `output_dirs = [".build"]` and `pull_files = [".build/*/debug/*.xctest"]`,
   and a SwiftPM package is built for macOS
 - **THEN** every file of the test bundle is in the local `.build/<triple>/debug/`, and no object
   file under `.build` is
 
-#### Scenario: No pull_files
-- **WHEN** `output_dirs` lists `target` and `.acola` has no `pull_files`
-- **THEN** the local `target` stays empty
+#### Scenario: Exclusion
+- **WHEN** `.acola` has `output_dirs = ["build"]` and
+  `pull_files = [{ pattern = "build/**", kind = "artifact" }, "!build/**/CMakeFiles/**"]`, and a
+  CMake build runs
+- **THEN** the executables and libraries under the local `build/` are there, and nothing under
+  any `CMakeFiles/` is
 
 ### Requirement: Pulls after the build and as files close
 Pulled files SHALL be sent once the build has ended, from a scan of the output directories, and

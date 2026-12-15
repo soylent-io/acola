@@ -89,15 +89,25 @@
   pattern that names a directory names every file below it, so `.build/*/debug/*.xctest` takes
   the whole bundle.
 - Entries are `"glob"` or `{ pattern = "glob", kind = "executable" | "library" | "artifact" |
-  "any" }`, `kind` tested on each file; `keep` excludes, as today, now also from the tree root.
+  "any" }`, `kind` tested on each file.
+- A string starting with `!` excludes, as in `.gitignore`: entries are read in order and the
+  last one that matches a file decides, so `"!build/**/CMakeFiles/**"` after
+  `{ pattern = "build/**", kind = "artifact" }` keeps CMake's internals on the host, and a later
+  positive pattern can take a file back. An exclusion naming a directory excludes every file
+  below it. Exclusions take no `kind`. This replaces `keep`, which `.acola` then refuses with an
+  error naming `!`: one list, read top to bottom, instead of two settings.
+- `push_files` takes `!` too, compiled by the same function, so the two stay one syntax.
 - Only files in output directories are pulled; elsewhere everything the build writes comes back
   anyway. A pattern that can match nothing inside an output directory (`dist/*` with
   `output_dirs = ["target"]`) is a warning when `.acola` is checked.
 - Which rules apply: the tree's own `pull_files` apply to every output directory, the presets'
   included (`pull_files = ["target/release/app"]` with the Cargo preset); a preset's apply to its
-  own output directories. Presets write their patterns from the tree root: Maven's
+  own output directories. A file's rules are the presets' entries first, then the tree's, so a
+  `!` in `.acola` can exclude what a preset pulls. Presets write their patterns from the tree
+  root, their `keep` lists as `!` entries: Maven's
   `**/target/*.{jar,war,ear}`, Cargo's `target/{release,debug}/*` and
-  `target/*/{release,debug}/*` (executables and libraries).
+  `target/*/{release,debug}/*` (executables and libraries) with `!` for Cargo's internal
+  directories, CMake's `build/**` with `!build/**/CMakeFiles/**`.
 - No `pull_files`, no pulls: today's behaviour.
 
 ```toml

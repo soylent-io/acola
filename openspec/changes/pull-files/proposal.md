@@ -23,7 +23,8 @@ uses it yet: a `returns` in `.acola` has no effect.
 - Patterns are `push_files` patterns: the same syntax (`**`, `*`, `?`, classes and braces),
   relative to the tree root, and a pattern that names a directory names every file below it.
   `push_files` sends contents to the host ahead of the build; `pull_files` brings outputs back.
-  The `kind` filter and `keep` exclusions stay.
+  The `kind` filter stays; `!` entries exclude, as in `.gitignore` (the last match decides), and
+  replace `keep`. `push_files` takes `!` too.
 - They are sent after the build ends from a scan of the output directories, and on Linux build
   hosts also 100 ms after their last close, from a watcher on the host's output directories.
   They come back by the same journal, uploads and apply as other results, so conflicts with

@@ -59,8 +59,7 @@ output_store = "encrypted"          # disk | encrypted | tmpfs
 output_store_fallback = "disk"
 presets = ["cargo"]                 # replaces detection
 output_dirs = ["out", { dir = "obj", var = "OBJDIR" }]
-pull_files = ["out/*.bin", { pattern = "out/bin/*", kind = "executable" }]  # from the tree root
-keep = ["out/tmp/**"]
+pull_files = ["out/*.bin", { pattern = "out/bin/*", kind = "executable" }, "!out/tmp/**"]  # from the tree root
 push = [{ from = "kernel.config", to = "linux/.config" }]
 vars = { CFLAGS = "-O2" }
 breadth = false                     # no listings pushed ahead (native-protocol D12)
@@ -74,7 +73,7 @@ enabled = false
 
 - The project config is `.acola` (TOML, no extension) in the tree root. It replaced
   `.acola.toml`, and the plain list `.acola-scratch` became the top-level `output_dirs`. Those
-  directories take the top-level `pull_files` and `keep`: with no `pull_files`, nothing of
+  directories take the top-level `pull_files` (`!` entries exclude): with no `pull_files`, nothing of
   theirs comes back. Patterns are relative to the tree root, as `push_files` (change pull-files,
   P2); the top-level rules apply to every output directory, a preset's to its own. This replaces
   `.acola-scratch`'s sealed rule.
