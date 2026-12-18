@@ -32,6 +32,8 @@ pub struct Replay<'a> {
     /// Directories resolved, by path from the tree root.
     dirs: HashMap<Vec<u8>, Ino>,
     buf: Vec<u8>,
+    /// Calls that waited for the client's answer.
+    waits: std::cell::Cell<u64>,
 }
 
 fn errno(e: Errno) -> io::Error {
@@ -52,6 +54,7 @@ impl<'a> Replay<'a> {
             stopped,
             dirs: HashMap::new(),
             buf: Vec::new(),
+            waits: std::cell::Cell::new(0),
         }
     }
 
@@ -62,6 +65,10 @@ impl<'a> Replay<'a> {
             let _ = tx.send(r);
         }));
         let end = Instant::now() + ANSWER;
+        if let Ok(r) = rx.try_recv() {
+            return r.map_err(errno);
+        }
+        self.waits.set(self.waits.get() + 1);
         loop {
             match rx.recv_timeout(POLL) {
                 Ok(r) => return r.map_err(errno),
@@ -237,6 +244,10 @@ impl<'a> Replay<'a> {
 
 /// A pull: a directory where a pulled file goes is an error, not removed.
 impl pull::Client for Replay<'_> {
+    fn waits(&self) -> u64 {
+        self.waits.get()
+    }
+
     fn stat(&mut self, rel: &[u8]) -> io::Result<Option<Attr>> {
         self.attr(rel)
     }

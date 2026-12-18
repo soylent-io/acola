@@ -932,12 +932,13 @@ fn pull_line(stats: &[(String, u64)]) -> Option<String> {
     let sent = get("pull_sent")?;
     let stat = |name: &str| get(name).unwrap_or(0);
     Some(format!(
-        "pulled: {sent} sent ({:.1} MB), {} unchanged, {} removed, {} left (changed locally), {} failed",
+        "pulled: {sent} sent ({:.1} MB), {} unchanged, {} removed, {} left (changed locally), {} failed, {} round trips",
         stat("pull_bytes") as f64 / 1e6,
         stat("pull_unchanged"),
         stat("pull_removed"),
         stat("pull_left"),
-        stat("pull_failed")
+        stat("pull_failed"),
+        stat("pull_round_trips")
     ))
 }
 
@@ -1347,7 +1348,7 @@ mod tests {
         .collect();
         assert_eq!(
             pull_line(&stats).unwrap(),
-            "pulled: 2 sent (4.5 MB), 7 unchanged, 0 removed, 1 left (changed locally), 0 failed"
+            "pulled: 2 sent (4.5 MB), 7 unchanged, 0 removed, 1 left (changed locally), 0 failed, 0 round trips"
         );
     }
 

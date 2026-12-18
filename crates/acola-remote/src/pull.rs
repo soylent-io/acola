@@ -61,6 +61,10 @@ pub trait Client {
     fn remove(&mut self, rel: &[u8]) -> io::Result<()>;
     /// Removes the directory `rel` if it is empty; false when it is not, or is not there.
     fn remove_dir_if_empty(&mut self, rel: &[u8]) -> io::Result<bool>;
+    /// Calls so far that waited for the client's answer: round trips (P5).
+    fn waits(&self) -> u64 {
+        0
+    }
 }
 
 /// What a pull did, for `--stats`.
@@ -73,10 +77,12 @@ pub struct Counts {
     /// Removed on the host, changed locally: kept.
     pub left: u64,
     pub failed: u64,
+    /// Waits for the client's answer during the pull.
+    pub round_trips: u64,
 }
 
 impl Counts {
-    pub fn list(&self) -> [(&'static str, u64); 6] {
+    pub fn list(&self) -> [(&'static str, u64); 7] {
         [
             ("pull_sent", self.sent),
             ("pull_bytes", self.bytes),
@@ -84,6 +90,7 @@ impl Counts {
             ("pull_removed", self.removed),
             ("pull_left", self.left),
             ("pull_failed", self.failed),
+            ("pull_round_trips", self.round_trips),
         ]
     }
 }
@@ -105,6 +112,7 @@ pub fn pull(
     let path = manifest_path(work);
     let mut old = read_manifest(&path).unwrap_or_default();
     old.retain(|rel, _| !dropped.contains(rel));
+    let waits = client.waits();
     let mut found = Vec::new();
     for dir in rules.dirs() {
         scan(work, rules, dir, &mut found, warn);
@@ -171,6 +179,7 @@ pub fn pull(
     {
         warn(format!("pull: {}: {e}", path.display()));
     }
+    counts.round_trips = client.waits() - waits;
     counts
 }
 
