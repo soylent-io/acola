@@ -33,6 +33,8 @@ use acola_proto::PullKind;
 use acola_tools::{Kind, Pull, PullRules};
 
 /// IO frames hold at most this much (D21).
+/// Result bytes copy-back stages ahead of the uploads (overlay-mode V3).
+const COPY_BACK_AHEAD: u64 = 16 << 20;
 const IO_FRAME: usize = 16 << 10;
 /// The pipes are read while less than this much output waits to be sent (D21).
 const IO_QUEUE: usize = 1 << 20;
@@ -676,6 +678,13 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
             "acola: a process that left the build holds its output; not waiting for it",
         );
     }
+    // A signal from now on is for the copy-back and the pull, not the build: they stop.
+    let late_signal = {
+        let mut g = s.signal.lock().unwrap();
+        g.0 = None;
+        g.1 = None;
+        || s.signal.lock().unwrap().1
+    };
     if let Some((f, fd)) = fuse {
         drop(fd);
         report(&fs, fuse_end(f.join()));
@@ -693,7 +702,17 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         if h.stopped() {
             host.note_bases(&bases)?;
         } else {
-            let r = host.copy_back(&mut replay(), &bases)?;
+            // Paced to the uploads, so a signal leaves at most a few seconds of them to finish.
+            let stop = || loop {
+                if late_signal().is_some() || h.stopped() {
+                    break true;
+                }
+                if fs.upload_backlog() < COPY_BACK_AHEAD {
+                    break false;
+                }
+                thread::sleep(Duration::from_millis(5));
+            };
+            let r = host.copy_back_until(&mut replay(), &bases, &stop)?;
             for line in r.lines() {
                 say(h, &line);
             }
@@ -713,27 +732,30 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     // What `pull_files` names comes back as results of the build, before they finish.
     // In the overlay mode, files kept by file globs come back too (change pull-files P8), once
     // the start's kept check ran: else a host copy older than the local file could win.
-    let pulled = run.pull.as_ref().filter(|_| !opts.read_only).map(|rules| {
-        let globs: Vec<String> = (run.output_globs.iter())
-            .filter_map(|g| String::from_utf8(g.clone()).ok())
-            .collect();
-        let rules = match mounted && started.kept_checked {
-            true => rules.clone().with_globs(&globs).unwrap_or_else(|e| {
-                warn(format!("pull: outputs: {e}"));
-                rules.clone()
-            }),
-            false => rules.clone(),
-        };
-        let stopped = || s.lost(h);
-        let mut client = Replay::new(&fs, &stopped);
-        crate::pull::pull(
-            &launch.work,
-            &rules,
-            &started.kept_dropped,
-            &mut client,
-            &mut |w| warn(w),
-        )
-    });
+    let pull_cut = late_signal().filter(|_| run.pull.is_some() && !opts.read_only);
+    let pulled = (run.pull.as_ref())
+        .filter(|_| !opts.read_only && pull_cut.is_none())
+        .map(|rules| {
+            let globs: Vec<String> = (run.output_globs.iter())
+                .filter_map(|g| String::from_utf8(g.clone()).ok())
+                .collect();
+            let rules = match mounted && started.kept_checked {
+                true => rules.clone().with_globs(&globs).unwrap_or_else(|e| {
+                    warn(format!("pull: outputs: {e}"));
+                    rules.clone()
+                }),
+                false => rules.clone(),
+            };
+            let stopped = || s.lost(h);
+            let mut client = Replay::new(&fs, &stopped);
+            crate::pull::pull(
+                &launch.work,
+                &rules,
+                &started.kept_dropped,
+                &mut client,
+                &mut |w| warn(w),
+            )
+        });
 
     // Results: every written file journaled and uploaded, then EXIT after the last frame.
     finishing.store(true, Ordering::SeqCst);
@@ -772,9 +794,12 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         .collect();
     // What the build got for the client's path; nothing when the namespace never said.
     let same_path = samepath::outcome(&work).map(|got| format!("{}{got}", acola_proto::SAME_PATH));
+    // Copy-back or the pull stopped by a signal after the build: the session ends as
+    // interrupted, as the build would.
+    let late = pull_cut.or(late_signal().filter(|_| back.as_ref().is_some_and(|b| b.stopped)));
     h.send(Job::message(&RemoteMsg::Exit(Exit {
-        code: status.code(),
-        signal: status.signal().map(|s| s as u32),
+        code: status.code().filter(|_| late.is_none()),
+        signal: late.or(status.signal()).map(|s| s as u32),
         stats: list
             .iter()
             .map(|&(name, value)| Stat {

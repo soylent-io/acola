@@ -62,9 +62,10 @@ file already equals it, and keep a locally changed file and report a conflict ot
 step SHALL be repeatable.
 
 #### Scenario: Ctrl-C during copy-back
-- **WHEN** the user presses Ctrl-C while results are coming back, and builds again
-- **THEN** before the second build starts every result is in the local tree, and nothing it
-  copied back is left in the upper layer
+- **WHEN** the user presses Ctrl-C once while results are coming back, and builds again
+- **THEN** the copy-back stops after the file in progress and acola ends as interrupted;
+  before the second build starts every result is in the local tree, and nothing it copied
+  back is left in the upper layer
 
 #### Scenario: Local change before the next build
 - **WHEN** a build is interrupted after writing `a.txt`, the user edits `a.txt` locally, and

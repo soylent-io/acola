@@ -396,7 +396,16 @@ impl Report {
                 show(rel)
             )
         });
-        (conflicts.chain(failed).chain(unsupported).chain(dirs_kept)).collect()
+        let stopped = self.stopped.then(|| {
+            format!(
+                "acola: copy-back stopped: {} results wait on the host; the next build settles them",
+                self.left
+            )
+        });
+        (conflicts.chain(failed).chain(unsupported))
+            .chain(dirs_kept)
+            .chain(stopped)
+            .collect()
     }
 }
 
@@ -469,6 +478,9 @@ pub struct Report {
     /// Client directories the build renamed or removed without listing them, where a rename
     /// loses a directory's content (unionfs): they stayed (change freebsd-overlay G5).
     pub dirs_kept: Vec<Vec<u8>>,
+    /// Stopped by a signal after the build, with `left` results not sent.
+    pub stopped: bool,
+    pub left: usize,
 }
 
 /// How the session started (V6, V7).
@@ -592,7 +604,7 @@ impl<'a, D: Disk> Host<'a, D> {
                 self.drop_all(&pending)?;
             } else {
                 let bases = |rel: &[u8]| journal.bases.get(rel).copied().unwrap_or(Base::Unknown);
-                out.reconciled = self.settle(client, &pending, &bases, false)?;
+                out.reconciled = self.settle(client, &pending, &bases, false, &|| false)?;
             }
         }
         // Ours first, so a marker covers what is pending at every moment.
@@ -645,8 +657,19 @@ impl<'a, D: Disk> Host<'a, D> {
         client: &mut dyn Client,
         bases: &dyn Fn(&[u8]) -> Base,
     ) -> io::Result<Report> {
+        self.copy_back_until(client, bases, &|| false)
+    }
+
+    /// `copy_back` that ends between entries once `stop` says so (a Ctrl-C after the build):
+    /// the entries left wait, with their base records, for the next session's reconcile.
+    pub fn copy_back_until(
+        &mut self,
+        client: &mut dyn Client,
+        bases: &dyn Fn(&[u8]) -> Base,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<Report> {
         let pending = self.note_pending(bases)?;
-        self.settle(client, &pending, bases, true)
+        self.settle(client, &pending, bases, true, stop)
     }
 
     /// Base records for every pending entry, for the next session's reconcile (V4).
@@ -720,15 +743,23 @@ impl<'a, D: Disk> Host<'a, D> {
         pending: &[Pending],
         bases: &dyn Fn(&[u8]) -> Base,
         live: bool,
+        stop: &dyn Fn() -> bool,
     ) -> io::Result<Report> {
         let d = self.disk;
         let mut r = Report::default();
         // Hard links: the first name sent, by inode.
         let mut first: HashMap<(u64, u64), Vec<u8>> = HashMap::new();
-        for p in pending {
+        for (i, p) in pending.iter().enumerate() {
             let upper = self.paths.in_upper(&p.rel);
             if self.was_sent(p) {
                 continue;
+            }
+            if stop() {
+                r.left = (pending[i..].iter())
+                    .filter(|p| p.meta.kind != Kind::Dir && !self.was_sent(p))
+                    .count();
+                r.stopped = true;
+                break;
             }
             let res = match p.meta.kind {
                 Kind::Dir => {

@@ -659,6 +659,37 @@ fn an_interrupted_copy_back_is_reconciled() {
     );
 }
 
+/// Ctrl-C after the build stops copy-back between entries: what was sent stays sent, the rest
+/// waits, and the next session sends it.
+#[test]
+fn a_signal_stops_copy_back_between_entries() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[]);
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    for f in ["a", "b", "c"] {
+        d.build_write(&up(f), f.as_bytes());
+    }
+    let asked = std::cell::Cell::new(0);
+    let stop = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 1
+    };
+    let r = h.copy_back_until(&mut c, &|_| Base::Absent, &stop).unwrap();
+    assert_eq!((r.sent, r.stopped, r.left), (1, true, 2), "{r:?}");
+    assert!(r.lines().last().unwrap().contains("2 results wait"));
+    assert_eq!(c.get("a"), Some(&b"a"[..]));
+    assert_eq!(c.get("b"), None);
+    c.bye();
+    h.confirm().unwrap();
+    assert!(!d.exists(&up("a")) && d.exists(&up("b")));
+
+    let mut h = Host::new(&d, paths(), keep());
+    let st = h.start(&mut c, true, true).unwrap();
+    assert_eq!(st.reconciled.sent, 2);
+    assert_eq!(c.get("c"), Some(&b"c"[..]));
+}
+
 /// A host power loss mid-build: the lost session's results are never sent, even the ones
 /// whose content survived; host outputs stay. One the client got before the loss is not listed.
 #[test]

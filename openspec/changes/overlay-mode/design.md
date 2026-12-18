@@ -332,6 +332,13 @@ Where the first implementation differs from V1–V12; the decisions above stand 
 - The copy-back and pulls (change pull-files) share one client over the file system
   (`replay.rs`): a copied-back entry replaces whatever the client has at its path, a pulled file
   does not replace a local directory.
+- A signal after the build ended (one Ctrl-C) stops the copy-back between entries, after the
+  file in progress, and skips the pull: the rest waits for the next start's reconcile, acola
+  says how many, and the session ends as interrupted. Copy-back stages results at most 16 MiB ahead
+  of their upload, so the stop leaves only that much to finish; 100 results of 1 MiB stopped
+  3 s after the Ctrl-C, and the next build settled the 75 left [v] 2026-12-18, the development
+  build host. A signal during the build goes to the
+  build only (2026-12-18, after 5.4 found one Ctrl-C did not stop copy-back).
 - A deletion the client still has as its base is sent; one already gone is dropped. A
   conflicting file goes to the client as `<name>.acola-build-<12 hex>`. A reconcile, unlike a
   live copy-back, keeps local children an opaque directory hid.

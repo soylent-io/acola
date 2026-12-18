@@ -1057,6 +1057,23 @@ impl Fs {
         self.staging.dir()
     }
 
+    /// Result bytes not yet queued for upload: written files not yet journaled, and what
+    /// uploads have left. Copy-back keeps it small, so a signal finds little to finish.
+    pub fn upload_backlog(&self) -> u64 {
+        let s = self.lock();
+        let left: u64 = s
+            .uploads
+            .iter()
+            .map(|u| u.size.saturating_sub(u.sent))
+            .sum();
+        let unsent: u64 = (s.dirty.iter())
+            .filter_map(|ino| s.nodes.get(ino))
+            .filter(|n| n.staged.as_ref().is_some_and(|st| st.dirty))
+            .map(|n| n.size)
+            .sum();
+        left + unsent
+    }
+
     /// Every written file is journaled and uploaded (or its upload skipped): no upload is queued
     /// or waits for its hash answer, and no file waits to be journaled.
     pub fn results_done(&self) -> bool {
