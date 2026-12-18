@@ -18,8 +18,8 @@ use fuser::{
 use crate::fs::{Attr, Done, Errno, Fs, SetAttrs};
 use crate::meter::{Meter, Op, Timed};
 
-/// Kernel timeouts of entries and attributes (D10).
-const TTL: Duration = Duration::from_secs(3600);
+/// Kernel timeouts of entries and attributes where the kernel takes invalidations (D10).
+pub const TTL: Duration = Duration::from_secs(3600);
 
 /// D10's performance options, each requested where the kernel offers it.
 const OPTIONS: InitFlags = InitFlags::FUSE_ASYNC_READ
@@ -35,6 +35,8 @@ const OPTIONS: InitFlags = InitFlags::FUSE_ASYNC_READ
 
 pub struct Fuse {
     fs: Arc<Fs>,
+    /// [`TTL`], or zero where the kernel takes no invalidations.
+    ttl: Duration,
     /// The options the kernel did not offer, for `--stats`.
     pub skipped: Arc<std::sync::Mutex<Vec<String>>>,
     /// Requests per opcode, for `--stats`.
@@ -42,9 +44,10 @@ pub struct Fuse {
 }
 
 impl Fuse {
-    pub fn new(fs: Arc<Fs>) -> Fuse {
+    pub fn new(fs: Arc<Fs>, ttl: Duration) -> Fuse {
         Fuse {
             fs,
+            ttl,
             skipped: Arc::default(),
             meter: Arc::default(),
         }
@@ -96,9 +99,9 @@ fn file_attr(a: &Attr) -> FileAttr {
     }
 }
 
-fn entry(reply: ReplyEntry, r: Result<Attr, Errno>) {
+fn entry(reply: ReplyEntry, ttl: Duration, r: Result<Attr, Errno>) {
     match r {
-        Ok(a) => reply.entry(&TTL, &file_attr(&a), Generation(0)),
+        Ok(a) => reply.entry(&ttl, &file_attr(&a), Generation(0)),
         Err(e) => reply.error(errno(e)),
     }
 }
@@ -158,6 +161,7 @@ impl Filesystem for Fuse {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let ttl = self.ttl;
         let t = self.meter.start(Op::Lookup);
         self.fs.lookup(
             parent.0,
@@ -165,7 +169,7 @@ impl Filesystem for Fuse {
             timed(
                 t,
                 Box::new(move |r| match r {
-                    Ok(Some(a)) => reply.entry(&TTL, &file_attr(&a), Generation(0)),
+                    Ok(Some(a)) => reply.entry(&ttl, &file_attr(&a), Generation(0)),
                     // A negative entry, cached by the kernel (D10).
                     Ok(None) => {
                         let none = file_attr(&Attr {
@@ -178,7 +182,7 @@ impl Filesystem for Fuse {
                             ctime: 0,
                             nlink: 0,
                         });
-                        reply.entry_with_ttls(&Duration::ZERO, &TTL, &none, Generation(0))
+                        reply.entry_with_ttls(&Duration::ZERO, &ttl, &none, Generation(0))
                     }
                     Err(e) => reply.error(errno(e)),
                 }),
@@ -193,9 +197,10 @@ impl Filesystem for Fuse {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        let ttl = self.ttl;
         let _t = self.meter.start(Op::Getattr);
         match self.fs.getattr(ino.0) {
-            Ok(a) => reply.attr(&TTL, &file_attr(&a)),
+            Ok(a) => reply.attr(&ttl, &file_attr(&a)),
             Err(e) => reply.error(errno(e)),
         }
     }
@@ -219,6 +224,7 @@ impl Filesystem for Fuse {
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
+        let ttl = self.ttl;
         let t = self.meter.start(Op::Setattr);
         let set = SetAttrs {
             mode,
@@ -232,7 +238,7 @@ impl Filesystem for Fuse {
             timed(
                 t,
                 Box::new(move |r| match r {
-                    Ok(a) => reply.attr(&TTL, &file_attr(&a)),
+                    Ok(a) => reply.attr(&ttl, &file_attr(&a)),
                     Err(e) => reply.error(errno(e)),
                 }),
             ),
@@ -272,12 +278,13 @@ impl Filesystem for Fuse {
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
+        let ttl = self.ttl;
         let t = self.meter.start(Op::Mkdir);
         self.fs.mkdir(
             parent.0,
             name.as_bytes(),
             mode & !umask,
-            timed(t, Box::new(move |r| entry(reply, r))),
+            timed(t, Box::new(move |r| entry(reply, ttl, r))),
         );
     }
 
@@ -302,12 +309,13 @@ impl Filesystem for Fuse {
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
+        let ttl = self.ttl;
         let t = self.meter.start(Op::Symlink);
         self.fs.symlink(
             parent.0,
             link_name.as_bytes(),
             target.as_os_str().as_bytes(),
-            timed(t, Box::new(move |r| entry(reply, r))),
+            timed(t, Box::new(move |r| entry(reply, ttl, r))),
         );
     }
 
@@ -341,12 +349,13 @@ impl Filesystem for Fuse {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
+        let ttl = self.ttl;
         let t = self.meter.start(Op::Link);
         self.fs.link(
             ino.0,
             newparent.0,
             newname.as_bytes(),
-            timed(t, Box::new(move |r| entry(reply, r))),
+            timed(t, Box::new(move |r| entry(reply, ttl, r))),
         );
     }
 
@@ -550,6 +559,7 @@ impl Filesystem for Fuse {
         offset: u64,
         mut reply: ReplyDirectoryPlus,
     ) {
+        let ttl = self.ttl;
         let _t = self.meter.start(Op::Readdirplus);
         let Some(items) = self.fs.readdir(fh.0) else {
             return reply.error(FuseErrno::EBADF);
@@ -563,7 +573,7 @@ impl Filesystem for Fuse {
                 a.ino,
                 i as u64 + 1,
                 OsStr::from_bytes(&it.name),
-                &TTL,
+                &ttl,
                 &a,
                 Generation(0),
             ) {
@@ -593,22 +603,18 @@ impl Filesystem for Fuse {
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         let _t = self.meter.start(Op::Statfs);
         // The space builds can write: staging's file system.
-        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-        let path = std::ffi::CString::new(self.fs.staging_dir().as_os_str().as_bytes())
-            .unwrap_or_default();
-        // SAFETY: a valid path and a zeroed buffer of the right type.
-        if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
+        let Some(st) = crate::platform::statvfs(self.fs.staging_dir()) else {
             return reply.statfs(0, 0, 0, 0, 0, 4096, NAME_MAX as u32, 4096);
-        }
+        };
         reply.statfs(
-            st.f_blocks,
-            st.f_bfree,
-            st.f_bavail,
-            st.f_files,
-            st.f_ffree,
-            st.f_bsize as u32,
+            st.blocks,
+            st.bfree,
+            st.bavail,
+            st.files,
+            st.ffree,
+            st.bsize as u32,
             NAME_MAX as u32,
-            st.f_frsize as u32,
+            st.frsize as u32,
         );
     }
 
@@ -624,6 +630,7 @@ impl Filesystem for Fuse {
         _owner: fuser::Owner,
         reply: ReplyCreate,
     ) {
+        let ttl = self.ttl;
         let t = self.meter.start(Op::Create);
         self.fs.create(
             parent.0,
@@ -633,7 +640,7 @@ impl Filesystem for Fuse {
                 t,
                 Box::new(move |r| match r {
                     Ok((a, fh)) => reply.created(
-                        &TTL,
+                        &ttl,
                         &file_attr(&a),
                         Generation(0),
                         FileHandle(fh),

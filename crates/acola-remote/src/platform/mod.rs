@@ -13,7 +13,7 @@ pub use linux::*;
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, BufRead};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -46,7 +46,7 @@ pub const SRC_DIR: &str = "src";
 pub const RUN_DIR: &str = "run";
 
 /// Removes the mounts a killed agent left in the tree `work`: none where mounts are private.
-#[cfg(not(target_os = "freebsd"))]
+#[cfg(target_os = "linux")]
 pub fn clear_mounts(_work: &Path) -> io::Result<()> {
     Ok(())
 }
@@ -65,11 +65,15 @@ pub(crate) fn c(p: &Path) -> io::Result<CString> {
 }
 
 /// A started build: the process whose process group holds the build (`unshare` on Linux, the
-/// script on FreeBSD), the FUSE descriptor, and the socket that says which mode it mounted.
+/// script on FreeBSD and macOS), the FUSE descriptor, and the socket that says which mode it
+/// mounted.
 pub struct Build {
     pub child: Child,
     pub fuse: OwnedFd,
     pub mode: UnixStream,
+    /// Whether the kernel takes FUSE invalidations; without them nothing is cached (macOS's FSKit
+    /// backend, macos-host M4).
+    pub invalidates: bool,
 }
 
 /// Whether the namespace script mounted the overlay, once it says so on `mode`; none when it
@@ -87,33 +91,9 @@ pub fn mounted_mode(mode: UnixStream) -> Option<bool> {
 /// The socket pair a build's script says its mode on: ours, which gives up after 60 s without a
 /// word, and the script's, its fd 3.
 fn mode_pair() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut pair = [0; 2];
-    // SAFETY: a valid array for two descriptors.
-    cvt(unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-            0,
-            pair.as_mut_ptr(),
-        )
-    })?;
-    // SAFETY: socketpair returned two new descriptors.
-    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
-    let tv = libc::timeval {
-        tv_sec: 60,
-        tv_usec: 0,
-    };
-    // SAFETY: a valid option value of the right size.
-    cvt(unsafe {
-        libc::setsockopt(
-            ours.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            (&tv as *const libc::timeval).cast(),
-            size_of::<libc::timeval>() as u32,
-        )
-    })?;
-    Ok((ours, theirs))
+    let (ours, theirs) = UnixStream::pair()?;
+    ours.set_read_timeout(Some(Duration::from_secs(60)))?;
+    Ok((ours.into(), theirs.into()))
 }
 
 /// Between fork and exec: `fd` as the child's fd 3, kept across exec.
@@ -192,6 +172,17 @@ fn cmsg_space(fds: usize) -> usize {
     unsafe { libc::CMSG_SPACE((fds * size_of::<RawFd>()) as u32) as usize }
 }
 
+/// No SIGPIPE from a send (macOS lacks the flag; its sockets set `SO_NOSIGPIPE` instead).
+#[cfg(not(target_os = "macos"))]
+const NOSIGNAL: libc::c_int = libc::MSG_NOSIGNAL;
+#[cfg(target_os = "macos")]
+const NOSIGNAL: libc::c_int = 0;
+/// Received descriptors close on exec; macOS lacks the flag and sets it after the call.
+#[cfg(not(target_os = "macos"))]
+const RECV_FLAGS: libc::c_int = libc::MSG_CMSG_CLOEXEC;
+#[cfg(target_os = "macos")]
+const RECV_FLAGS: libc::c_int = 0;
+
 /// Sends one byte with `fds`.
 pub fn send_fds(sock: RawFd, byte: u8, fds: &[RawFd]) -> io::Result<()> {
     let mut cbuf = vec![0u8; cmsg_space(fds.len())];
@@ -213,7 +204,7 @@ pub fn send_fds(sock: RawFd, byte: u8, fds: &[RawFd]) -> io::Result<()> {
         (*c).cmsg_type = libc::SCM_RIGHTS;
         (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
         std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c).cast(), fds.len());
-        if libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) != 1 {
+        if libc::sendmsg(sock, &msg, NOSIGNAL) != 1 {
             return Err(io::Error::last_os_error());
         }
     }
@@ -238,7 +229,7 @@ pub fn recv_fds(sock: RawFd) -> io::Result<(Option<u8>, Vec<OwnedFd>)> {
         msg.msg_control = cbuf.as_mut_ptr().cast();
         msg.msg_controllen = cbuf.len() as _;
         let n = loop {
-            match cvt(libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) as libc::c_int) {
+            match cvt(libc::recvmsg(sock, &mut msg, RECV_FLAGS) as libc::c_int) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 r => break r?,
             }
@@ -262,20 +253,59 @@ pub fn recv_fds(sock: RawFd) -> io::Result<(Option<u8>, Vec<OwnedFd>)> {
         }
         n
     };
+    #[cfg(target_os = "macos")]
+    for fd in &fds {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a descriptor owned here.
+        cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    }
     Ok(((n == 1).then_some(b[0]), fds))
+}
+
+/// `statvfs(3)` of `dir`, its counts in `u64` everywhere.
+#[allow(
+    clippy::useless_conversion,
+    reason = "statvfs's field types differ between systems"
+)]
+pub(crate) fn statvfs(dir: &Path) -> Option<Statvfs> {
+    let path = c(dir).ok()?;
+    // SAFETY: zeroed plain data and a valid path.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some(Statvfs {
+        blocks: u64::from(st.f_blocks),
+        bfree: u64::from(st.f_bfree),
+        bavail: u64::from(st.f_bavail),
+        files: u64::from(st.f_files),
+        ffree: u64::from(st.f_ffree),
+        bsize: u64::from(st.f_bsize),
+        frsize: u64::from(st.f_frsize),
+    })
+}
+
+pub(crate) struct Statvfs {
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub bsize: u64,
+    pub frsize: u64,
 }
 
 /// Free bytes for staging.
 pub fn free_space(dir: &Path) -> u64 {
-    let Ok(path) = c(dir) else {
-        return 0;
-    };
-    // SAFETY: zeroed plain data and a valid path.
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
-        return 0;
-    }
-    st.f_bavail * st.f_frsize
+    statvfs(dir).map_or(0, |st| st.bavail * st.frsize)
+}
+
+/// Held by tests that start processes and by tests of `flock`: a child between fork and exec
+/// holds every descriptor of the test process, and with it the locks of other tests.
+#[cfg(test)]
+pub(crate) fn spawn_guard() -> std::sync::MutexGuard<'static, ()> {
+    static SPAWNS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SPAWNS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// How long the build may run on after a signal before it is killed (D21).
@@ -346,6 +376,7 @@ mod tests {
     }
 
     fn umask_of(umask: Option<u32>) -> String {
+        let _g = spawn_guard();
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "umask"]);
         with_umask(&mut cmd, umask);
@@ -358,7 +389,10 @@ mod tests {
         assert_eq!(umask_of(Some(0o002)), "0002\n");
         assert_eq!(umask_of(Some(0o1077)), "0077\n");
         // None keeps the agent's own.
-        let own = Command::new("sh").args(["-c", "umask"]).output().unwrap();
+        let own = {
+            let _g = spawn_guard();
+            Command::new("sh").args(["-c", "umask"]).output().unwrap()
+        };
         assert_eq!(umask_of(None).as_bytes(), own.stdout);
     }
 

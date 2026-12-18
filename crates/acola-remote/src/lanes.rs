@@ -14,12 +14,24 @@ use acola_proto::Secret;
 
 use crate::platform::{recv_fds, send_fds};
 
-/// Linux caps a socket path at 108 bytes with its NUL.
+/// A socket path's limit without its NUL: 108 bytes with it on Linux, 104 on FreeBSD and macOS.
+#[cfg(target_os = "linux")]
 const SOCKET_PATH_MAX: usize = 107;
+#[cfg(not(target_os = "linux"))]
+const SOCKET_PATH_MAX: usize = 103;
 /// A connection has this long to show its kind and send CONNECT.
 const JOIN_WAIT: Duration = Duration::from_secs(10);
 
 /// Random bytes from the kernel.
+#[cfg(target_os = "macos")]
+pub fn random(buf: &mut [u8]) -> io::Result<()> {
+    // SAFETY: the pointer and length are of `buf`.
+    unsafe { libc::arc4random_buf(buf.as_mut_ptr().cast(), buf.len()) };
+    Ok(())
+}
+
+/// Random bytes from the kernel.
+#[cfg(not(target_os = "macos"))]
 pub fn random(buf: &mut [u8]) -> io::Result<()> {
     let mut done = 0;
     while done < buf.len() {

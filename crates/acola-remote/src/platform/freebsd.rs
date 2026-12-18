@@ -176,7 +176,12 @@ pub fn launch(l: &Launch) -> io::Result<Build> {
     let fuse = mount_fuse(&src)
         .map_err(|e| io::Error::new(e.kind(), format!("mounting the tree: {e}")))?;
     match start(l) {
-        Ok((child, mode)) => Ok(Build { child, fuse, mode }),
+        Ok((child, mode)) => Ok(Build {
+            child,
+            fuse,
+            mode,
+            invalidates: true,
+        }),
         Err(e) => {
             // Closed first: the mount then needs no answer to go.
             drop(fuse);

@@ -108,6 +108,7 @@ pub fn launch(l: &Launch) -> io::Result<Build> {
             child,
             fuse,
             mode: UnixStream::from(ours),
+            invalidates: true,
         }),
         Err(e) => {
             let _ = child.kill();

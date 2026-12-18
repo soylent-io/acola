@@ -7,7 +7,7 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -492,7 +492,11 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         script: build.child.id(),
         work: &launch.work,
     };
-    let fuse_fs = crate::fuse::Fuse::new(fs.clone());
+    let ttl = match build.invalidates {
+        true => crate::fuse::TTL,
+        false => Duration::ZERO,
+    };
+    let fuse_fs = crate::fuse::Fuse::new(fs.clone(), ttl);
     let fuse_skipped = fuse_fs.skipped.clone();
     let fuse_meter = fuse_fs.meter.clone();
     let queues = s.fuse_queues.get().copied().unwrap_or(1);
@@ -577,8 +581,19 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         }
     }
 
-    let out = pump(h, build.child.stdout.take().unwrap(), Stream::Stdout)?;
-    let err = pump(h, build.child.stderr.take().unwrap(), Stream::Stderr)?;
+    let moved = Arc::new(AtomicU64::new(0));
+    let out = pump(
+        h,
+        build.child.stdout.take().unwrap(),
+        Stream::Stdout,
+        &moved,
+    )?;
+    let err = pump(
+        h,
+        build.child.stderr.take().unwrap(),
+        Stream::Stderr,
+        &moved,
+    )?;
 
     // Wait for the build; a signal kills it after KILL_AFTER, a lost link at once, and so does
     // the end of the FUSE session.
@@ -623,8 +638,25 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         thread::sleep(Duration::from_millis(10));
     };
     drop(end);
-    let _ = out.join();
-    let _ = err.join();
+    // A process that left the build may still hold its output; on macOS, without a PID namespace
+    // or a reaper, nothing ends it. Waits while the output moves or waits for the link.
+    let (mut last, mut idle) = (u64::MAX, Instant::now());
+    while !(out.is_finished() && err.is_finished()) && idle.elapsed() < platform::KILL_AFTER {
+        let now = moved.load(Ordering::Relaxed);
+        if now != last {
+            (last, idle) = (now, Instant::now());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if out.is_finished() && err.is_finished() {
+        let _ = out.join();
+        let _ = err.join();
+    } else {
+        say(
+            h,
+            "acola: a process that left the build holds its output; not waiting for it",
+        );
+    }
     if let Some((f, fd)) = fuse {
         drop(fd);
         report(&fs, fuse_end(f.join()));
@@ -814,20 +846,26 @@ fn forward_invals(
 }
 
 /// Reads one of the build's output pipes into IO frames, while the queue has room.
+/// Each frame, and each wait for room, adds to `moved`.
 fn pump(
     h: &Handle,
     mut pipe: impl Read + Send + 'static,
     stream: Stream,
+    moved: &Arc<AtomicU64>,
 ) -> io::Result<thread::JoinHandle<()>> {
     let h = h.clone();
+    let moved = moved.clone();
     thread::Builder::new()
         .name("acola-io".into())
         .spawn(move || {
             let mut buf = vec![0u8; IO_FRAME];
             let wait = Duration::from_millis(100);
             loop {
-                // Woken as the writer cuts frames; a stopped lane ends the wait at once.
-                while !h.wait_below(Class::U1, IO_QUEUE, wait) && !h.stopped() {}
+                // Woken as the writer cuts frames; a stopped lane ends the wait at once. Counts
+                // as moving output.
+                while !h.wait_below(Class::U1, IO_QUEUE, wait) && !h.stopped() {
+                    moved.fetch_add(1, Ordering::Relaxed);
+                }
                 let n = match pipe.read(&mut buf) {
                     Ok(0) => return,
                     Ok(n) => n,
@@ -835,11 +873,11 @@ fn pump(
                     Err(_) => return,
                 };
                 send_io(&h, stream, &buf[..n]);
+                moved.fetch_add(1, Ordering::Relaxed);
             }
         })
 }
 
-/// `acola-agent forget ID`: removes a tree's host state (D24).
 /// Runs [`platform::end_build`] when dropped.
 struct EndBuild<'a> {
     script: u32,
@@ -852,6 +890,7 @@ impl Drop for EndBuild<'_> {
     }
 }
 
+/// `acola-agent forget ID`: removes a tree's host state (D24).
 pub fn forget(home: &Path, id: &str) -> io::Result<bool> {
     workdir::forget(&workdir::work_root(home), &tree_id(id)?)
 }

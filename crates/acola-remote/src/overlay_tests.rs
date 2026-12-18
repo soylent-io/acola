@@ -1131,6 +1131,7 @@ fn the_kept_check_keeps_output_parents_and_glob_directories() {
 /// conversion would let the waiter in.
 #[test]
 fn the_lock_stays_exclusive_while_a_session_in_the_mode_waits() {
+    let _g = crate::platform::spawn_guard();
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths {
         work: dir.path().to_path_buf(),
