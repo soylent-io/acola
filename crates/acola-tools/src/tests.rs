@@ -1149,6 +1149,16 @@ fn pull_rules_reach_files_kept_by_globs() {
     assert!(!r.pulls(Path::new("src/a.c"), false));
     assert!(r.pulls(Path::new("target/x"), false));
     assert!(r.reaches(Path::new("")) && r.reaches(Path::new("src/deep")));
+    // An entry that only file globs can serve is not idle.
+    let c = Config::parse(
+        r#"outputs = ["**/*.o", "**/app"]
+pull_files = ["bin/app"]"#,
+    )
+    .unwrap();
+    let t = tree(&[]);
+    let p = Plan::without_presets(t.path(), &c).unwrap();
+    assert!(p.pull_rules().idle().is_empty());
+    assert!(p.pull_rules().has_globs());
 }
 
 #[test]

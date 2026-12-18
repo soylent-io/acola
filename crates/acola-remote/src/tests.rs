@@ -1836,7 +1836,9 @@ fn pull_through_the_file_system(no_open: bool) {
     let stopped = || false;
     let pull = || {
         let mut client = crate::replay::Replay::new(&t.fs, &stopped);
-        crate::pull::pull(work.path(), &rules, &mut client, &mut |w| panic!("{w}"))
+        crate::pull::pull(work.path(), &rules, &[], &mut client, &mut |w| {
+            panic!("{w}")
+        })
     };
 
     let n = pull();

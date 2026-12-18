@@ -725,7 +725,13 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         };
         let stopped = || s.lost(h);
         let mut client = Replay::new(&fs, &stopped);
-        crate::pull::pull(&launch.work, &rules, &mut client, &mut |w| warn(w))
+        crate::pull::pull(
+            &launch.work,
+            &rules,
+            &started.kept_dropped,
+            &mut client,
+            &mut |w| warn(w),
+        )
     });
 
     // Results: every written file journaled and uploaded, then EXIT after the last frame.

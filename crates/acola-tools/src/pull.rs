@@ -202,10 +202,11 @@ impl PullRules {
         }
     }
 
-    /// The entries that pull and can name nothing in the output directories they apply to, as
-    /// `.acola` writes them: a warning's matter.
+    /// The entries that pull and can name nothing in the output directories they apply to, nor
+    /// files kept by file globs, as `.acola` writes them: a warning's matter.
     pub fn idle(&self) -> Vec<String> {
         (0..self.entries.len())
+            .filter(|&i| !self.globs.as_ref().is_some_and(|(_, on)| on[i]))
             .filter(|&i| {
                 !self
                     .dirs

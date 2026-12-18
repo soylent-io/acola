@@ -146,8 +146,20 @@ impl Host {
     }
 
     fn pull(&self, rules: &PullRules, client: &mut Fake) -> (Counts, Vec<String>) {
+        self.pull_after(rules, &[], client)
+    }
+
+    /// A pull after the overlay mode's start dropped the host copies `dropped`.
+    fn pull_after(
+        &self,
+        rules: &PullRules,
+        dropped: &[Vec<u8>],
+        client: &mut Fake,
+    ) -> (Counts, Vec<String>) {
         let mut warnings = Vec::new();
-        let c = pull(self.work.path(), rules, client, &mut |w| warnings.push(w));
+        let c = pull(self.work.path(), rules, dropped, client, &mut |w| {
+            warnings.push(w)
+        });
         (c, warnings)
     }
 }
@@ -334,6 +346,21 @@ fn glob_kept_files_come_back_in_the_mode_and_survive_plain_sessions() {
         (c.take_log(), n.removed),
         (vec!["rm src/a.o".to_string()], 1)
     );
+    // A plain build rewrote target/x here, and the mode's start dropped the host copy: the
+    // local file is the user's, with no warning.
+    c.objs.insert(
+        b"target/x".to_vec(),
+        Obj::File {
+            mode: 0o644,
+            mtime: 1,
+            data: b"local".to_vec(),
+        },
+    );
+    fs::remove_file(h.path("target/x")).unwrap();
+    let (n, w) = h.pull_after(&overlay, &[b"target/x".to_vec()], &mut c);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!((n.left, n.removed), (0, 0));
+    assert_eq!(c.file("target/x"), Some(&b"local"[..]));
 }
 
 #[test]

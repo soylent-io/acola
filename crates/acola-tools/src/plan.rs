@@ -160,7 +160,7 @@ impl Plan {
         output_dirs.sort();
         output_dirs.dedup_by(|inner, outer| inner.starts_with(&*outer));
 
-        let pulls = pull_rules(&groups, &owners)?;
+        let pulls = pull_rules(&groups, &owners)?.with_globs(&output_globs)?;
         let flat = |f: fn(&Rules) -> &Vec<String>| {
             let mut v: Vec<String> = groups.iter().flat_map(f).cloned().collect();
             let mut seen = std::collections::HashSet::new();

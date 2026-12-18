@@ -92,16 +92,19 @@ impl Counts {
 pub type Manifest = BTreeMap<Vec<u8>, Entry>;
 
 /// Pulls what `rules` name from the output directories under `work` into `client`, removes
-/// local copies of pulled files the build removed, and keeps the manifest. Problems go to
-/// `warn`; none stops the pull.
+/// local copies of pulled files the build removed, and keeps the manifest. `dropped`: host
+/// copies the overlay mode's start dropped because the local file changed (overlay-mode V6);
+/// their local copies are not acola's any more. Problems go to `warn`; none stops the pull.
 pub fn pull(
     work: &Path,
     rules: &PullRules,
+    dropped: &[Vec<u8>],
     client: &mut dyn Client,
     warn: &mut dyn FnMut(String),
 ) -> Counts {
     let path = manifest_path(work);
-    let old = read_manifest(&path).unwrap_or_default();
+    let mut old = read_manifest(&path).unwrap_or_default();
+    old.retain(|rel, _| !dropped.contains(rel));
     let mut found = Vec::new();
     for dir in rules.dirs() {
         scan(work, rules, dir, &mut found, warn);
