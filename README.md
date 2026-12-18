@@ -14,10 +14,11 @@ acola buildhost -- make        # or cargo build, mvn package, npm run build, ./b
 Download a release, or install with cargo; then put the agent on each build host.
 
 **A release** from [GitHub](https://github.com/soylent-io/acola/releases/latest), for Linux
-(x86_64, aarch64) and macOS (Intel, Apple silicon):
+(x86_64, aarch64) and macOS (Intel, Apple silicon), and the FreeBSD (x86_64) agent:
 
 - macOS: `acola_<version>_macos_<arch>.zip`; Linux: `acola_<version>_linux_<arch>.tar.gz`. Unpack
-  it and put `acola` on your PATH, keeping the `acola-linux-*` agents beside it.
+  it and put `acola` on your PATH, keeping the `acola-linux-*` and `acola-freebsd-*` agents
+  beside it.
 - Linux packages: `sudo apt install ./acola_<version>_linux_<arch>.deb` (Ubuntu 22.04+,
   Debian 12+), or `sudo dnf install ./acola_<version>_linux_<arch>.rpm` (Fedora 40+).
 - `SHA256SUMS` lists every file's checksum: `sha256sum -c --ignore-missing SHA256SUMS`
@@ -30,10 +31,11 @@ cargo install cargo-acola        # `cargo acola build`; `cargo install acola` ad
 ```
 
 **The agent.** `acola --install buildhost`, or `cargo acola --install --host buildhost`, copies
-the Linux agent to the host's `~/.acola/bin/`: `acola` itself on a Linux client of the host's
-architecture, else the agent beside it, else the one of its own version from the GitHub release,
-checked against its `SHA256SUMS`. The host needs Linux with FUSE and unprivileged user
-namespaces; nothing else is installed there. More in [docs/usage.md](docs/usage.md#install).
+the agent for the host's system and architecture to the host's `~/.acola/bin/`: `acola` itself on
+a client of the same kind, else the agent beside it, else the one of its own version from the
+GitHub release, checked against its `SHA256SUMS`. The host needs Linux with FUSE and
+unprivileged user namespaces, or FreeBSD (amd64) with `fusefs` and `nullfs` loaded and
+`vfs.usermount=1`; nothing else is installed there. More in [docs/usage.md](docs/usage.md#install).
 
 ## How it compares
 
@@ -166,6 +168,8 @@ build over a WAN link waits on the network as little as possible.
 - ✅ **The client's path** (same-path): on a Linux build host the build sees the tree at the
   client's path, so paths in outputs are valid on the client; `same_path = false` in `.acola` or
   per host turns it off.
+- ✅ **FreeBSD build hosts** (freebsd-host): amd64 hosts with fusefs, without root; builds of one
+  tree take turns, and the overlay mode and the client's path are off there.
 - ⏳ **Incremental builds**: a tree keeps its mount path and persistent output directories (done),
   an encrypted metadata cache and its kept outputs (M2) on the host between sessions, identified
   by a local id, not its path.
@@ -233,7 +237,7 @@ build over a WAN link waits on the network as little as possible.
 
 ## Platforms
 
-- Build hosts: Unix with FUSE. Linux (x86_64 and arm64) first; FreeBSD and macOS later. No root
+- Build hosts: Unix with FUSE. Linux (x86_64 and arm64) and FreeBSD (amd64); macOS later. No root
   on the host for one-shot and persistent modes.
 
 ## Security
