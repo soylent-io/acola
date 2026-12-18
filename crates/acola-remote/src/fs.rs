@@ -1239,7 +1239,7 @@ impl State {
             LocalMsg::Err(e) => {
                 if let Some(p) = self.pending.remove(&e.req) {
                     self.stats.errors += 1;
-                    self.failed(up, p, e.errno as Errno);
+                    self.failed(up, p, acola_proto::errno::from_wire(e.errno));
                 }
             }
             LocalMsg::Applied(a) => {

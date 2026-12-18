@@ -135,10 +135,10 @@ fn agent_output_dirs(src: &Path) -> Result<(), Box<dyn std::error::Error>> {
 /// `acola-agent --same-path WORK SRC REQUEST`, in the build's namespaces: gives the build the
 /// client's path where it can, and prints the directory the build runs below.
 fn agent_same_path(work: &Path, src: &Path, req: &str) -> Result<(), Box<dyn std::error::Error>> {
-    // The agent runs on Linux only: elsewhere the build stays at `src`.
-    #[cfg(target_os = "linux")]
+    // The agent runs on Linux and FreeBSD only: elsewhere the build stays at `src`.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let base = acola_remote::platform::samepath::helper(work, src, req.as_bytes())?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     let base = {
         let _ = (work, req);
         src.to_path_buf()
@@ -178,7 +178,7 @@ fn output_dir_lines(dirs: &[PathBuf]) -> Result<String, String> {
     Ok(out)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn agent_session(read_only: bool) -> Result<(), Box<dyn std::error::Error>> {
     let opts = acola_remote::agent::Options {
         home: home().ok_or("HOME is not set")?,
@@ -193,7 +193,7 @@ fn agent_session(read_only: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// `acola-agent lane SOCKET`: an extra lane's stub (D4).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn agent_lane(socket: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(acola_remote::lanes::stub(socket)?)
 }
@@ -204,7 +204,7 @@ fn agent_mount(src: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// `acola-agent --exec CMD...`: the build's command, as a shell would run it (126, 127).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn agent_exec(argv: &[OsString]) -> ExitCode {
     let e = acola_remote::platform::exec_build(argv);
     let cmd = argv
@@ -218,7 +218,7 @@ fn agent_exec(argv: &[OsString]) -> ExitCode {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn agent_forget(id: &str) -> Result<(), Box<dyn std::error::Error>> {
     let home = home().ok_or("HOME is not set")?;
     if !acola_remote::agent::forget(&home, id)? {
@@ -227,7 +227,7 @@ fn agent_forget(id: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn agent_drop_outputs(id: &str) -> Result<(), Box<dyn std::error::Error>> {
     let home = home().ok_or("HOME is not set")?;
     if acola_remote::agent::drop_outputs(&home, id)? {
@@ -238,35 +238,36 @@ fn agent_drop_outputs(id: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
-const NOT_A_HOST: &str = "build hosts run Linux for now";
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+const NOT_A_HOST: &str = "build hosts run Linux or FreeBSD for now";
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn agent_session(_: bool) -> Result<(), Box<dyn std::error::Error>> {
     Err(NOT_A_HOST.into())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn agent_lane(_: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Err(NOT_A_HOST.into())
 }
 
+/// Only Linux mounts through a helper in the build's namespace.
 #[cfg(not(target_os = "linux"))]
 fn agent_mount(_: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    Err(NOT_A_HOST.into())
+    Err("--mount is for Linux build hosts".into())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn agent_exec(_: &[OsString]) -> ExitCode {
     usage()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn agent_forget(_: &str) -> Result<(), Box<dyn std::error::Error>> {
     Err(NOT_A_HOST.into())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn agent_drop_outputs(_: &str) -> Result<(), Box<dyn std::error::Error>> {
     Err(NOT_A_HOST.into())
 }
@@ -986,27 +987,32 @@ fn ms(ns: u64) -> f64 {
     ns as f64 / 1e6
 }
 
-/// The architecture of a Linux host from its `uname -sm`, as release binaries name it.
-fn linux_arch(uname: &str) -> Result<&'static str, String> {
+/// The system and architecture of a build host from its `uname -sm`, as release binaries name
+/// them.
+fn host_target(uname: &str) -> Result<(&'static str, &'static str), String> {
     match uname.split_whitespace().collect::<Vec<_>>()[..] {
-        ["Linux", "x86_64" | "amd64"] => Ok("x86_64"),
-        ["Linux", "aarch64" | "arm64"] => Ok("aarch64"),
+        ["Linux", "x86_64" | "amd64"] => Ok(("linux", "x86_64")),
+        ["Linux", "aarch64" | "arm64"] => Ok(("linux", "aarch64")),
+        ["FreeBSD", "amd64" | "x86_64"] => Ok(("freebsd", "x86_64")),
         _ => Err(format!("no agent for a {} host", uname.trim())),
     }
 }
 
-/// The agent binary for a Linux host of `arch`: this one on such a client when it is `acola`
-/// (`self_is_agent`; not `cargo-acola`), else `acola-linux-<arch>` beside it, or
-/// `linux-<arch>/acola` in `dist/` (scripts/build.sh) next to a client in `dist/<os>-<arch>/` or
-/// in `target/release/`, else the one from the release of this version (cached in
+/// The agent binary for a host of `os` and `arch`: this one on such a client when it is `acola`
+/// (`self_is_agent`; not `cargo-acola`), else `acola-<os>-<arch>` beside it, or `<os>-<arch>/acola`
+/// in `dist/` (scripts/build.sh) next to a client in `dist/<os>-<arch>/` or in
+/// `target/release/`, else the one from the release of this version (cached in
 /// `~/.acola/agents/<version>/`).
-fn linux_agent(arch: &str, self_is_agent: bool) -> Result<PathBuf, Box<dyn std::error::Error>> {
+fn host_agent(
+    (os, arch): (&str, &str),
+    self_is_agent: bool,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
-    if self_is_agent && cfg!(target_os = "linux") && arch == std::env::consts::ARCH {
+    if self_is_agent && os == std::env::consts::OS && arch == std::env::consts::ARCH {
         return Ok(exe);
     }
     let dir = exe.parent().ok_or("no directory")?;
-    if let Some(p) = agent_candidates(dir, arch)
+    if let Some(p) = agent_candidates(dir, os, arch)
         .into_iter()
         .find(|p| p.is_file())
     {
@@ -1015,22 +1021,21 @@ fn linux_agent(arch: &str, self_is_agent: bool) -> Result<PathBuf, Box<dyn std::
     let version = env!("CARGO_PKG_VERSION");
     let home = home().ok_or("HOME is not set")?;
     let base = release::release_url(env!("CARGO_PKG_REPOSITORY"), version);
-    release::agent(&home, &base, version, arch, &release::Curl)
-    .map_err(|e| {
+    release::agent(&home, &base, version, (os, arch), &release::Curl).map_err(|e| {
         format!(
-            "no acola-linux-{arch} beside {} or in dist/linux-{arch}/, and none from release v{version} ({e}): name the agent binary",
+            "no acola-{os}-{arch} beside {} or in dist/{os}-{arch}/, and none from release v{version} ({e}): name the agent binary",
             exe.display()
         )
         .into()
     })
 }
 
-/// Where a Linux agent for `arch` may sit, relative to the client's directory.
-fn agent_candidates(dir: &std::path::Path, arch: &str) -> [PathBuf; 3] {
+/// Where an agent for `os` and `arch` may sit, relative to the client's directory.
+fn agent_candidates(dir: &std::path::Path, os: &str, arch: &str) -> [PathBuf; 3] {
     [
-        dir.join(format!("acola-linux-{arch}")),
-        dir.join(format!("../linux-{arch}/acola")),
-        dir.join(format!("../../dist/linux-{arch}/acola")),
+        dir.join(format!("acola-{os}-{arch}")),
+        dir.join(format!("../{os}-{arch}/acola")),
+        dir.join(format!("../../dist/{os}-{arch}/acola")),
     ]
 }
 
@@ -1059,12 +1064,13 @@ fn install(args: &[String]) -> ExitCode {
 }
 
 /// `acola --install HOST` without options, for a client that is not itself an agent
-/// (`cargo-acola`): copies the Linux agent `host` needs.
+/// (`cargo-acola`): copies the agent `host` needs.
 pub fn install_on(host: &str) -> Result<(), Box<dyn std::error::Error>> {
     install_agent(host, &Reach::default(), None, false)
 }
 
-/// Copies `file`, else the Linux agent for the host's architecture ([`linux_agent`]), to the host.
+/// Copies `file`, else the agent for the host's system and architecture ([`host_agent`]), to the
+/// host.
 fn install_agent(
     host: &str,
     reach: &Reach,
@@ -1078,7 +1084,10 @@ fn install_agent(
         None => {
             let mut uname = Vec::new();
             run_remote(&launcher, "uname -sm", None, &mut uname)?;
-            linux_agent(linux_arch(&String::from_utf8_lossy(&uname))?, self_is_agent)?
+            host_agent(
+                host_target(&String::from_utf8_lossy(&uname))?,
+                self_is_agent,
+            )?
         }
     };
     let src = std::fs::File::open(&file)?;
@@ -1534,7 +1543,7 @@ mod tests {
 
     #[test]
     fn the_agent_is_found_beside_dist_and_target_clients() {
-        let c = agent_candidates(Path::new("/r/dist/macos-x86_64"), "x86_64");
+        let c = agent_candidates(Path::new("/r/dist/macos-x86_64"), "linux", "x86_64");
         assert_eq!(c[0], Path::new("/r/dist/macos-x86_64/acola-linux-x86_64"));
         assert_eq!(
             c[1].components().collect::<Vec<_>>(),
@@ -1542,17 +1551,23 @@ mod tests {
                 .components()
                 .collect::<Vec<_>>()
         );
-        let t = agent_candidates(Path::new("/r/target/release"), "aarch64");
+        let t = agent_candidates(Path::new("/r/target/release"), "linux", "aarch64");
         assert!(t[2].ends_with("../../dist/linux-aarch64/acola"));
+        let f = agent_candidates(Path::new("/r/dist/macos-x86_64"), "freebsd", "x86_64");
+        assert_eq!(f[0], Path::new("/r/dist/macos-x86_64/acola-freebsd-x86_64"));
+        assert!(f[2].ends_with("../../dist/freebsd-x86_64/acola"));
     }
 
     #[test]
-    fn the_agent_follows_the_host_architecture() {
-        assert_eq!(super::linux_arch("Linux x86_64\n"), Ok("x86_64"));
-        assert_eq!(super::linux_arch("Linux aarch64\n"), Ok("aarch64"));
-        assert_eq!(super::linux_arch("Linux arm64"), Ok("aarch64"));
-        assert!(super::linux_arch("FreeBSD amd64").is_err());
-        assert!(super::linux_arch("Linux riscv64").is_err());
-        assert!(super::linux_arch("").is_err());
+    fn the_agent_follows_the_host_system_and_architecture() {
+        use super::host_target;
+        assert_eq!(host_target("Linux x86_64\n"), Ok(("linux", "x86_64")));
+        assert_eq!(host_target("Linux aarch64\n"), Ok(("linux", "aarch64")));
+        assert_eq!(host_target("Linux arm64"), Ok(("linux", "aarch64")));
+        assert_eq!(host_target("FreeBSD amd64\n"), Ok(("freebsd", "x86_64")));
+        assert!(host_target("FreeBSD arm64").is_err());
+        assert!(host_target("Darwin x86_64").is_err());
+        assert!(host_target("Linux riscv64").is_err());
+        assert!(host_target("").is_err());
     }
 }

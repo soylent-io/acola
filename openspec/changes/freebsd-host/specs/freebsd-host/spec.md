@@ -19,7 +19,7 @@ client interrupts it, and when the connection drops, also a process that left th
 process group or session.
 
 #### Scenario: Daemon left by the build
-- **WHEN** the build command starts `setsid sleep 600 &` and exits
+- **WHEN** the build command starts `daemon sleep 600` (a new session) and exits
 - **THEN** no `sleep 600` runs on the host once acola has exited
 
 #### Scenario: Ctrl-C

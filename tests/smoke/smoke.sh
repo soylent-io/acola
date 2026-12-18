@@ -2,7 +2,8 @@
 # smoke.sh ACOLA HOST: acola's smoke suite (native-protocol design D27).
 # Runs the smoke workspace and the prototype's 14 checks through ACOLA
 # (sshfs/acola or native acola) against HOST. Works on copies in a temp dir.
-# Needs timeout(1) and perl locally. HOST needs cargo; gcc, make and go for the prototype's checks; mvn optional.
+# Needs timeout(1) and perl locally. HOST needs cargo; a C compiler, GNU make (as gmake where make
+# is another make, as on FreeBSD) and go for the prototype's checks; mvn optional.
 set -u
 [ $# -eq 2 ] || {
 	echo "usage: smoke.sh ACOLA HOST" >&2
@@ -55,6 +56,10 @@ left() {
 	remote "i=0; while pgrep -f '$pat' >/dev/null && [ \$i -lt 20 ]; do i=\$((i + 1)); sleep 0.1; done
 		pgrep -f '$pat' | wc -l" | tr -d ' '
 }
+
+# The prototype's Makefiles are GNU make's.
+mk=$(remote 'command -v gmake >/dev/null && echo gmake || echo make')
+hostos=$(remote 'uname -s')
 
 descendants() { for c in $(pgrep -P "$1"); do echo "$c" && descendants "$c"; done; }
 
@@ -188,7 +193,7 @@ check "Ctrl-C stops the remote build" test "$(left "[s]leep 47.$tag" smoke)" -eq
 
 # Each group uses its own tree.
 hello_c_checks() {
-	run hello-c "$host" make >/dev/null 2>&1
+	run hello-c "$host" "$mk" >/dev/null 2>&1
 	check "C build writes back to the local tree" test -x "$tmp/hello-c/hello"
 
 	out=$(run hello-c "$host" sh -c 'seq 200000; echo END; exit 7' 2>&1)
@@ -210,11 +215,16 @@ hello_c_checks() {
 	(cd "$tmp/hello-c" && exec "$rb" "$host" sleep 31.$tag) 2>/dev/null &
 	pid=$!
 	set +m
-	seen=$(remote "$(waitfor "sleep 31.$tag")"'
-		{ awk "/ - fuse/ { print \$5 }" /proc/self/mountinfo |
-			while read -r m; do [ ! -e "$m/'"$marker"'" ] || echo "$m"; done
-		  find ~/.acola -maxdepth 5 -name '"$marker"' 2>/dev/null; } | wc -l')
-	check "mount invisible outside the namespace" test "$(echo "$seen" | tr -d " ")" = 0
+	if [ "$hostos" = FreeBSD ]; then
+		remote "$(waitfor "sleep 31.$tag")"
+		skip "mount invisible outside the namespace" "FreeBSD hosts have no private mount namespace"
+	else
+		seen=$(remote "$(waitfor "sleep 31.$tag")"'
+			{ awk "/ - fuse/ { print \$5 }" /proc/self/mountinfo |
+				while read -r m; do [ ! -e "$m/'"$marker"'" ] || echo "$m"; done
+			  find ~/.acola -maxdepth 5 -name '"$marker"' 2>/dev/null; } | wc -l')
+		check "mount invisible outside the namespace" test "$(echo "$seen" | tr -d " ")" = 0
+	fi
 	kill -KILL $(pgrep -P "$pid" ssh) 2>/dev/null
 	wait "$pid"
 	check "a dropped connection stops the remote build" test "$(left "[s]leep 31.$tag" hello-c)" -eq 0
@@ -223,7 +233,7 @@ hello_c_checks() {
 output_checks() {
 	$proto || printf '%s\n' 'output_dirs = ["obj", "bin"]' \
 		'pull_files = [{ pattern = "bin/app", kind = "executable" }]' >"$tmp/output-c/.acola"
-	run output-c "$host" sh -c 'make && make' >"$tmp/output.log" 2>&1
+	run output-c "$host" sh -c "$mk && $mk" >"$tmp/output.log" 2>&1
 	check "output dirs: build and incremental rebuild" grep -q "is up to date" "$tmp/output.log"
 	check "output dir objects stay remote" test -z "$(ls -A "$tmp/output-c/obj")"
 	if $proto; then skip "pull_files: bin/app" "prototype: no pull_files"; else

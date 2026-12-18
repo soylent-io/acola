@@ -1,6 +1,6 @@
 # Using acola
 
-Runs a build on a remote Linux host against the source tree on this machine, without copying the
+Runs a build on a remote Linux or FreeBSD host against the source tree on this machine, without copying the
 tree there. The build reads the tree on demand over one ssh connection; its outputs land back in
 the local tree, and its standard output and standard error come back separately.
 
@@ -18,9 +18,10 @@ below are relative to the repository root.
 
 Releases are on [GitHub](https://github.com/soylent-io/acola/releases): static Linux binaries
 for x86_64 and arm64 (aarch64) as .deb (Ubuntu 22.04+, Debian 12+), .rpm (Fedora 40+) and
-.tar.gz, and macOS .zip files. The .tar.gz and .zip archives carry the Linux agents as
-`acola-linux-x86_64` and `acola-linux-aarch64` beside `acola`, so `acola --install buildhost`
-works as it is for either kind of host.
+.tar.gz, the FreeBSD x86_64 agent as .tar.gz, and macOS .zip files. The .tar.gz and .zip
+archives carry the other agents as `acola-linux-x86_64`, `acola-linux-aarch64` and
+`acola-freebsd-x86_64` beside `acola`, so `acola --install buildhost` works as it is for any kind
+of host.
 
 From crates.io, with a C compiler on this machine (for aws-lc-rs; on macOS the Xcode command line
 tools):
@@ -48,6 +49,7 @@ released:
 ```sh
 scripts/build.sh buildhost       # dist/linux-x86_64/acola, dist/macos-x86_64/acola
 scripts/build.sh buildhost linux-aarch64 macos-aarch64
+scripts/build.sh buildhost freebsd-x86_64   # the FreeBSD agent; the host needs rustup's x86_64-unknown-freebsd target
 scripts/build.sh buildhost packages   # dist/release: .tar.gz, .deb, .rpm for x86_64 and aarch64
 ```
 
@@ -62,9 +64,9 @@ scripts/build-linux.sh           # dist/linux-x86_64/acola
 ```
 
 Copy the agent to the build host's `~/.acola/bin/acola-agent`. Without a file named, the client
-asks the host for `uname -sm` and copies the Linux agent for its architecture (`x86_64` or
-`aarch64`): itself on a Linux client of that architecture, else `acola-linux-<arch>` beside it or
-`dist/linux-<arch>/acola`:
+asks the host for `uname -sm` and copies the agent for its system and architecture (Linux
+`x86_64` or `aarch64`, FreeBSD `x86_64`): itself on a client of that system and architecture,
+else `acola-<system>-<arch>` beside it or `dist/<system>-<arch>/acola`:
 
 ```sh
 target/release/acola --install buildhost
@@ -79,6 +81,16 @@ The build host needs:
   later mounts FUSE in a user namespace). Ubuntu 23.10 and later block them through AppArmor
   (`kernel.apparmor_restrict_unprivileged_userns=1`): an administrator adds a profile or relaxes it.
 - util-linux `unshare`, and `sh`.
+
+A FreeBSD build host (amd64, FreeBSD 15 or later) needs instead, set once by its administrator:
+
+- `fusefs` and `nullfs` loaded (`fusefs_load="YES"` and `nullfs_load="YES"` in
+  `/boot/loader.conf`), and `vfs.usermount=1` (`/etc/sysctl.conf`), so your user mounts the tree
+  and the output directories without privileges. `/dev/fuse` is usable by every user by default.
+- What FreeBSD hosts lack: the tree's mounts are visible to your user's other processes during a
+  build; builds of one tree on one host run one at a time; the overlay mode and the client's path
+  are off (the build runs in plain mode at `~/.acola/work/<tree id>/src`, with the reason in
+  `--stats`, and on stderr when the setting is explicit); no FUSE fast paths.
 
 Nothing is installed on the host but the agent; it keeps its state in `~/.acola/`.
 
@@ -301,7 +313,8 @@ one per hint (`0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN`).
 
 ## Limits
 
-- Build hosts run Linux on x86_64 or arm64 (aarch64); the client runs on macOS and Linux.
+- Build hosts run Linux on x86_64 or arm64 (aarch64), or FreeBSD on x86_64; the client runs on
+  macOS and Linux.
 - ssh or a connect command only; direct sockets come later.
 - Every run lists the directories it uses again: there is no metadata cache across runs yet.
   From the start of the build, acola pushes every directory listing of the tree to the host in

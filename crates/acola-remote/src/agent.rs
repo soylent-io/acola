@@ -466,7 +466,8 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     for line in started.lines() {
         say(h, &line);
     }
-    if !want_overlay {
+    // Where mounts are global, builds of one tree take turns (freebsd-host H5).
+    if !want_overlay && platform::PRIVATE_MOUNTS {
         overlay::share_tree(&paths, &tree_lock)?;
     }
     // The start's results are the last ones that may need a sync (PLAIN).
@@ -491,7 +492,8 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let queues = s.fuse_queues.get().copied().unwrap_or(1);
     let mut config = fuser::Config::default();
     config.n_threads = Some(queues);
-    config.clone_fd = queues > 1;
+    // Cloned queues are Linux's (`FUSE_DEV_IOC_CLONE`); elsewhere the threads share one.
+    config.clone_fd = queues > 1 && cfg!(target_os = "linux");
     // FUSE over io_uring wherever the kernel offers it, one ring per reader; fuser falls back to
     // `/dev/fuse` on a Linux kernel without it, and refuses it on other systems. Compiled out
     // unless built with `acola_fuse_uring` (workspace Cargo.toml; change fuse-uring).
@@ -549,7 +551,9 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
                 };
                 let _ = got.set(mounted);
                 if let Some((lock, paths, h, send)) = refused.filter(|_| !mounted) {
-                    let _ = overlay::share_tree(&paths, &lock);
+                    if platform::PRIVATE_MOUNTS {
+                        let _ = overlay::share_tree(&paths, &lock);
+                    }
                     if send {
                         h.send(Job::message(&RemoteMsg::Plain(Plain {
                             after: plain_after,
@@ -612,6 +616,8 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(10));
     };
+    // What the build left ends, and where mounts outlive it they go, which ends the FUSE session.
+    platform::end_build(&mut build.child, &launch.work);
     let _ = out.join();
     let _ = err.join();
     if let Some((f, fd)) = fuse {

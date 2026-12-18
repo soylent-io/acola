@@ -2419,6 +2419,7 @@ fn a_rename_noreplace_onto_an_existing_file_is_refused() {
 
 /// RENAME_EXCHANGE with a file still uploading is refused; two files on disk swap.
 #[test]
+#[cfg_attr(target_os = "freebsd", ignore = "UFS and ZFS have no RENAME_EXCHANGE")]
 fn a_rename_exchange_swaps_files_on_disk_only() {
     use acola_proto::rename_flags::EXCHANGE;
     let t = TempDir::new();
@@ -2563,7 +2564,12 @@ fn removals_of_objects_changed_here_fail() {
             name: b"was_dir".to_vec(),
         },
     });
-    let unlink_dir = if cfg!(target_os = "macos") { 1 } else { EISDIR };
+    // unlink(2) of a directory: EPERM on the BSDs.
+    let unlink_dir = if cfg!(any(target_os = "macos", target_os = "freebsd")) {
+        1
+    } else {
+        EISDIR
+    };
     let failures = a.finish().to_vec();
     let got: Vec<(u64, u32, String)> = failures
         .iter()

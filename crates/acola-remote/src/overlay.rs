@@ -888,6 +888,7 @@ fn not_found_ok<T: Default>(r: io::Result<T>) -> io::Result<T> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn c_path(p: &Path) -> io::Result<std::ffi::CString> {
     std::ffi::CString::new(p.as_os_str().as_bytes())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
@@ -914,13 +915,11 @@ fn is_opaque(p: &Path) -> bool {
 
 impl Disk for RealDisk {
     fn boot_id(&self) -> io::Result<String> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
-            Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-                .trim()
-                .to_owned())
+            crate::platform::boot_id()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         Ok("unknown".into())
     }
 

@@ -1,4 +1,4 @@
-//! The Linux agent from the GitHub release of this client's own version, for a client with no
+//! The agent from the GitHub release of this client's own version, for a client with no
 //! agent beside it, such as one built by `cargo install` (tool-integration design.md T12).
 
 use std::ffi::OsStr;
@@ -54,18 +54,18 @@ fn sha256_hex(path: &Path) -> io::Result<String> {
     Ok(acola_proto::hex(digest.as_ref()))
 }
 
-/// The agent for a Linux host of `arch`, from `~/.acola/agents/<version>/`; if it is not there,
-/// taken from `acola_<version>_linux_<arch>.tar.gz` of the release at `base`, checked against the
-/// release's `SHA256SUMS`, and put there.
+/// The agent for a host of `os` and `arch`, from `~/.acola/agents/<version>/`; if it is not
+/// there, taken from `acola_<version>_<os>_<arch>.tar.gz` of the release at `base`, checked
+/// against the release's `SHA256SUMS`, and put there.
 pub(crate) fn agent(
     home: &Path,
     base: &str,
     version: &str,
-    arch: &str,
+    (os, arch): (&str, &str),
     fetch: &dyn Fetch,
 ) -> Result<PathBuf> {
     let cache = home.join(".acola/agents").join(version);
-    let dest = cache.join(format!("acola-linux-{arch}"));
+    let dest = cache.join(format!("acola-{os}-{arch}"));
     if dest.is_file() {
         return Ok(dest);
     }
@@ -73,7 +73,7 @@ pub(crate) fn agent(
     let tmp = cache.join(format!(".download-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir(&tmp)?;
-    let r = download(&tmp, base, &format!("acola_{version}_linux_{arch}"), fetch)
+    let r = download(&tmp, base, &format!("acola_{version}_{os}_{arch}"), fetch)
         .and_then(|bin| std::fs::rename(bin, &dest).map_err(Into::into));
     let _ = std::fs::remove_dir_all(&tmp);
     r.map(|()| dest)
@@ -196,7 +196,7 @@ mod tests {
     fn the_agent_is_downloaded_checked_and_cached() {
         let r = release(b"agent", None);
         let home = tempfile::tempdir().unwrap();
-        let got = agent(home.path(), BASE, "1.2.3", "x86_64", &r).unwrap();
+        let got = agent(home.path(), BASE, "1.2.3", ("linux", "x86_64"), &r).unwrap();
         let cache = home.path().join(".acola/agents/1.2.3");
         assert_eq!(got, cache.join("acola-linux-x86_64"));
         assert_eq!(std::fs::read(&got).unwrap(), b"agent");
@@ -213,7 +213,7 @@ mod tests {
 
         // The second time it comes from the cache.
         r.urls.borrow_mut().clear();
-        let again = agent(home.path(), BASE, "1.2.3", "x86_64", &r).unwrap();
+        let again = agent(home.path(), BASE, "1.2.3", ("linux", "x86_64"), &r).unwrap();
         assert_eq!(again, got);
         assert!(r.urls.borrow().is_empty());
     }
@@ -222,7 +222,7 @@ mod tests {
     fn a_wrong_checksum_fails_and_caches_nothing() {
         let r = release(b"agent", Some(&"1".repeat(64)));
         let home = tempfile::tempdir().unwrap();
-        let e = agent(home.path(), BASE, "1.2.3", "x86_64", &r).unwrap_err();
+        let e = agent(home.path(), BASE, "1.2.3", ("linux", "x86_64"), &r).unwrap_err();
         assert!(e.to_string().contains("SHA256SUMS lists 1111"), "{e}");
         assert!(entries(&home.path().join(".acola/agents/1.2.3")).is_empty());
     }
@@ -231,7 +231,7 @@ mod tests {
     fn an_agent_that_is_not_a_regular_file_fails() {
         let r = release(b"", None);
         let home = tempfile::tempdir().unwrap();
-        let e = agent(home.path(), BASE, "1.2.3", "x86_64", &r).unwrap_err();
+        let e = agent(home.path(), BASE, "1.2.3", ("linux", "x86_64"), &r).unwrap_err();
         assert!(e.to_string().contains("not a regular file"), "{e}");
         assert!(entries(&home.path().join(".acola/agents/1.2.3")).is_empty());
     }
@@ -240,7 +240,7 @@ mod tests {
     fn an_archive_missing_from_the_sums_fails() {
         let r = release(b"agent", None);
         let home = tempfile::tempdir().unwrap();
-        let e = agent(home.path(), BASE, "1.2.3", "aarch64", &r).unwrap_err();
+        let e = agent(home.path(), BASE, "1.2.3", ("linux", "aarch64"), &r).unwrap_err();
         assert!(
             e.to_string()
                 .contains("does not list acola_1.2.3_linux_aarch64.tar.gz"),

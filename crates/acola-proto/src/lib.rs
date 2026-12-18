@@ -9,6 +9,7 @@ mod macros;
 
 mod class;
 pub mod docs;
+pub mod errno;
 mod error;
 mod frame;
 #[cfg(any(test, feature = "arbitrary"))]

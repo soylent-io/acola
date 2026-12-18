@@ -295,6 +295,16 @@ fn a_failed_listing_answers_its_waiters_and_is_asked_again() {
 }
 
 #[test]
+fn a_client_errno_reaches_fuse_as_the_hosts() {
+    let t = setup();
+    let rx = lookup(&t.fs, ROOT, "a");
+    let req = req_of(&t.up.take(), "GETDIR");
+    // Linux's ENOTEMPTY on the wire.
+    t.fs.on_msg(&LocalMsg::Err(ErrReply { req, errno: 39 }));
+    assert_eq!(now(&rx), Err(libc::ENOTEMPTY));
+}
+
+#[test]
 fn concurrent_reads_of_one_small_file_send_one_request() {
     let t = setup();
     listed(&t, &[(b"a.h", 10, Kind::File, 5)]);

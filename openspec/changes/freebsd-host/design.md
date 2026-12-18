@@ -88,8 +88,12 @@
   ends as with Linux's `--kill-child`, before the agent waits for the build's output pipes.
 - The script dies with the agent (`PROC_PDEATHSIG_CTL` SIGKILL). If the agent itself is killed,
   the build's other processes move to the agent's reaper and live on, but its mount is dead and
-  every file call in the tree fails (ENOTCONN), so they end soon; the next session clears the
-  mounts (H4). [?] task 3.3 checks that a build whose agent is killed with SIGKILL ends.
+  every file call in the tree fails (ENOTCONN); one that stays off the tree lives on (a
+  `sleep 602` did, 5 s and more after the kill); the next session clears the mounts (H4)
+  [v] 2026-12-18, task 3.3.
+- After the kill the agent waits for the subtree's processes (2 s at most): their orphans are its
+  children as their reaper, and a zombie left at its exit stayed unreaped under init
+  [v] 2026-12-18, a dropped connection in the smoke suite.
 
 ### H4. Mounts are global: unmount and clear
 
@@ -100,7 +104,8 @@
   FUSE thread can be joined; on Linux the namespace's end does the same.
 - At the start, a mount left by an agent that died is dead (its descriptor closed), so its unmount
   does not wait for INIT (H2's `fu_ini` wait needs a live, silent daemon, which an agent never
-  is past its start). [?] task 3.3 checks the start after a killed agent.
+  is past its start) [v] 2026-12-18, task 3.3: after the agent's SIGKILL the next build cleared
+  the FUSE and nullfs mounts and ran in 0.8 s; nothing was mounted after it.
 
 ### H5. One build of a tree at a time
 
@@ -158,7 +163,8 @@
   in `dist/`, or the release's (cached as `~/.acola/agents/<version>/acola-<system>-<arch>`);
   the client is its own agent only for its own system and arch. `--install`'s self-test stays.
 - Cross build: `scripts/build.sh HOST freebsd-x86_64` runs `cargo zigbuild --target
-  x86_64-unknown-freebsd` on the Linux build host (zig ships FreeBSD's libc stubs) [?] task 1.4.
+  x86_64-unknown-freebsd` on the Linux build host (zig ships FreeBSD's libc stubs)
+  [v] 2026-12-18, task 1.4: an ELF for FreeBSD 14.0's ABI; `--install` ran it.
   A native build on a FreeBSD host (`cargo build`) is the fallback and how its tests run.
 - Release: a `freebsd-x86_64` job builds with cargo-zigbuild on a Linux runner and uploads
   `acola-freebsd-x86_64` like the Linux agents.
@@ -169,8 +175,8 @@
   `--stats` and the waiting line say so.
 - Mounts are visible to the user's other processes during a build → only to that user (no
   `allow_other`), as D23 planned.
-- An agent killed with SIGKILL leaves the build's processes until they fail on the dead mount
-  (H3) → the next session clears the mounts; task 3.3 checks how long they live.
+- An agent killed with SIGKILL leaves the build's processes until they fail on the dead mount,
+  and one that stays off the tree until it ends (H3) → the next session clears the mounts.
 - FreeBSD's FUSE lacks READDIRPLUS and parallel directory operations → more LOOKUPs; no
   performance gate in this change (a later environments task).
 
@@ -179,6 +185,20 @@
 - Hosts: load `fusefs` and `nullfs` at boot and set `vfs.usermount=1` (docs/usage.md). No
   package. Then `acola --install HOST`.
 - Older clients refuse a FreeBSD host as before ("no agent for a FreeBSD amd64 host").
+
+## Runs
+
+- Smoke suite (task 3.1), 2026-12-18, a macOS client against a FreeBSD 15.2 amd64 build host: 0
+  failed, 3 skipped in 35 s. Skipped: "mount invisible outside the namespace" (FreeBSD hosts
+  have no private mount namespace, H5) and the java checks (no mvn on the host). Ctrl-C ended the
+  build in 2 ms. The C trees build with GNU make (`gmake` where the host has it).
+- Refusals (task 3.2), same day: `overlay = true` printed "acola: the overlay mode is off on this
+  host: FreeBSD hosts have no overlay file system acola can use" and `--stats` "overlay: off,
+  refused by the host" (`overlay_refused` 1); `same_path = true` printed "acola: same_path is
+  off: FreeBSD hosts have no private mount namespace; the build sees the tree at …/src" and
+  `--stats` "same_path: off: FreeBSD hosts have no private mount namespace". Both builds
+  succeeded.
+- Process ends (task 3.3), same day: a build running `daemon sleep 600` left no `sleep 600`.
 
 ## Open Questions
 

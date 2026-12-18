@@ -278,6 +278,18 @@ fn records_hold_the_last_path() {
 }
 
 #[test]
+fn off_builds_at_the_host_path_and_reports_why() {
+    for explicit in [true, false] {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        let got = off(t.path(), &src, explicit, "no namespace", None).unwrap();
+        assert_eq!(got, src);
+        assert_eq!(outcome(t.path()).as_deref(), Some("off: no namespace"));
+        assert_eq!(recorded(t.path()), Some(src));
+    }
+}
+
+#[test]
 fn release_removes_only_empty_unneeded_directories() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().join("work");

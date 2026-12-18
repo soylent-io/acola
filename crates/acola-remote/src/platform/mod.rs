@@ -1,13 +1,25 @@
 //! Remote platform layer (design.md D23): mounting the tree where only the build sees it, and
-//! ending every process of the build. Linux now; FreeBSD and macOS hosts later (task 11.3).
+//! ending every process of the build. Linux and FreeBSD (change freebsd-host); macOS later
+//! (task 11.3).
 
+#[cfg(target_os = "freebsd")]
+mod freebsd;
+#[cfg(target_os = "freebsd")]
+pub use freebsd::*;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
-use std::ffi::OsString;
+use std::ffi::{CString, OsStr, OsString};
+use std::io::{self, BufRead};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 /// What the build runs and where.
 #[derive(Debug, Clone)]
@@ -32,6 +44,236 @@ pub struct Launch {
 pub const SRC_DIR: &str = "src";
 /// The namespace's own files, below the tree's host directory.
 pub const RUN_DIR: &str = "run";
+
+pub(crate) fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
+    if r < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(r)
+    }
+}
+
+/// `p` as a C string.
+pub(crate) fn c(p: &Path) -> io::Result<CString> {
+    CString::new(p.as_os_str().as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+/// A started build: the process whose process group holds the build (`unshare` on Linux, the
+/// script on FreeBSD), the FUSE descriptor, and the socket that says which mode it mounted.
+pub struct Build {
+    pub child: Child,
+    pub fuse: OwnedFd,
+    pub mode: UnixStream,
+}
+
+/// Whether the namespace script mounted the overlay, once it says so on `mode`; none when it
+/// ended or did not say within the socket's receive timeout, `launch`'s 60 s (overlay-mode V1).
+pub fn mounted_mode(mode: UnixStream) -> Option<bool> {
+    let mut line = String::new();
+    io::BufReader::new(mode).read_line(&mut line).ok()?;
+    match line.trim_end() {
+        "overlay" => Some(true),
+        "plain" => Some(false),
+        _ => None,
+    }
+}
+
+/// The socket pair a build's script says its mode on: ours, which gives up after 60 s without a
+/// word, and the script's, its fd 3.
+fn mode_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut pair = [0; 2];
+    // SAFETY: a valid array for two descriptors.
+    cvt(unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+            pair.as_mut_ptr(),
+        )
+    })?;
+    // SAFETY: socketpair returned two new descriptors.
+    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
+    let tv = libc::timeval {
+        tv_sec: 60,
+        tv_usec: 0,
+    };
+    // SAFETY: a valid option value of the right size.
+    cvt(unsafe {
+        libc::setsockopt(
+            ours.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            size_of::<libc::timeval>() as u32,
+        )
+    })?;
+    Ok((ours, theirs))
+}
+
+/// Between fork and exec: `fd` as the child's fd 3, kept across exec.
+///
+/// # Safety
+/// Only async-signal-safe calls; for `pre_exec`.
+unsafe fn as_fd3(fd: RawFd) -> io::Result<()> {
+    // SAFETY: plain descriptor calls.
+    unsafe {
+        if fd == 3 {
+            cvt(libc::fcntl(3, libc::F_SETFD, 0))?;
+        } else {
+            cvt(libc::dup2(fd, 3))?;
+        }
+    }
+    Ok(())
+}
+
+/// The script's arguments after its name, the build's environment and pipes, a process group of
+/// its own and the client's umask.
+fn script_args(cmd: &mut Command, l: &Launch) {
+    cmd.arg(&l.agent)
+        .arg(&l.work)
+        .arg(if l.overlay { "overlay" } else { "plain" })
+        .arg(OsStr::from_bytes(&l.same_path.encode()))
+        .arg(&l.cwd)
+        .args(&l.argv)
+        .envs(l.env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    with_umask(cmd, l.umask);
+}
+
+/// Starts `cmd` under `umask`, if given (design.md D21).
+fn with_umask(cmd: &mut Command, umask: Option<u32>) {
+    if let Some(m) = umask {
+        // SAFETY: umask is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::umask((m & 0o777) as libc::mode_t);
+                Ok(())
+            });
+        }
+    }
+}
+
+/// `acola agent --exec CMD...`, from the build's script: runs the build with every signal at its
+/// default and none blocked. `unshare --fork` of util-linux before 2.39 leaves SIGINT and SIGTERM
+/// ignored, and a shell cannot trap a signal ignored when it started.
+pub fn exec_build(argv: &[OsString]) -> io::Error {
+    // SAFETY: plain signal-state calls on this single-threaded helper.
+    unsafe {
+        for sig in [
+            libc::SIGHUP,
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGTERM,
+            libc::SIGPIPE,
+        ] {
+            libc::signal(sig, libc::SIG_DFL);
+        }
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+    }
+    match argv.split_first() {
+        Some((cmd, args)) => Command::new(cmd).args(args).exec(),
+        None => io::Error::from(io::ErrorKind::InvalidInput),
+    }
+}
+
+fn cmsg_space(fds: usize) -> usize {
+    // SAFETY: CMSG_SPACE only computes a size.
+    unsafe { libc::CMSG_SPACE((fds * size_of::<RawFd>()) as u32) as usize }
+}
+
+/// Sends one byte with `fds`.
+pub fn send_fds(sock: RawFd, byte: u8, fds: &[RawFd]) -> io::Result<()> {
+    let mut cbuf = vec![0u8; cmsg_space(fds.len())];
+    let mut b = [byte];
+    let mut iov = libc::iovec {
+        iov_base: b.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    // SAFETY: the message points at `iov` and `cbuf`, which outlive the call; the control
+    // header is written inside `cbuf`, sized by CMSG_SPACE for `fds`.
+    unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr().cast();
+        msg.msg_controllen = cbuf.len() as _;
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
+        std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c).cast(), fds.len());
+        if libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) != 1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Receives one byte and the descriptors sent with it, at most 4; `None` at the end of the
+/// stream.
+pub fn recv_fds(sock: RawFd) -> io::Result<(Option<u8>, Vec<OwnedFd>)> {
+    let mut cbuf = vec![0u8; cmsg_space(4)];
+    let mut b = [0u8];
+    let mut iov = libc::iovec {
+        iov_base: b.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    let mut fds = Vec::new();
+    // SAFETY: as in `send_fds`; each descriptor the kernel passed is owned once, here.
+    let n = unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr().cast();
+        msg.msg_controllen = cbuf.len() as _;
+        let n = loop {
+            match cvt(libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) as libc::c_int) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                r => break r?,
+            }
+        };
+        let mut c = libc::CMSG_FIRSTHDR(&msg);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let len = (*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                let p: *const RawFd = libc::CMSG_DATA(c).cast();
+                for i in 0..len / size_of::<RawFd>() {
+                    fds.push(OwnedFd::from_raw_fd(p.add(i).read_unaligned()));
+                }
+            }
+            c = libc::CMSG_NXTHDR(&msg, c);
+        }
+        if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many descriptors",
+            ));
+        }
+        n
+    };
+    Ok(((n == 1).then_some(b[0]), fds))
+}
+
+/// Free bytes for staging.
+pub fn free_space(dir: &Path) -> u64 {
+    let Ok(path) = c(dir) else {
+        return 0;
+    };
+    // SAFETY: zeroed plain data and a valid path.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
+        return 0;
+    }
+    st.f_bavail * st.f_frsize
+}
+
+/// How long the build may run on after a signal before it is killed (D21).
+pub const KILL_AFTER: Duration = Duration::from_secs(1);
 
 /// `~/.acola/env/profile`, if the agent can read it (design.md D21).
 fn profile(home: &Path) -> Option<PathBuf> {
@@ -64,14 +306,13 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
 
     /// A command that prints `$X` and its argument, and a home for it.
     fn setup() -> (tempfile::TempDir, PathBuf, Vec<OsString>) {
         let home = tempfile::tempdir().unwrap();
         let p = home.path().join(".acola/env/profile");
         fs::create_dir_all(p.parent().unwrap()).unwrap();
-        let cmd = ["sh", "-c", r#"echo "${X-}" "$1""#, "-", "a b"];
+        let cmd = ["sh", "-c", r#"echo "${X-}" "$1""#, "cmd", "a b"];
         (home, p, cmd.map(OsString::from).to_vec())
     }
 
@@ -96,6 +337,23 @@ mod tests {
         assert!(out.status.success());
         assert_eq!(out.stdout, b"from-profile a b\n");
         assert_eq!(with_profile(vec![], home.path()), Vec::<OsString>::new());
+    }
+
+    fn umask_of(umask: Option<u32>) -> String {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "umask"]);
+        with_umask(&mut cmd, umask);
+        String::from_utf8(cmd.output().unwrap().stdout).unwrap()
+    }
+
+    #[test]
+    fn the_build_starts_under_the_clients_umask() {
+        assert_eq!(umask_of(Some(0o022)), "0022\n");
+        assert_eq!(umask_of(Some(0o002)), "0002\n");
+        assert_eq!(umask_of(Some(0o1077)), "0077\n");
+        // None keeps the agent's own.
+        let own = Command::new("sh").args(["-c", "umask"]).output().unwrap();
+        assert_eq!(umask_of(None).as_bytes(), own.stdout);
     }
 
     #[test]

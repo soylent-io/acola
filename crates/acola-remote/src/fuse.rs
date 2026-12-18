@@ -69,7 +69,13 @@ fn file_type(k: Kind) -> FileType {
     }
 }
 
-/// The kernel's view: owned by the build's user, which is uid 0 in its namespace.
+/// The owner every file shows: the build's user (`platform::owner`).
+fn owner() -> (u32, u32) {
+    static OWNER: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *OWNER.get_or_init(crate::platform::owner)
+}
+
+/// The kernel's view: owned by the build's user.
 fn file_attr(a: &Attr) -> FileAttr {
     FileAttr {
         ino: INodeNo(a.ino),
@@ -82,8 +88,8 @@ fn file_attr(a: &Attr) -> FileAttr {
         kind: file_type(a.kind),
         perm: (a.mode & 0o7777) as u16,
         nlink: a.nlink,
-        uid: 0,
-        gid: 0,
+        uid: owner().0,
+        gid: owner().1,
         rdev: 0,
         blksize: 4096,
         flags: 0,

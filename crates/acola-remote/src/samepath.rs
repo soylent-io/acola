@@ -377,6 +377,24 @@ pub(crate) fn report(work: &Path, base: &Path, got: &str, last: Option<PathBuf>)
     Ok(())
 }
 
+/// The build runs at `src`, the host path, for `why`: said on stderr when the setting was
+/// `explicit`, and reported.
+pub(crate) fn off(
+    work: &Path,
+    src: &Path,
+    explicit: bool,
+    why: &str,
+    last: Option<PathBuf>,
+) -> io::Result<PathBuf> {
+    if explicit {
+        eprintln!(
+            "acola: same_path is off: {why}; the build sees the tree at {}",
+            src.display()
+        );
+    }
+    report(work, src, &format!("off: {why}"), last).map(|()| src.to_path_buf())
+}
+
 #[cfg(test)]
 #[path = "samepath_tests.rs"]
 mod tests;

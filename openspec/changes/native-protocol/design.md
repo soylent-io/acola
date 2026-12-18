@@ -1470,13 +1470,13 @@ predictor and applier are the same code everywhere:
 Build hosts are Unix systems with FUSE. The remote code assumes POSIX and FUSE only; what only Linux
 has is a fast path behind this layer, never something the protocol depends on.
 
-| Part | Linux (now) | FreeBSD (later) | macOS (later) |
+| Part | Linux (now) | FreeBSD (change freebsd-host) | macOS (later) |
 |---|---|---|---|
-| FUSE | kernel FUSE, mounted in a user namespace (4.18+) | `fusefs`, `vfs.usermount=1` and access to `/dev/fuse` [?] task 11.3 | macFUSE with its FSKit backend (no kernel extension) or FUSE-T [?] task 11.3 |
+| FUSE | kernel FUSE, mounted in a user namespace (4.18+) | `fusefs`, mounted by the agent with `nmount`, `vfs.usermount=1`; `/dev/fuse` 0666 [v] 2026-12-18, FreeBSD 15.2 | macFUSE with its FSKit backend (no kernel extension) or FUSE-T [?] task 11.3 |
 | Tree visible to | the build only (mount namespace) | the build's user (no `allow_other`) | the build's user (no `allow_other`) |
 | Mount path | `~/.acola/work/<tree id>/src` (D24); the build sees it at the client's path (change same-path) | `~/.acola/work/<tree id>/src` | same |
-| Output directories | bind mounts in the namespace | served by acola's file system from the host's disk | as FreeBSD |
-| Ending every process | PID namespace | `procctl(PROC_REAP_ACQUIRE)`, then `PROC_REAP_KILL` | process group, and descendants tracked from the agent [?] task 11.3 |
+| Output directories | bind mounts in the namespace | nullfs mounts, removed when the build ends (freebsd-host H8) | served by acola's file system from the host's disk |
+| Ending every process | PID namespace | the agent a reaper (`PROC_REAP_ACQUIRE`), the build one subtree of it, `PROC_REAP_KILL` (freebsd-host H3) | process group, and descendants tracked from the agent [?] task 11.3 |
 | Fast paths | passthrough, FUSE over io_uring, cloned queues (D10, group 9) | none yet | none yet |
 | Memory pressure (persistent mode) | `/proc/pressure/memory` | `vm.stats` | `kern.memorystatus_level` |
 | Swap check (project-requirements P4) | `/proc/swaps`, dm-crypt | `swapinfo`, `.eli` devices | swap is encrypted by default [?] |
@@ -1502,8 +1502,8 @@ has is a fast path behind this layer, never something the protocol depends on.
 - [v] The builder VM (Ubuntu 26.04.1, kernel 7.0) has `kernel.apparmor_restrict_unprivileged_userns`
   1: `unshare --user --map-root-user` fails writing `uid_map`, so the agent cannot run there
   until an administrator relaxes it or adds a profile.
-- Without a mount namespace, two sessions of one tree at once cannot share the mount path: the
-  second gets `src.2` and a warning that absolute paths in its outputs differ.
+- Without a mount namespace, two sessions of one tree at once cannot share the mount path: on
+  FreeBSD the second waits for the first (change freebsd-host H5; `src.2` was rejected there).
 - HELLO carries the host's system and architecture; the client picks per-host defaults by them.
 - Alternatives to FUSE, considered:
   - NFS loopback (a user-space NFS server mounted by the kernel's client), as FUSE-T does on macOS:

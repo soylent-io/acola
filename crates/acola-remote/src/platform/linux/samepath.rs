@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::{RUN_DIR, c, cvt, mount};
 use crate::samepath::{
-    GOT, Host, Kind, Node, Plan, Request, created, note_made, plan, record, recorded, refused,
+    GOT, Host, Kind, Node, Plan, Request, created, note_made, off, plan, record, recorded, refused,
     report,
 };
 
@@ -69,15 +69,7 @@ pub fn helper(work: &Path, src: &Path, req: &[u8]) -> io::Result<PathBuf> {
         .and_then(|p| give(work, src, p));
     match got {
         Ok((p, got)) => report(work, &p, got, last).map(|()| p),
-        Err(Off::Fallback(why)) => {
-            if req.explicit {
-                eprintln!(
-                    "acola: same_path is off: {why}; the build sees the tree at {}",
-                    src.display()
-                );
-            }
-            report(work, src, &format!("off: {why}"), last).map(|()| src.to_path_buf())
-        }
+        Err(Off::Fallback(why)) => off(work, src, req.explicit, &why, last),
         Err(Off::Fatal(why)) => {
             fs::write(work.join(GOT), format!("off: {why}"))?;
             Err(io::Error::other(format!("same_path: {why}")))
