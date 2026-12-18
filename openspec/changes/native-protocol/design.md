@@ -1472,11 +1472,11 @@ has is a fast path behind this layer, never something the protocol depends on.
 
 | Part | Linux (now) | FreeBSD (change freebsd-host) | macOS (later) |
 |---|---|---|---|
-| FUSE | kernel FUSE, mounted in a user namespace (4.18+) | `fusefs`, mounted by the agent with `nmount`, `vfs.usermount=1`; `/dev/fuse` 0666 [v] 2026-12-18, FreeBSD 15.2 | macFUSE with its FSKit backend (no kernel extension) or FUSE-T [?] task 11.3 |
+| FUSE | kernel FUSE, mounted in a user namespace (4.18+) | `fusefs`, mounted by the agent with `nmount`, `vfs.usermount=1`; `/dev/fuse` 0666 [v] 2026-12-18, FreeBSD 15.2 | macFUSE 5, kernel extension else FSKit backend, mounted through its helper (change macos-host M1) |
 | Tree visible to | the build only (mount namespace) | the build's user (no `allow_other`) | the build's user (no `allow_other`) |
 | Mount path | `~/.acola/work/<tree id>/src` (D24); the build sees it at the client's path (change same-path) | `~/.acola/work/<tree id>/src` | same |
-| Output directories | bind mounts in the namespace | nullfs mounts, removed when the build ends (freebsd-host H8) | served by acola's file system from the host's disk |
-| Ending every process | PID namespace | the agent a reaper (`PROC_REAP_ACQUIRE`), the build one subtree of it, `PROC_REAP_KILL` (freebsd-host H3) | process group, and descendants tracked from the agent [?] task 11.3 |
+| Output directories | bind mounts in the namespace | nullfs mounts, removed when the build ends (freebsd-host H8) | come back to the client (macos-host M4) |
+| Ending every process | PID namespace | the agent a reaper (`PROC_REAP_ACQUIRE`), the build one subtree of it, `PROC_REAP_KILL` (freebsd-host H3) | process group, descendants at the kill, a guard for the agent's death (macos-host M3) |
 | Fast paths | passthrough, FUSE over io_uring, cloned queues (D10, group 9) | none yet | none yet |
 | Memory pressure (persistent mode) | `/proc/pressure/memory` | `vm.stats` | `kern.memorystatus_level` |
 | Swap check (project-requirements P4) | `/proc/swaps`, dm-crypt | `swapinfo`, `.eli` devices | swap is encrypted by default [?] |

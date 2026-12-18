@@ -22,6 +22,7 @@ context: |
   2-CPU build host, a WAN link, a LAN link, an older Intel Mac client, an Apple Silicon client).
   Environments available now (since 2026-12-04), only named here:
   - the development Mac: an older Intel Mac client (2020 MacBook, Core i5-1038NG7);
+    with macFUSE, it is also a macOS build host, reached from itself over ssh;
   - the performance host: a many-core Linux host (RHEL CoreOS 9, kernel 5.14, 2 × 24 cores,
     96 threads, 2 NUMA nodes, 251 GB RAM), ~110 ms from the development Mac; it runs only VMs,
     reached with virtctl and a key from the local ssh configuration, never builds itself;

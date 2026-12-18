@@ -1,6 +1,6 @@
 # Using acola
 
-Runs a build on a remote Linux or FreeBSD host against the source tree on this machine, without copying the
+Runs a build on a remote Linux, FreeBSD or macOS host against the source tree on this machine, without copying the
 tree there. The build reads the tree on demand over one ssh connection; its outputs land back in
 the local tree, and its standard output and standard error come back separately.
 
@@ -65,8 +65,8 @@ scripts/build-linux.sh           # dist/linux-x86_64/acola
 
 Copy the agent to the build host's `~/.acola/bin/acola-agent`. Without a file named, the client
 asks the host for `uname -sm` and copies the agent for its system and architecture (Linux
-`x86_64` or `aarch64`, FreeBSD `x86_64`): itself on a client of that system and architecture,
-else `acola-<system>-<arch>` beside it or `dist/<system>-<arch>/acola`:
+`x86_64` or `aarch64`, FreeBSD `x86_64`, macOS `x86_64` or `aarch64`): itself on a client of that
+system and architecture, else `acola-<system>-<arch>` beside it or `dist/<system>-<arch>/acola`:
 
 ```sh
 target/release/acola --install buildhost
@@ -91,6 +91,18 @@ A FreeBSD build host (amd64, FreeBSD 15 or later) needs instead, set once by its
   build; builds of one tree on one host run one at a time; the overlay mode and the client's path
   are off (the build runs in plain mode at `~/.acola/work/<tree id>/src`, with the reason in
   `--stats`, and on stderr when the setting is explicit); no FUSE fast paths.
+
+A macOS build host (macOS 12 or later; Intel or Apple silicon) needs instead:
+
+- macFUSE 5, installed by an administrator, with its kernel extension allowed (System Settings,
+  Privacy & Security, then a restart) or its FSKit backend turned on (macOS 15.4 or later: System
+  Settings, General, Login Items & Extensions, File System Extensions). The agent tries the kernel
+  extension first.
+- Remote Login for ssh, or a connect command.
+- What macOS hosts lack: as on FreeBSD, the tree's mount is visible to your user's other
+  processes, builds of one tree run one at a time, and the overlay mode and the client's path are
+  off; output directories come back to this machine like other writes; a build process that
+  leaves the build's process group and outlives its parent escapes the end of the build.
 
 Nothing is installed on the host but the agent; it keeps its state in `~/.acola/`.
 
@@ -313,8 +325,8 @@ one per hint (`0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN`).
 
 ## Limits
 
-- Build hosts run Linux on x86_64 or arm64 (aarch64), or FreeBSD on x86_64; the client runs on
-  macOS and Linux.
+- Build hosts run Linux on x86_64 or arm64 (aarch64), FreeBSD on x86_64, or macOS with macFUSE;
+  the client runs on macOS and Linux.
 - ssh or a connect command only; direct sockets come later.
 - Every run lists the directories it uses again: there is no metadata cache across runs yet.
   From the start of the build, acola pushes every directory listing of the tree to the host in

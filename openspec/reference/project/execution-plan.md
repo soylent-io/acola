@@ -78,6 +78,7 @@ specs are read, not documents. So the order lives here, in `openspec/reference/`
 | S17 | Windows client | windows-client 1.1–4.2 | S5; 4.1 also S13 | the smoke suite from Windows 11 | 3.1's corpus comparison, and 4.1 for persistent mode | a Windows 11 machine; until then the step waits, and blocks nothing |
 | S18 | Build at the client's path (`same_path`, on by default on Linux hosts) | same-path 1.1–5.3 (archive 2026-12-15-same-path) | S5 | the smoke suite with the default (4.1); a SwiftPM package's resource bundles load in `swift test --skip-build` on a Mac client after a cross build (4.2) | — | — |
 | S19 | FreeBSD build hosts | freebsd-host 1.1–3.4 (archive 2026-12-18-freebsd-host; native-protocol 11.3's and 11.5's FreeBSD half) | S5 | the smoke suite against a FreeBSD build host (3.1) | — | — |
+| S20 | macOS build hosts: macFUSE, process groups and descendants, Linux-only features refused | macos-host 1.1–4.3 | S5, S19 | the smoke suite from a Mac client to a macOS build host (3.1) | — | macFUSE installed and its kernel extension allowed on the macOS build host |
 | X | Checks across modes, and the README | project-requirements 1.1–2.1 | at the gates below | below | 1.4 (older profile) | — |
 
 Critical path: S1 → S2 → S3 → S5 → S6 → S7 → S13 → S14 → S15. S4 runs beside S3.
@@ -106,7 +107,7 @@ a task here starts when its environment exists, which the user provides.
 | Environment | Tasks |
 |---|---|
 | Apple Silicon Mac, modern Intel machine | native-protocol 11.1, 11.2; persistent-mode 6.1; tool-integration 5.2, 5.3 |
-| FreeBSD and macOS build hosts | native-protocol 11.3 (FreeBSD: change freebsd-host, S19); freebsd-host 4.1, 4.2; persistent-mode 6.2; server-mode 6.1, 6.2; tool-integration 5.1; build-environments 5.2 |
+| FreeBSD and macOS build hosts | native-protocol 11.3 (FreeBSD: change freebsd-host, S19; macOS: change macos-host, S20); freebsd-host 4.1, 4.2; macos-host 4.1–4.3; persistent-mode 6.2; server-mode 6.1, 6.2; tool-integration 5.1; build-environments 5.2 |
 | Linux arm64 client and build host | native-protocol 11.4; tool-integration 5.3; build-environments 5.1 |
 | x86-64 Linux build host with qemu-user for arm64, registered by its administrator | tool-integration 5.3 |
 | A fleet of three hosts | cluster-mode 5.1 |

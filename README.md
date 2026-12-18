@@ -237,8 +237,9 @@ build over a WAN link waits on the network as little as possible.
 
 ## Platforms
 
-- Build hosts: Unix with FUSE. Linux (x86_64 and arm64) and FreeBSD (amd64); macOS later. No root
-  on the host for one-shot and persistent modes.
+- Build hosts: Unix with FUSE. Linux (x86_64 and arm64), FreeBSD (amd64) and macOS with macFUSE
+  (Intel and Apple silicon; [macos-host](openspec/changes/macos-host/proposal.md)). No root on the
+  host for one-shot and persistent modes.
 
 ## Security
 
