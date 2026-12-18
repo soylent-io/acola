@@ -30,10 +30,10 @@
   the helper sends the device descriptor (SCM_RIGHTS), then a 32-bit status once the mount is
   done [v] libfuse's side (source, 2026-12-18); the helper's side with the kernel backend: the
   descriptor, then the status, and the mount is up once it comes [v] (M7).
-- Backend choice: the kernel backend first; when its mount fails (extension not loaded), FSKit
-  with `backend=fskit` [?] task 4.1 (whether the helper takes it outside libfuse3). Both failing
-  ends the session with one message naming macFUSE and both ways to enable it. No setting: the
-  host's administrator decides by what they enable.
+- Backend: the kernel extension only. The helper ignores `backend=fskit` and mounts with the
+  kernel extension; macFUSE's libfuse mounts FSKit through `MFMount.framework` instead [v] (M7).
+  Mounting through that framework without libfuse is task 4.1. A failed mount ends the session
+  with one message naming macFUSE and how to allow its kernel extension.
 - Options: `fsname=acola`, `volname=acola`, `noappledouble` and `noapplexattr` (Finder and
   Spotlight files are not the build's), `nobrowse` (not shown in Finder), `daemon_timeout` long
   enough for a WAN read (D10's timeouts) [?] task 4.3, `iosize` 1 MiB as Linux's `max_read`.
@@ -89,7 +89,7 @@
 | Overlay mode (`overlay = true`) | refused: plain mode | stderr: "the overlay mode is off on this host: macOS has no overlayfs"; `PLAIN` as for any refused overlay |
 | `same_path` | refused: the host path (same-path P9) | `--stats` `same_path: off: macOS hosts have no private mount namespace`; stderr when explicit |
 | FUSE over io_uring, `FUSE_NO_OPEN`, passthrough | none (Linux kernel FUSE only) | — |
-| FUSE invalidations | kernel backend: yes [?] task 4.1 (acola sends one only for a stale append); FSKit backend: none (wiki: "The FUSE notification API is not supported, yet") | FSKit: entry and attribute timeouts 0 [?] task 2.3 |
+| FUSE invalidations | kernel extension: yes [?] task 4.1 (acola sends one only for a stale append); FSKit backend, when supported (task 4.1): none (wiki: "The FUSE notification API is not supported, yet"), so timeouts 0 there | — |
 | Boot id (overlay-mode blackouts) | `kern.bootsessionuuid` | — |
 | `syncfs` | `fsync` of the directory (already the non-Linux path) | — |
 
@@ -112,8 +112,7 @@
 
 - `platform/macos.rs` implements what `platform/freebsd.rs` exports to `agent.rs`: `launch`,
   `signal_build`, `kill_build`, `end_build`, `clear_mounts`, `owner`, `boot_id`,
-  `PRIVATE_MOUNTS` and `samepath`; the shared helpers stay in `platform/mod.rs`. `Build` gains
-  `invalidates`, false on the FSKit backend (M4).
+  `PRIVATE_MOUNTS` and `samepath`; the shared helpers stay in `platform/mod.rs`.
 - The build's script (`macos.sh`) does what `ns.sh` does after the mounts: the notices, `PLAIN`'s
   mode line, the guard, then the build. It starts once the agent says the mount is up, since
   macFUSE's mount completes only after the agent answers INIT.
@@ -133,6 +132,10 @@
   runs reach the next build; appends in a build work.
 - [v] (same): `kill -9` of the agent: the guard ends the build and unmounts within 3 s. With the
   guard killed too, the mount stays and fails every call; the next session removes it and builds.
+- [v] (2026-12-18, same): `mount_macfuse -o backend=fskit` mounts with the kernel extension, as
+  without the option. macFUSE's libfuse mounts FSKit itself through `MFMount.framework`; a
+  libfuse3 test file system with `-o backend=fskit` failed with "File system extension not
+  found" while the module was not enabled, even after macOS's prompt was allowed.
 - [v] (same): the smoke suite over ssh to the Mac itself: 0 failed; skipped: output directories
   kept on the host, the mount namespace, Go and Java (not installed). Output directories named in
   `.acola` were missing on the host, which broke a Makefile that writes into them: the script now
@@ -144,8 +147,7 @@
 - [The tree visible to all the host user's processes] → the same user only; a dedicated build
   user on shared Macs.
 - [macFUSE's kernel extension needs a reboot and, on Apple Silicon, reduced security] → the FSKit
-  backend needs neither; acola picks whichever is enabled.
-- [FSKit backend: no invalidations, slower I/O (wiki)] → timeouts 0 keep it correct; the kernel
-  backend is preferred.
+  backend needs neither, once acola mounts through it (task 4.1); until then the kernel extension
+  is required.
 - [Output directories come back] → correct but slower for target-heavy builds until the shared
   change serves them from the host's disk.

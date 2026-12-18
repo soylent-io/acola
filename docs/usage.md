@@ -95,9 +95,8 @@ A FreeBSD build host (amd64, FreeBSD 15 or later) needs instead, set once by its
 A macOS build host (macOS 12 or later; Intel or Apple silicon) needs instead:
 
 - macFUSE 5, installed by an administrator, with its kernel extension allowed (System Settings,
-  Privacy & Security, then a restart) or its FSKit backend turned on (macOS 15.4 or later: System
-  Settings, General, Login Items & Extensions, File System Extensions). The agent tries the kernel
-  extension first.
+  Privacy & Security, then a restart; on Apple silicon also reduced security). Its FSKit backend
+  is not supported yet.
 - Remote Login for ssh, or a connect command.
 - What macOS hosts lack: as on FreeBSD, the tree's mount is visible to your user's other
   processes, builds of one tree run one at a time, and the overlay mode and the client's path are

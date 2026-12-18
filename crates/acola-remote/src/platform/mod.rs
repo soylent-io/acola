@@ -75,9 +75,6 @@ pub struct Build {
     pub child: Child,
     pub fuse: OwnedFd,
     pub mode: UnixStream,
-    /// Whether the kernel takes FUSE invalidations; without them nothing is cached (macOS's FSKit
-    /// backend, macos-host M4).
-    pub invalidates: bool,
 }
 
 /// Whether the namespace script mounted the overlay, once it says so on `mode`; none when it

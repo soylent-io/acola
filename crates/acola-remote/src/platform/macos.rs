@@ -23,7 +23,7 @@ const HELPER: &str = "/Library/Filesystems/macfuse.fs/Contents/Resources/mount_m
 /// What every mount gets (design.md M1).
 const OPTIONS: &str = "fsname=acola,volname=acola,noappledouble,noapplexattr,nobrowse,daemon_timeout=600,iosize=1048576";
 /// How to get macFUSE, when neither backend mounts.
-const INSTALL: &str = "install macFUSE 5 (https://macfuse.github.io) and allow its kernel extension, or enable its FSKit backend in System Settings, General, Login Items & Extensions, File System Extensions";
+const INSTALL: &str = "install macFUSE 5 (https://macfuse.github.io) and allow its kernel extension (System Settings, Privacy & Security, then a restart); its FSKit backend is not supported yet";
 
 pub mod samepath {
     //! The client's path (change same-path) is off on macOS: without a mount namespace it would
@@ -139,7 +139,6 @@ struct Mounting {
     fuse: OwnedFd,
     helper: Child,
     comm: UnixStream,
-    fskit: bool,
 }
 
 /// What `child` wrote to its piped stderr, once it closed it.
@@ -173,7 +172,6 @@ fn start_mount(src: &Path, options: &str) -> io::Result<Mounting> {
             fuse: fds.pop().unwrap(),
             helper,
             comm,
-            fskit: options.contains("backend=fskit"),
         }),
         got => {
             let _ = helper.kill();
@@ -188,15 +186,10 @@ fn start_mount(src: &Path, options: &str) -> io::Result<Mounting> {
     }
 }
 
-/// The kernel backend, else FSKit (design.md M1).
+/// Mounts with macFUSE's kernel extension (design.md M1).
 fn mount(src: &Path) -> io::Result<Mounting> {
-    start_mount(src, OPTIONS).or_else(|kernel| {
-        start_mount(src, &format!("{OPTIONS},backend=fskit")).map_err(|fskit| {
-            io::Error::other(format!(
-                "macFUSE did not mount (kernel extension: {kernel}; FSKit: {fskit}): {INSTALL}"
-            ))
-        })
-    })
+    start_mount(src, OPTIONS)
+        .map_err(|e| io::Error::other(format!("macFUSE did not mount ({e}): {INSTALL}")))
 }
 
 /// Waits for the helper to finish the mount, which it does once the FUSE session answers INIT,
@@ -250,7 +243,6 @@ pub fn launch(l: &Launch) -> io::Result<Build> {
     let src = l.work.join(SRC_DIR);
     let m = mount(&src).map_err(|e| io::Error::new(e.kind(), format!("mounting the tree: {e}")))?;
     let fuse = m.fuse.try_clone()?;
-    let invalidates = !m.fskit;
     match start(l) {
         Ok((child, mode, alive)) => {
             GUARDS.lock().unwrap().push((child.id(), alive));
@@ -258,12 +250,7 @@ pub fn launch(l: &Launch) -> io::Result<Build> {
             std::thread::Builder::new()
                 .name("acola-mount".into())
                 .spawn(move || finish_mount(m, src, to_script))?;
-            Ok(Build {
-                child,
-                fuse,
-                mode,
-                invalidates,
-            })
+            Ok(Build { child, fuse, mode })
         }
         Err(e) => {
             drop((m, fuse));

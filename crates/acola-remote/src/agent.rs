@@ -492,11 +492,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         script: build.child.id(),
         work: &launch.work,
     };
-    let ttl = match build.invalidates {
-        true => crate::fuse::TTL,
-        false => Duration::ZERO,
-    };
-    let fuse_fs = crate::fuse::Fuse::new(fs.clone(), ttl);
+    let fuse_fs = crate::fuse::Fuse::new(fs.clone());
     let fuse_skipped = fuse_fs.skipped.clone();
     let fuse_meter = fuse_fs.meter.clone();
     let queues = s.fuse_queues.get().copied().unwrap_or(1);

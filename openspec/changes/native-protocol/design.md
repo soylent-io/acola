@@ -1472,7 +1472,7 @@ has is a fast path behind this layer, never something the protocol depends on.
 
 | Part | Linux (now) | FreeBSD (change freebsd-host) | macOS (later) |
 |---|---|---|---|
-| FUSE | kernel FUSE, mounted in a user namespace (4.18+) | `fusefs`, mounted by the agent with `nmount`, `vfs.usermount=1`; `/dev/fuse` 0666 [v] 2026-12-18, FreeBSD 15.2 | macFUSE 5, kernel extension else FSKit backend, mounted through its helper (change macos-host M1) |
+| FUSE | kernel FUSE, mounted in a user namespace (4.18+) | `fusefs`, mounted by the agent with `nmount`, `vfs.usermount=1`; `/dev/fuse` 0666 [v] 2026-12-18, FreeBSD 15.2 | macFUSE 5's kernel extension, mounted through its helper; FSKit later (change macos-host M1) |
 | Tree visible to | the build only (mount namespace) | the build's user (no `allow_other`) | the build's user (no `allow_other`) |
 | Mount path | `~/.acola/work/<tree id>/src` (D24); the build sees it at the client's path (change same-path) | `~/.acola/work/<tree id>/src` | same |
 | Output directories | bind mounts in the namespace | nullfs mounts, removed when the build ends (freebsd-host H8) | come back to the client (macos-host M4) |

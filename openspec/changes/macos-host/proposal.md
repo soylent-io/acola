@@ -14,9 +14,8 @@ substitute or a clear refusal.
 - The agent runs on macOS (Intel and Apple Silicon) and serves the tree with macFUSE, which the
   host's administrator installs once. The agent mounts by running macFUSE's mount helper and
   receiving the FUSE descriptor from it, as the Linux agent receives it from its namespace, so it
-  links no libfuse. It tries the kernel backend first, then the FSKit backend (macOS 15.4+, no
-  kernel extension); with neither available the session fails with a message that says how to
-  install macFUSE.
+  links no libfuse. It needs macFUSE's kernel extension; without it the session fails with a
+  message that says how to install and allow it. macFUSE's FSKit backend comes later.
 - The tree is mounted at `~/.acola/work/<tree id>/src` for the host user only (no
   `allow_other`), and unmounted when the session ends; a mount left by a killed agent is removed at
   the next session.

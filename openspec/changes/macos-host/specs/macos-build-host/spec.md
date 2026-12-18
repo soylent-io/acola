@@ -10,9 +10,9 @@ tree over FUSE without copying it to the host's disk, as on a Linux build host.
   `acola` exits with the build's exit code
 
 #### Scenario: macFUSE missing
-- **WHEN** a client builds on a macOS host where neither macFUSE backend can mount
+- **WHEN** a client builds on a macOS host where macFUSE's kernel extension cannot mount
 - **THEN** the session fails before the build with a message that names macFUSE and how to
-  enable its kernel extension or its FSKit backend
+  allow its kernel extension
 
 ### Requirement: Tree only for the host user
 The tree's mount on a macOS build host SHALL be accessible only to the host user the agent runs
