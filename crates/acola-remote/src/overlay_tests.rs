@@ -660,13 +660,18 @@ fn an_interrupted_copy_back_is_reconciled() {
 }
 
 /// A host power loss mid-build: the lost session's results are never sent, even the ones
-/// whose content survived; host outputs stay.
+/// whose content survived; host outputs stay. One the client got before the loss is not listed.
 #[test]
 fn a_power_loss_drops_unsent_results() {
     let d = FakeDisk::default();
     let mut c = FakeClient::with(&d, &[("Cargo.lock", b"good lock")]);
     let mut h = Host::new(&d, paths(), keep());
     h.start(&mut c, true, true).unwrap();
+    // Synced (the fake syncs everything) and copied back before the loss.
+    d.build_write(&up("a.txt"), b"sent");
+    d.sync(Path::new(&up("a.txt"))).unwrap();
+    let m = d.meta(Path::new(&up("a.txt"))).unwrap().unwrap();
+    c.put(b"a.txt", Path::new(&up("a.txt")), &m).unwrap();
     d.build_write(&up("Cargo.lock"), b"rewritten lock");
     d.build_write(&up("target/obj"), b"o");
     d.power_loss();
@@ -681,6 +686,8 @@ fn a_power_loss_drops_unsent_results() {
     let st = h.start(&mut c, false, true).unwrap();
     assert!(st.power_loss);
     assert_eq!(st.lost, [b"Cargo.lock".to_vec()]);
+    assert_eq!(st.lost_here, 1);
+    assert!(!d.exists(&up("a.txt")));
     assert_eq!(st.reconciled.sent, 0);
     assert_eq!(c.get("Cargo.lock"), Some(&b"good lock"[..]));
     assert!(!d.exists(&up("Cargo.lock")));

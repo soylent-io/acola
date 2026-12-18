@@ -406,8 +406,9 @@ impl Started {
         let mut out = Vec::new();
         if self.power_loss {
             out.push(format!(
-                "acola: this host lost power during an earlier build of this tree; {} of its results were dropped unsent",
-                self.lost.len()
+                "acola: this host lost power during an earlier build of this tree; {} of its results were dropped, {} already here",
+                self.lost.len(),
+                self.lost_here
             ));
             out.extend(
                 self.lost
@@ -477,6 +478,8 @@ pub struct Started {
     pub power_loss: bool,
     /// Results dropped after a power loss.
     pub lost: Vec<Vec<u8>>,
+    /// Results of that session the client already had.
+    pub lost_here: usize,
     /// The reconcile of what an interrupted session left.
     pub reconciled: Report,
     /// Host outputs dropped: changed on the client, or their directory gone there (V6).
@@ -561,11 +564,22 @@ impl<'a, D: Disk> Host<'a, D> {
             let journal = Journal::parse(&d.read(&self.paths.journal())?.unwrap_or_default());
             let pending = self.scan()?;
             if stale.iter().any(|(_, same_boot)| !same_boot) {
-                // Files the lost session wrote may be empty or torn (V7).
+                // Files the lost session wrote may be empty or torn (V7). One the client has
+                // with the same size and mtime came back before the loss: not listed.
                 out.power_loss = true;
                 for p in &pending {
-                    if p.meta.kind != Kind::Dir {
-                        d.remove(&self.paths.in_upper(&p.rel))?;
+                    if p.meta.kind == Kind::Dir {
+                        continue;
+                    }
+                    let here = p.meta.kind == Kind::File
+                        && client.stat(&p.rel)?.is_some_and(|s| {
+                            s.kind == acola_proto::Kind::File
+                                && (s.size, s.mtime) == (p.meta.size, p.meta.mtime)
+                        });
+                    d.remove(&self.paths.in_upper(&p.rel))?;
+                    if here {
+                        out.lost_here += 1;
+                    } else {
                         out.lost.push(p.rel.clone());
                     }
                 }
