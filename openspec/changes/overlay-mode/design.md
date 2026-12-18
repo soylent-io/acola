@@ -160,7 +160,10 @@ Each pending entry is in one phase, recorded in the journal:
 - The client applies by temporary file (D13's `.acola-<content id>-<random>.tmp`), `fsync`,
   atomic rename, `fsync` of the directory, and only then confirms. On macOS `fsync` does not
   reach the disk: a file gets `F_BARRIERFSYNC` before its rename, and the client issues one
-  `F_FULLFSYNC` before each batch of confirmations [?] task 4.1 measures the cost.
+  `F_FULLFSYNC` before each batch of confirmations. On an older Intel Mac client (APFS, internal
+  SSD) 10,000 results of 200 bytes in 100 directories apply in 19.6–20.1 s with the syncs
+  against 4.0–7.4 s without, about 1.5 ms more per result [v] 2026-12-18, two runs of each with
+  acola-local's ignored test `apply_cost` on the development Mac (task 4.1).
 - Before it creates a temporary file, the client records its path in
   `<data directory>/pending-<tree id>` (fsynced); at the start of every session of the tree it
   removes the temporary files listed there, then clears the list. This closes D13's open point
@@ -370,7 +373,8 @@ Where the first implementation differs from V1–V12; the decisions above stand 
 - [The lower layer frozen in the kernel's cache during the build] → V9; staging stays the
   default.
 - [Results come back late when inotify cannot keep up] → all at the end, the same results.
-- [More fsyncs on the client] → only in the mode; task 4.1 measures them.
+- [More fsyncs on the client] → only in the mode; about 1.5 ms per result on an older Intel Mac
+  (V5, task 4.1), so a build with many small results pays seconds at the end.
 - [Upper layer content at rest] → as staging and output directories today: results until they
   come back, and host outputs; remote-tree-view's rule names the upper layer in the mode.
 

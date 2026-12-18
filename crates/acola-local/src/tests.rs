@@ -1414,6 +1414,67 @@ fn results_after_plain_are_not_synced() {
     }
 }
 
+/// Overlay-mode task 4.1: the cost of durable applies, 10,000 small results with and without
+/// the syncs. A measurement: `cargo test -p acola-local --release -- --ignored apply_cost
+/// --nocapture` on the client.
+#[test]
+#[ignore]
+fn apply_cost() {
+    const N: u64 = 10_000;
+    const PER_DIR: u64 = 100;
+    for durable in [false, true, false, true] {
+        let t = TempDir::new();
+        let data = TempDir::new();
+        let tree = Arc::new(Tree::open(t.path()).unwrap());
+        let root = tree.root();
+        let mut a = Applier::new(tree.clone());
+        if durable {
+            let (log, _) =
+                crate::templog::TempLog::open(&data.path().join("pending"), t.path()).unwrap();
+            a = a.durable(
+                Some(log),
+                Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            );
+        }
+        let body = [b'x'; 200];
+        let start = std::time::Instant::now();
+        let mut seq = 0;
+        let mut next = || {
+            seq += 1;
+            seq
+        };
+        for d in 0..N / PER_DIR {
+            let dir = 1_000_000 + d;
+            a.journal(Op {
+                seq: next(),
+                kind: OpKind::Mkdir {
+                    parent: root,
+                    name: format!("d{d}").into(),
+                    object: NodeRef(R | dir),
+                    mode: 0o755,
+                },
+            });
+            for i in 0..PER_DIR {
+                let obj = d * PER_DIR + i + 1;
+                a.journal(create(next(), NodeRef(R | dir), &format!("f{i}"), obj));
+                a.journal(close(next(), NodeRef(R | obj), obj, body.len() as u64));
+                a.data(obj, 0, &body);
+            }
+        }
+        assert!(a.finish().is_empty());
+        let took = start.elapsed();
+        assert_eq!(
+            fs::read_dir(t.path().join("d0")).unwrap().count(),
+            PER_DIR as usize
+        );
+        println!(
+            "apply_cost: {N} results, durable {durable}: {:.2} s ({:.0} µs each)",
+            took.as_secs_f64(),
+            took.as_secs_f64() * 1e6 / N as f64
+        );
+    }
+}
+
 #[test]
 fn output_appears_whole_with_mode_and_time() {
     let t = TempDir::new();
