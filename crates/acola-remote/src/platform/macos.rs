@@ -520,6 +520,7 @@ mod tests {
         let src = w.join(SRC_DIR);
         fs::create_dir_all(src.join("sub")).unwrap();
         fs::create_dir_all(w.join("overlay")).unwrap();
+        fs::create_dir_all(w.join(RUN_DIR)).unwrap();
         fs::write(src.join(".acola"), "").unwrap();
         let l = Launch {
             agent,
@@ -551,6 +552,7 @@ mod tests {
             "{stderr}"
         );
         assert!(stderr.contains("output directories come back"), "{stderr}");
+        assert!(w.path().join("src/target").is_dir(), "output dirs exist");
         assert_eq!(
             fs::read_to_string(w.path().join("overlay/mounted")).unwrap(),
             "plain\n"

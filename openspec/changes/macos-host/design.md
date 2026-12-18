@@ -28,15 +28,15 @@
   libfuse does (`lib/mount_darwin.c`): one end of a socket pair inherited at the fd number in
   `_FUSE_COMMFD`, `_FUSE_COMMVERS=2`, `_FUSE_CALL_BY_LIB=1`, `_FUSE_DAEMON_PATH` the agent's path;
   the helper sends the device descriptor (SCM_RIGHTS), then a 32-bit status once the mount is
-  done [v] libfuse's side (source, 2026-12-18); the helper's side, and whether it waits for INIT
-  before the status [?] task 1.1.
+  done [v] libfuse's side (source, 2026-12-18); the helper's side with the kernel backend: the
+  descriptor, then the status, and the mount is up once it comes [v] (M7).
 - Backend choice: the kernel backend first; when its mount fails (extension not loaded), FSKit
-  with `backend=fskit` [?] task 1.1 (whether the helper takes it outside libfuse3). Both failing
+  with `backend=fskit` [?] task 4.1 (whether the helper takes it outside libfuse3). Both failing
   ends the session with one message naming macFUSE and both ways to enable it. No setting: the
   host's administrator decides by what they enable.
 - Options: `fsname=acola`, `volname=acola`, `noappledouble` and `noapplexattr` (Finder and
   Spotlight files are not the build's), `nobrowse` (not shown in Finder), `daemon_timeout` long
-  enough for a WAN read (D10's timeouts) [?] task 1.1, `iosize` 1 MiB as Linux's `max_read`.
+  enough for a WAN read (D10's timeouts) [?] task 4.3, `iosize` 1 MiB as Linux's `max_read`.
 - Considered:
   - Apple's FSKit directly: a file system as a signed app extension, written against FSKit's
     Swift/Objective-C API, not FUSE; a second file-system implementation and an app bundle to
@@ -56,7 +56,8 @@
   (`platform::owner`), not by uid 0 of a user namespace. `/etc/passwd` needs no change.
 - The agent unmounts (`unmount(2)` with `MNT_FORCE`) in `end_build`, after the build's processes
   are gone. At the start, and when a tree is removed, `clear_mounts` removes a mount left on `src`
-  by a killed agent: a dead macFUSE mount answers every call with ENXIO or ENOTCONN [?] task 1.1.
+  by a killed agent: a dead macFUSE mount fails every call, and `unmount` with `MNT_FORCE` removes
+  it [v] (M7).
 - Mounts are global to the host user (`PRIVATE_MOUNTS` false), so builds of one tree take turns,
   as on FreeBSD (freebsd-host H5).
 
@@ -88,7 +89,7 @@
 | Overlay mode (`overlay = true`) | refused: plain mode | stderr: "the overlay mode is off on this host: macOS has no overlayfs"; `PLAIN` as for any refused overlay |
 | `same_path` | refused: the host path (same-path P9) | `--stats` `same_path: off: macOS hosts have no private mount namespace`; stderr when explicit |
 | FUSE over io_uring, `FUSE_NO_OPEN`, passthrough | none (Linux kernel FUSE only) | — |
-| FUSE invalidations | kernel backend: yes [?] task 2.3; FSKit backend: none (wiki: "The FUSE notification API is not supported, yet") | FSKit: entry and attribute timeouts 0 [?] task 2.3 |
+| FUSE invalidations | kernel backend: yes [?] task 4.1 (acola sends one only for a stale append); FSKit backend: none (wiki: "The FUSE notification API is not supported, yet") | FSKit: entry and attribute timeouts 0 [?] task 2.3 |
 | Boot id (overlay-mode blackouts) | `kern.bootsessionuuid` | — |
 | `syncfs` | `fsync` of the directory (already the non-Linux path) | — |
 
@@ -115,7 +116,7 @@
   `invalidates`, false on the FSKit backend (M4).
 - The build's script (`macos.sh`) does what `ns.sh` does after the mounts: the notices, `PLAIN`'s
   mode line, the guard, then the build. It starts once the agent says the mount is up, since
-  macFUSE's mount completes only after the agent answers INIT [?] task 1.1.
+  macFUSE's mount completes only after the agent answers INIT.
 
 ### M7. Checked on the development Mac
 
@@ -125,7 +126,17 @@
   the session fails before the build, as the spec's "macFUSE missing" says.
 - [v] (same): the port installs macFUSE under `/opt/local` with a symlink in `/Library/Filesystems`.
   Its FSKit modules register only once `macfuse.app` has run; turning them on in System Settings
-  failed, and `load_macfuse` exited 1. Whether macFUSE's own package avoids both [?] task 1.1.
+  failed, and `load_macfuse` exited 1. Whether macFUSE's own package avoids both [?] task 4.1.
+- [v] (2026-12-18, same Mac, the kernel extension allowed and the Mac restarted): the extension
+  loads at the first mount. The helper sends the descriptor, then the status; the tree is mounted
+  `macfuse, nodev, nosuid, synchronous, nobrowse`, for the host user only. Client edits between
+  runs reach the next build; appends in a build work.
+- [v] (same): `kill -9` of the agent: the guard ends the build and unmounts within 3 s. With the
+  guard killed too, the mount stays and fails every call; the next session removes it and builds.
+- [v] (same): the smoke suite over ssh to the Mac itself: 0 failed; skipped: output directories
+  kept on the host, the mount namespace, Go and Java (not installed). Output directories named in
+  `.acola` were missing on the host, which broke a Makefile that writes into them: the script now
+  makes them, as Linux and FreeBSD do.
 
 ## Risks / Trade-offs
 
