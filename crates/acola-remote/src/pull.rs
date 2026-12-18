@@ -25,7 +25,7 @@ fn host_dir(work: &Path, rel: &Path) -> PathBuf {
 }
 
 /// Where the tree's manifest is kept.
-fn manifest_path(work: &Path) -> PathBuf {
+pub(crate) fn manifest_path(work: &Path) -> PathBuf {
     work.join("pull/manifest")
 }
 
@@ -106,6 +106,11 @@ pub fn pull(
     for dir in rules.dirs() {
         scan(work, rules, dir, &mut found, warn);
     }
+    // Files kept by file globs, outside output directories (P8): the scan from the root skips
+    // the output directories.
+    if rules.has_globs() {
+        scan(work, rules, Path::new(""), &mut found, warn);
+    }
     found.sort_by(|a, b| a.0.cmp(&b.0));
     let mut counts = Counts::default();
     let mut new = Manifest::new();
@@ -182,8 +187,9 @@ fn parent_below(rules: &PullRules, rel: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Adds the pulled files under the output directory `dir` to `found`; one that cannot be
-/// read is left out, with a warning. An output directory inside it is scanned on its own.
+/// Adds the pulled files under `dir`, an output directory or the tree root (for files kept by
+/// file globs), to `found`; one that cannot be read is left out, with a warning. An output
+/// directory inside it is scanned on its own.
 fn scan(
     work: &Path,
     rules: &PullRules,
@@ -316,6 +322,10 @@ fn removed(
     entry: &Entry,
 ) -> io::Result<Gone> {
     let path = path_of(rel);
+    // Kept by a file glob, which applies only in the overlay mode: not this session's to judge.
+    if rules.dir_of(path).is_none() && !rules.has_globs() {
+        return Ok(Gone::Kept);
+    }
     // No longer pulled: the local copy is the user's now.
     if !rules.pulls(path, entry.executable()) {
         return Ok(Gone::Forgotten);
@@ -337,7 +347,10 @@ fn removed(
 
 /// One line per entry: `F mode size mtime path` or `L target path`, paths and targets in hex.
 fn read_manifest(path: &Path) -> io::Result<Manifest> {
-    let text = fs::read_to_string(path)?;
+    parse_manifest(&fs::read_to_string(path)?)
+}
+
+pub(crate) fn parse_manifest(text: &str) -> io::Result<Manifest> {
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad manifest line");
     let mut m = Manifest::new();
     for line in text.lines() {
@@ -357,6 +370,11 @@ fn read_manifest(path: &Path) -> io::Result<Manifest> {
         m.insert(unhex_bytes(rel).ok_or_else(bad)?, entry);
     }
     Ok(m)
+}
+
+/// Whether the client's file of `size` and `mtime` at `rel` is the copy a pull left there.
+pub(crate) fn pulled_as(m: &Manifest, rel: &[u8], size: u64, mtime: i64) -> bool {
+    matches!(m.get(rel), Some(Entry::File { size: s, mtime: t, .. }) if *s == size && *t == mtime)
 }
 
 fn write_manifest(path: &Path, m: &Manifest) -> io::Result<()> {

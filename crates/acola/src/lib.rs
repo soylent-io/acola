@@ -150,8 +150,9 @@ fn agent_same_path(work: &Path, src: &Path, req: &str) -> Result<(), Box<dyn std
 }
 
 /// `.acola`'s overlay setting, output directories and file globs, for RUN (overlay-mode V1,
-/// V2). An invalid `.acola` gives none: the agent reports it. `-R` never asks for the overlay,
-/// nor does a host whose entry in `config.toml` has `overlay = false` (freebsd-overlay G7).
+/// V2). An invalid `.acola` (no plan) gives none, not known: the agent reports it and leaves the
+/// host state alone. `-R` never asks for the overlay, nor does a host whose entry in `config.toml`
+/// has `overlay = false` (freebsd-overlay G7).
 fn tree_outputs(
     plan: Option<acola_tools::Plan>,
     config: &acola_tools::Config,
@@ -160,6 +161,7 @@ fn tree_outputs(
 ) -> session::Outputs {
     match plan {
         Some(plan) => session::Outputs {
+            known: true,
             overlay: config.overlay == Some(true) && host_overlay != Some(false) && !read_only,
             dirs: plan.output_dirs,
             globs: plan.output_globs,
@@ -477,10 +479,9 @@ fn run_build(
     let tree = Arc::new(Tree::open(&root)?);
     let launcher = reach.launcher(home, host)?;
     // The agent reports an invalid `.acola`; here it only means the defaults.
-    let tree_config = acola_tools::Config::load(&root)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let tree_config = acola_tools::Config::load(&root);
+    let tree_config_ok = tree_config.is_ok();
+    let tree_config = tree_config.ok().flatten().unwrap_or_default();
     let host_config = settings::Config::load(&settings::config_path(home))?.host(host);
     let breadth = breadth_threads(tree_config.breadth, &host_config)?;
     let store_size = store_size(&host_config)?;
@@ -494,7 +495,8 @@ fn run_build(
     // The agent reports an invalid `push_files`; here it only means none. The hints leave out
     // what it names even with the walk off.
     let push_files = tree_config.push_files().ok().flatten();
-    let plan = acola_tools::Plan::without_presets(&root, &tree_config).ok();
+    let plan =
+        (acola_tools::Plan::without_presets(&root, &tree_config).ok()).filter(|_| tree_config_ok);
     for p in plan.iter().flat_map(|p| p.pull_rules().idle()) {
         eprintln!("acola: pull_files `{p}` names nothing in an output directory");
     }
@@ -1316,6 +1318,19 @@ mod tests {
         } else {
             assert!(client_path(&other).is_err());
         }
+    }
+
+    #[test]
+    fn an_invalid_acola_names_no_outputs() {
+        // Without a plan the agent must leave the host state alone: RUN names no outputs.
+        let config = acola_tools::Config::parse("overlay = true").unwrap();
+        let o = tree_outputs(None, &config, false);
+        assert!(!o.known && !o.overlay && o.dirs.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let plan = acola_tools::Plan::without_presets(dir.path(), &config).ok();
+        let o = tree_outputs(plan, &config, false);
+        assert!(o.known && o.overlay);
+        assert!(!tree_outputs(None, &config, true).overlay);
     }
 
     #[test]

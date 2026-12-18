@@ -1022,6 +1022,34 @@ fn a_kept_file_changed_here_is_dropped() {
     );
 }
 
+/// A local copy that a pull left is no local change (change pull-files P8): the host copy
+/// stays; a later edit here still drops it.
+#[test]
+fn a_pulled_copy_does_not_drop_its_kept_file() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[("src/a.c", b"a")]);
+    build_objects(&d, &mut c, &[("src/a.o", b"host a")]);
+    // The pull brings a.o here and records it.
+    c.edit("src/a.o", b"host a");
+    let manifest = format!("F 420 6 999999 {}\n", acola_proto::hex(b"src/a.o"));
+    d.put(
+        &crate::pull::manifest_path(Path::new(WORK)),
+        manifest.as_bytes(),
+    )
+    .unwrap();
+    let mut h = Host::new(&d, paths(), keep());
+    assert!(h.start(&mut c, true, true).unwrap().kept_dropped.is_empty());
+    assert!(d.exists(&up("src/a.o")));
+    c.bye();
+    h.confirm().unwrap();
+    c.files.get_mut(&b"src/a.o"[..]).unwrap().seen.mtime += 1;
+    let mut h = Host::new(&d, paths(), keep());
+    assert_eq!(
+        h.start(&mut c, true, true).unwrap().kept_dropped,
+        [b"src/a.o".to_vec()]
+    );
+}
+
 /// A kept entry whose directory is gone from the client goes, so the overlay does not bring
 /// the directory back (V6).
 #[test]

@@ -468,8 +468,8 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     }
     let stopped = || h.stopped();
     let replay = || Replay::new(&fs, &stopped);
-    // A client before the mode names no outputs: its session leaves the host state alone, and
-    // a read-only one settles nothing.
+    // A client before the mode, or one whose `.acola` is invalid, names no outputs: its session
+    // leaves the host state alone, and a read-only one settles nothing.
     let started = if run.host_state {
         host.start(&mut replay(), want_overlay, settle && !opts.read_only)?
     } else {
@@ -711,10 +711,21 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     };
 
     // What `pull_files` names comes back as results of the build, before they finish.
+    // In the overlay mode, files kept by file globs come back too (change pull-files P8).
     let pulled = run.pull.as_ref().filter(|_| !opts.read_only).map(|rules| {
+        let globs: Vec<String> = (run.output_globs.iter())
+            .filter_map(|g| String::from_utf8(g.clone()).ok())
+            .collect();
+        let rules = match mounted {
+            true => rules.clone().with_globs(&globs).unwrap_or_else(|e| {
+                warn(format!("pull: outputs: {e}"));
+                rules.clone()
+            }),
+            false => rules.clone(),
+        };
         let stopped = || s.lost(h);
         let mut client = Replay::new(&fs, &stopped);
-        crate::pull::pull(&launch.work, rules, &mut client, &mut |w| warn(w))
+        crate::pull::pull(&launch.work, &rules, &mut client, &mut |w| warn(w))
     });
 
     // Results: every written file journaled and uploaded, then EXIT after the last frame.

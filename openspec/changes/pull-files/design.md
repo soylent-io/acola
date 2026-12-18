@@ -229,8 +229,7 @@ pull_files = ["**/target/*.jar"]
 - overlay-mode V6 drops a kept file whose path the client reports changed since the last
   session. A pulled file's local copy is created by acola, so before calling a path changed that
   check compares the client's version with the manifest's: equal means not a local change.
-  Without this, every pull would make the next build rebuild the pulled file. V6's check is not
-  implemented yet (V13); this rule belongs in it.
+  Without this, every pull would make the next build rebuild the pulled file.
 - The client's durable apply in the mode (V5, V13) applies to pulled files too: they go through
   the same applier. An interrupted pull needs no reconcile: the host copy stays, and the next end
   scan sends it again.
@@ -280,6 +279,14 @@ pull_files = ["**/target/*.jar"]
 - P9: the line has `failed` and no `kept by hash`; `--trace-out` has no pull lines yet.
 - Presets' patterns stay relative to their own output directories, so they follow an overridden
   `output_dirs`; the tree's are from the tree root.
+- P8 (2026-12-18): output directories are read from `~/.acola/work/<tree id>/upper/`, where
+  overlay-mode V12 keeps them in both modes. The pull and the copy-back share one client over
+  the file system (overlay-mode's `replay.rs`), but not one walk: the pull scans after the
+  copy-back. Files kept by file globs come back only when the overlay is mounted, by a second
+  scan of the upper layer from its root that skips output directories; the entries that apply
+  there are those that apply in every output directory. In plain mode their manifest entries
+  stay as they are, so a switch sends nothing again. overlay-mode V6's check (its task 3.5)
+  takes a local copy with the manifest's size and mtime as no change.
 
 ## Risks / Trade-offs
 

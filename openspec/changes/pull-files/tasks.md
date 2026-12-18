@@ -25,8 +25,8 @@ the SwiftPM toolchain and macOS SDK for cross builds. Everything else is unit te
 
 ## 4. Overlay mode (after overlay-mode is merged)
 
-- [ ] 4.1 One walk and the exclusions (P8): pulled host outputs never journaled or removed from the upper layer, overlay-mode's end scan visiting host outputs a pattern can reach, V6's host-output check comparing with the manifest before dropping a kept file, overlay-mode's `returns` renamed; verify with acola-remote unit tests on the fake upper layer (a pulled file survives the clean end and the next start's check, a file the user changed locally is still dropped)
-- [ ] 4.2 Switch between modes with pulls: verify with acola-remote unit tests that a plain build then an overlay build (and back) with no local change sends no pulled bytes
+- [x] 4.1 One walk and the exclusions (P8): pulled host outputs never journaled or removed from the upper layer, overlay-mode's end scan visiting host outputs a pattern can reach, V6's host-output check comparing with the manifest before dropping a kept file, overlay-mode's `returns` renamed; verify with acola-remote unit tests on the fake upper layer (a pulled file survives the clean end and the next start's check, a file the user changed locally is still dropped) (2026-12-18, as implemented: two scans, not one walk, design.md; `glob_kept_files_come_back_in_the_mode_and_survive_plain_sessions`, `a_pulled_copy_does_not_drop_its_kept_file`, `pull_rules_reach_files_kept_by_globs`)
+- [x] 4.2 Switch between modes with pulls: verify with acola-remote unit tests that a plain build then an overlay build (and back) with no local change sends no pulled bytes (2026-12-18: `glob_kept_files_come_back_in_the_mode_and_survive_plain_sessions`; output directories need nothing, as both modes read `upper/`)
 
 ## 5. Smoke suite and measurement
 

@@ -87,7 +87,8 @@
   other results do.
 - `pull_files` (change pull-files P8) names files of host outputs that also come back: each
   stays in the upper layer and is never pending copy-back. Its scan reads directory host
-  outputs in `upper/` in both modes; file-glob host outputs join it with pull-files' group 4.
+  outputs in `upper/` in both modes, and files kept by file globs when the overlay is mounted;
+  V6's check takes a pulled local copy as no change (pull-files P8).
 - A whiteout matching a file glob is not a host output: it always comes back as a deletion,
   so no whiteout stays in the upper layer after a clean end or a reconcile.
 
@@ -317,6 +318,9 @@ Where the first implementation differs from V1–V12; the decisions above stand 
   D13's journal and uploads carry them as any build's writes. RUN gains `overlay`, `outputs`
   and `output_globs`; an older agent refuses the new `.acola` keys, so no build takes globs as
   directories.
+- A client sends `overlay` only when `.acola` loads and plans: without it (an older client, or
+  an invalid `.acola`) the agent settles nothing and the host outputs stay, instead of coming
+  back or being dropped as results.
 - Confirmation (V5) is the client's BYE, which it sends after `finish()`: with `overlay = true`
   each result is `fdatasync`ed (`F_BARRIERFSYNC` on macOS) before its rename and the volume
   synced once (`syncfs`, `F_FULLFSYNC`). The temp-file list is `<data dir>/pending-<tree id>`,

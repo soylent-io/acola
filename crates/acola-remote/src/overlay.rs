@@ -802,7 +802,8 @@ impl<'a, D: Disk> Host<'a, D> {
 
     /// Host outputs the client's tree no longer backs (V6, V12). A kept file the client has
     /// too goes when the client's version changed since the last check, so a local file is not
-    /// hidden by an older host copy: plain builds' objects win over dormant file globs. A kept
+    /// hidden by an older host copy: plain builds' objects win over dormant file globs. A local
+    /// copy that a pull left is no change (change pull-files P8). A kept
     /// entry goes when a directory above it is gone from the client. Results still pending hold
     /// the check off: they keep their directories until they come back. Returns the entries
     /// dropped.
@@ -810,8 +811,13 @@ impl<'a, D: Disk> Host<'a, D> {
         let d = self.disk;
         let before = d.read(&self.paths.kept())?.unwrap_or_default();
         let old = Journal::parse(&before).bases;
+        let manifest = d.read(&crate::pull::manifest_path(&self.paths.work))?;
+        let pulled = (manifest.and_then(|b| String::from_utf8(b).ok()))
+            .and_then(|t| crate::pull::parse_manifest(&t).ok())
+            .unwrap_or_default();
         let mut c = Check {
             old,
+            pulled,
             seen: Vec::new(),
             drop: Vec::new(),
         };
@@ -848,7 +854,9 @@ impl<'a, D: Disk> Host<'a, D> {
                     .stat(&rel)?
                     .filter(|s| s.kind != acola_proto::Kind::Dir)
                 {
-                    if c.old.get(&rel) != Some(&Base::Present(now)) {
+                    let pulled = now.kind == acola_proto::Kind::File
+                        && crate::pull::pulled_as(&c.pulled, &rel, now.size, now.mtime);
+                    if c.old.get(&rel) != Some(&Base::Present(now)) && !pulled {
                         c.drop.push(rel.clone());
                     }
                     c.seen.extend(base_record(&rel, Base::Present(now)));
@@ -1279,6 +1287,8 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 /// entries to drop.
 struct Check {
     old: BTreeMap<Vec<u8>, Base>,
+    /// The pull manifest: local copies a pull left.
+    pulled: crate::pull::Manifest,
     seen: Vec<u8>,
     drop: Vec<Vec<u8>>,
 }

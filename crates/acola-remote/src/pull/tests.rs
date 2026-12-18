@@ -304,6 +304,38 @@ fn a_failed_put_is_counted_and_tried_again() {
     assert_eq!(n.sent, 1);
 }
 
+/// Files kept by file globs come back in the overlay mode (P8); a plain session, where the
+/// globs do not apply, leaves their manifest entries, so no switch sends them again.
+#[test]
+fn glob_kept_files_come_back_in_the_mode_and_survive_plain_sessions() {
+    let h = Host::new(&["target"]);
+    h.write("src/a.o", "obj", 0o644);
+    h.write("src/a.d", "deps", 0o644);
+    h.write("target/x", "x", 0o644);
+    let plain = h.rules(r#"pull_files = ["**/*.o", "target/x"]"#);
+    let overlay = plain
+        .clone()
+        .with_globs(&["**/*.o".into(), "**/*.d".into()])
+        .unwrap();
+    let mut c = Fake::default();
+    let (n, w) = h.pull(&overlay, &mut c);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(c.take_log(), ["put src/a.o", "put target/x"]);
+    assert_eq!(n.sent, 2);
+    for rules in [&plain, &overlay, &plain] {
+        let (n, _) = h.pull(rules, &mut c);
+        assert!(c.take_log().is_empty());
+        assert_eq!((n.sent, n.bytes, n.removed), (0, 0, 0));
+    }
+    // Gone from the host: removed here in the mode.
+    fs::remove_file(h.path("src/a.o")).unwrap();
+    let (n, _) = h.pull(&overlay, &mut c);
+    assert_eq!(
+        (c.take_log(), n.removed),
+        (vec!["rm src/a.o".to_string()], 1)
+    );
+}
+
 #[test]
 fn manifest_round_trip() {
     let dir = tempfile::tempdir().unwrap();

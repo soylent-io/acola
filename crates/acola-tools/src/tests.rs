@@ -1135,6 +1135,23 @@ fn pull_rules_say_what_the_scan_can_skip() {
 }
 
 #[test]
+fn pull_rules_reach_files_kept_by_globs() {
+    let r = rules(
+        &["target"],
+        r#"pull_files = ["**/*.o", "!vendor/**", "target/x"]"#,
+    );
+    assert!(!r.pulls(Path::new("src/a.o"), false));
+    let r = r.with_globs(&["**/*.o".into()]).unwrap();
+    assert!(r.has_globs());
+    assert!(r.pulls(Path::new("src/a.o"), false));
+    assert!(!r.pulls(Path::new("vendor/b.o"), false));
+    // Kept by no glob: not pulled, whatever the pattern says.
+    assert!(!r.pulls(Path::new("src/a.c"), false));
+    assert!(r.pulls(Path::new("target/x"), false));
+    assert!(r.reaches(Path::new("")) && r.reaches(Path::new("src/deep")));
+}
+
+#[test]
 fn push_files_exclusions() {
     let c = Config::parse(r#"push_files = ["arch", "!arch/*/boot", "arch/x86/boot/Makefile"]"#)
         .unwrap();

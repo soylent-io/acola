@@ -93,6 +93,9 @@ pub struct Params {
 /// `.acola`'s overlay setting and what stays on the build host, for RUN.
 #[derive(Debug, Default, Clone)]
 pub struct Outputs {
+    /// `.acola` loaded: what it keeps on the host is known. Otherwise RUN names no outputs and
+    /// the agent leaves the host state alone, as for a client before the mode.
+    pub known: bool,
     pub overlay: bool,
     /// In-tree output directories, resolved, relative to the tree root.
     pub dirs: Vec<PathBuf>,
@@ -653,8 +656,8 @@ fn run_with(
         same_path: p.same_path.as_ref().map(|s| s.as_os_str().as_bytes()),
         same_path_explicit: p.same_path_explicit.then_some(true),
         host_overlay: p.host_overlay.then_some(true),
-        // Always sent: it tells the agent this client sends its outputs.
-        overlay: Some(p.outputs.overlay),
+        // Sent whenever `.acola` loaded: it tells the agent this client sends its outputs.
+        overlay: p.outputs.known.then_some(p.outputs.overlay),
         outputs: (!p.outputs.dirs.is_empty()).then(|| {
             p.outputs
                 .dirs

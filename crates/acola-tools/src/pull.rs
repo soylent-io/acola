@@ -113,6 +113,9 @@ pub struct PullRules {
     entries: Vec<Pull>,
     /// Output directories relative to the tree root, and which entries apply in each.
     dirs: Vec<(PathBuf, Vec<bool>)>,
+    /// File globs of host outputs in the overlay mode (change pull-files P8), and the entries
+    /// that apply there: those that apply in every output directory.
+    globs: Option<(GlobSet, Vec<bool>)>,
 }
 
 impl PullRules {
@@ -130,7 +133,25 @@ impl PullRules {
             patterns: Patterns::new(entries.iter().map(|e| (e.pattern.as_str(), e.exclude)))?,
             entries: entries.to_vec(),
             dirs: dirs.into_iter().collect(),
+            globs: None,
         })
+    }
+
+    /// Adds the file globs of host outputs (`outputs` entries with `**`): their files outside
+    /// output directories come back too, as the overlay mode keeps them (P8).
+    pub fn with_globs(mut self, globs: &[String]) -> Result<PullRules, Error> {
+        if !globs.is_empty() {
+            let on = (0..self.entries.len())
+                .map(|i| self.dirs.iter().all(|(_, on)| on[i]))
+                .collect();
+            self.globs = Some((crate::plan::glob_set(globs.iter().map(String::as_str))?, on));
+        }
+        Ok(self)
+    }
+
+    /// Whether file globs of host outputs apply.
+    pub fn has_globs(&self) -> bool {
+        self.globs.is_some()
     }
 
     /// The in-tree output directories, relative to the tree root.
@@ -151,11 +172,13 @@ impl PullRules {
         self.dir(rel).map(|(d, _)| d.as_path())
     }
 
-    /// Whether the file at `rel` (relative to the tree root), in an output directory, comes
-    /// back; `executable`: it has an execute bit. False outside output directories.
+    /// Whether the file at `rel` (relative to the tree root), in an output directory or kept by
+    /// a file glob, comes back; `executable`: it has an execute bit. False elsewhere.
     pub fn pulls(&self, rel: &Path, executable: bool) -> bool {
-        let Some((_, on)) = self.dir(rel) else {
-            return false;
+        let on = match (self.dir(rel), &self.globs) {
+            (Some((_, on)), _) => on,
+            (None, Some((set, on))) if set.is_match(rel) => on,
+            _ => return false,
         };
         let p = &self.patterns;
         p.last(rel, |i| {
@@ -169,10 +192,13 @@ impl PullRules {
     pub fn reaches(&self, rel: &Path) -> bool {
         match self.dir(rel) {
             Some((_, on)) => self.patterns.reaches(rel, |i| on[i]),
-            None => self
-                .dirs
-                .iter()
-                .any(|(d, on)| d.starts_with(rel) && self.patterns.reaches(d, |i| on[i])),
+            None => {
+                self.globs
+                    .as_ref()
+                    .is_some_and(|(_, on)| self.patterns.reaches(rel, |i| on[i]))
+                    || (self.dirs.iter())
+                        .any(|(d, on)| d.starts_with(rel) && self.patterns.reaches(d, |i| on[i]))
+            }
         }
     }
 
