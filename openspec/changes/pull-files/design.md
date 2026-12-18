@@ -181,6 +181,12 @@ pull_files = ["**/target/*.jar"]
 - The manifest is replaced by temporary file and rename after the session's last APPLIED; a
   missing or unreadable manifest is empty, which costs one resend of small files and a hash
   check of large ones. It goes with the tree's host state (expiry, `--forget`).
+- Lookups over a WAN link: the client's versions mostly come from what the file system already
+  knows; `--stats` counts the pull's waits for the client as `round trips`. On the smoke Cargo
+  tree with 4 pulled files (`target/debug/smoke` and its `.d` files), ~155 ms away: 0 round trips
+  on a cold build, 2 on a warm one, in plain mode and in the mode alike; they follow the
+  directories above the pulled files, not their number [v] 2026-12-18, from the development
+  Mac to the development build host (task 5.2).
 - Rejected: content hashes alone. Hashing every matching file at every build reads all of them
   (a large test bundle at each run); the host key skips the unchanged ones without reading.
 
