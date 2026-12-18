@@ -1875,3 +1875,21 @@ fn pull_through_the_file_system(no_open: bool) {
     assert_eq!(n.removed, 1);
     assert_eq!(now(&lookup(&t.fs, target, "debug")).unwrap(), None);
 }
+
+/// Only the kernel's OPENDIR marks a directory listed by the build: a listing the client
+/// pushed does not (freebsd-overlay G5).
+#[test]
+fn a_directory_counts_as_listed_once_the_kernel_opens_it() {
+    let t = setup();
+    listed(&t, &[(b"d", 10, Kind::Dir, 0), (b"e", 11, Kind::Dir, 0)]);
+    dir_page(&t.fs, None, NodeRef(10), &[(b"f", 12, Kind::File, 1)]);
+    assert!(!t.fs.opened_dir(b"d"), "pushed, not opened");
+    let d = ino(&t, ROOT, "d");
+    let (done, rx) = answer();
+    t.fs.opendir(d, done);
+    now(&rx).unwrap();
+    assert!(t.fs.opened_dir(b"d"));
+    assert!(!t.fs.opened_dir(b"e"));
+    assert!(!t.fs.opened_dir(b"d/f"));
+    assert!(!t.fs.opened_dir(b"nothing"));
+}

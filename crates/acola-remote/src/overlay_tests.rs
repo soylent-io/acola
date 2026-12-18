@@ -265,6 +265,13 @@ impl Disk for FakeDisk {
         s.durable = s.cur.clone();
         Ok(())
     }
+
+    fn clear_whiteouts(&self, dir: &Path) -> io::Result<()> {
+        let mut s = self.op()?;
+        s.cur
+            .retain(|k, n| !(n.kind == Kind::Whiteout && k.starts_with(dir) && k != dir));
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1145,4 +1152,221 @@ fn the_lock_stays_exclusive_while_a_session_in_the_mode_waits() {
     drop(turn);
     share_tree(&paths, &f).unwrap();
     probe.try_lock_shared().expect("shared once nobody waits");
+}
+
+/// unionfs leaves a whiteout for each removal in a directory host output: they go after the
+/// session, and at the next start after an interrupted one (freebsd-overlay G3).
+#[test]
+fn whiteouts_in_host_outputs_are_cleared() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[("old.txt", b"x")]);
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_entry(&up("target/debug/tmp1"), Kind::Whiteout, false);
+    d.build_entry(&up("old.txt"), Kind::Whiteout, false);
+    let r = h.copy_back(&mut c, &|rel| c_base(rel)).unwrap();
+    assert_eq!(r.sent, 1, "{r:?}");
+    assert!(!d.exists(&up("target/debug/tmp1")));
+    assert!(d.exists(&up("target/debug")));
+    assert_eq!(c.get("old.txt"), None);
+    c.bye();
+    h.confirm().unwrap();
+
+    // Killed during the build: the next start clears them.
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_entry(&up("target/tmp2"), Kind::Whiteout, false);
+    drop(h);
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, false, true).unwrap();
+    assert!(!d.exists(&up("target/tmp2")));
+}
+
+fn c_base(rel: &[u8]) -> Base {
+    match rel {
+        b"old.txt" => Base::Present(seen(1, 1)),
+        _ => Base::Unknown,
+    }
+}
+
+/// The client's tree for the rename guard: `ld` and `keepme` with files, `gone` and `fresh`
+/// with one each.
+fn dirs_client(d: &FakeDisk) -> FakeClient {
+    FakeClient::with(
+        d,
+        &[
+            ("ld/sub/l", b"l"),
+            ("keepme/f", b"f"),
+            ("gone/g", b"g"),
+            ("fresh/h", b"h"),
+        ],
+    )
+}
+
+/// What the build first saw at a client directory: the fake client's directory version.
+fn dir_base(_: &[u8]) -> Base {
+    Base::Present(Seen {
+        kind: K::Dir,
+        size: 0,
+        mtime: 0,
+    })
+}
+
+/// unionfs renames a client directory without its entries; the build listed `gone` and
+/// `fresh` before removing them (freebsd-overlay G5).
+fn renames_and_removals(d: &FakeDisk) {
+    // mv ld ld2
+    d.build_entry(&up("ld"), Kind::Whiteout, false);
+    d.build_entry(&up("ld2"), Kind::Dir, false);
+    // mv keepme x; mkdir keepme
+    d.build_entry(&up("keepme"), Kind::Dir, true);
+    // rm -r gone
+    d.build_entry(&up("gone"), Kind::Whiteout, false);
+    // rm -r fresh; mkdir fresh
+    d.build_entry(&up("fresh"), Kind::Dir, true);
+}
+
+#[test]
+fn a_directory_renamed_under_unionfs_stays() {
+    let d = FakeDisk::default();
+    let mut c = dirs_client(&d);
+    let listed = |rel: &[u8]| rel == b"gone" || rel == b"fresh";
+    let mut h = Host::new(&d, paths(), keep());
+    h.guard_dirs(&listed);
+    h.start(&mut c, true, true).unwrap();
+    renames_and_removals(&d);
+    let r = h.copy_back(&mut c, &dir_base).unwrap();
+    assert_eq!(r.dirs_kept, [b"keepme".to_vec(), b"ld".to_vec()], "{r:?}");
+    assert_eq!(c.get("ld/sub/l"), Some(&b"l"[..]), "renamed: stays");
+    assert_eq!(
+        c.get("keepme/f"),
+        Some(&b"f"[..]),
+        "renamed, made again: stays"
+    );
+    assert_eq!(c.get("gone/g"), None, "listed and removed");
+    assert_eq!(c.get("fresh/h"), None, "listed, removed and made again");
+    assert!(c.dirs.contains(b"ld2".as_slice()));
+    assert!(
+        r.lines()
+            .iter()
+            .any(|l| l.contains("ld: the build renamed"))
+    );
+    c.bye();
+    h.confirm().unwrap();
+    assert!(!d.exists(&up("ld")), "the whiteout went");
+}
+
+/// A reconcile has no listings of the dead session: every such directory stays.
+#[test]
+fn a_reconcile_keeps_directories_under_unionfs() {
+    let d = FakeDisk::default();
+    let mut c = dirs_client(&d);
+    let none = |_: &[u8]| false;
+    let mut h = Host::new(&d, paths(), keep());
+    h.guard_dirs(&none);
+    h.start(&mut c, true, true).unwrap();
+    renames_and_removals(&d);
+    drop(h);
+    let mut h = Host::new(&d, paths(), keep());
+    h.guard_dirs(&none);
+    let st = h.start(&mut c, true, true).unwrap();
+    assert_eq!(st.reconciled.dirs_kept, [b"gone".to_vec(), b"ld".to_vec()]);
+    for f in ["ld/sub/l", "keepme/f", "gone/g", "fresh/h"] {
+        assert!(c.get(f).is_some(), "{f}");
+    }
+}
+
+/// overlayfs refuses the rename: without the guard every whiteout over a directory removes it.
+#[test]
+fn without_the_guard_removed_directories_go() {
+    let d = FakeDisk::default();
+    let mut c = dirs_client(&d);
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    renames_and_removals(&d);
+    let r = h.copy_back(&mut c, &dir_base).unwrap();
+    assert!(r.dirs_kept.is_empty());
+    for f in ["ld/sub/l", "keepme/f", "gone/g", "fresh/h"] {
+        assert!(c.get(f).is_none(), "{f}");
+    }
+}
+
+/// `RealDisk` on a unionfs upper layer (freebsd-overlay G2, task 1.1): needs `unionfs` loaded,
+/// `vfs.usermount=1`, and a temporary directory on UFS or tmpfs.
+#[cfg(target_os = "freebsd")]
+#[test]
+fn the_real_disk_reads_a_unionfs_upper_layer() {
+    use std::process::Command;
+    let t = std::env::temp_dir().join(format!("acola-unionfs-{}", std::process::id()));
+    let (lower, upper) = (t.join("lower"), t.join("upper"));
+    for d in ["lower/d/sub", "lower/keep", "upper/out"] {
+        std::fs::create_dir_all(t.join(d)).unwrap();
+    }
+    for f in ["lower/a", "lower/d/f", "lower/d/sub/g", "lower/keep/k"] {
+        std::fs::write(t.join(f), f).unwrap();
+    }
+    let disk = RealDisk;
+    disk.set_opaque(&upper.join("out"), true).unwrap();
+    let run = |args: &[&std::ffi::OsStr]| {
+        let st = Command::new(args[0]).args(&args[1..]).status().unwrap();
+        assert!(st.success(), "{args:?}: {st}");
+    };
+    run(&[
+        "mount".as_ref(),
+        "-t".as_ref(),
+        "unionfs".as_ref(),
+        upper.as_ref(),
+        lower.as_ref(),
+    ]);
+    let removed = (|| {
+        std::fs::remove_file(lower.join("a"))?;
+        std::fs::remove_dir_all(lower.join("d"))?;
+        std::fs::write(lower.join("out/tmp"), b"t")?;
+        std::fs::remove_file(lower.join("out/tmp"))?;
+        std::fs::remove_dir_all(lower.join("keep"))?;
+        std::fs::create_dir(lower.join("keep"))
+    })();
+    run(&["umount".as_ref(), lower.as_ref()]);
+    removed.unwrap();
+
+    let mut names = disk.list(&upper).unwrap();
+    names.sort();
+    assert_eq!(names, [&b"a"[..], b"d", b"keep", b"out"]);
+    let kind = |rel: &str| disk.meta(&upper.join(rel)).unwrap().map(|m| m.kind);
+    assert_eq!(kind("a"), Some(Kind::Whiteout));
+    assert_eq!(kind("d"), Some(Kind::Whiteout));
+    assert_eq!(
+        kind("out/tmp"),
+        Some(Kind::Whiteout),
+        "left in an opaque directory"
+    );
+    assert_eq!(kind("nothing"), None);
+    let keep = disk.meta(&upper.join("keep")).unwrap().unwrap();
+    assert!(
+        keep.kind == Kind::Dir && keep.opaque,
+        "made again over a removed directory"
+    );
+    disk.set_opaque(&upper.join("keep"), false).unwrap();
+    assert!(!disk.meta(&upper.join("keep")).unwrap().unwrap().opaque);
+
+    disk.clear_whiteouts(&upper.join("out")).unwrap();
+    assert!(disk.list(&upper.join("out")).unwrap().is_empty());
+    disk.remove(&upper.join("a")).unwrap();
+    assert_eq!(kind("a"), None);
+    disk.remove(&upper.join("a")).unwrap();
+    // A directory with a whiteout: a plain removal fails on it.
+    std::fs::create_dir(upper.join("out/x")).unwrap();
+    run(&[
+        "mount".as_ref(),
+        "-t".as_ref(),
+        "unionfs".as_ref(),
+        upper.as_ref(),
+        lower.as_ref(),
+    ]);
+    let r = std::fs::remove_dir(lower.join("out/x"));
+    run(&["umount".as_ref(), lower.as_ref()]);
+    r.unwrap();
+    assert!(std::fs::remove_dir(upper.join("out")).is_err());
+    disk.remove_all(&t).unwrap();
+    assert!(!t.exists());
 }

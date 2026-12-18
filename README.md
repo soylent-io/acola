@@ -169,7 +169,8 @@ build over a WAN link waits on the network as little as possible.
   client's path, so paths in outputs are valid on the client; `same_path = false` in `.acola` or
   per host turns it off.
 - ✅ **FreeBSD build hosts** (freebsd-host): amd64 hosts with fusefs, without root; builds of one
-  tree take turns, and the overlay mode and the client's path are off there.
+  tree take turns, and the client's path is off there. The overlay mode runs through unionfs
+  (freebsd-overlay).
 - ⏳ **Incremental builds**: a tree keeps its mount path and persistent output directories (done),
   an encrypted metadata cache and its kept outputs (M2) on the host between sessions, identified
   by a local id, not its path.

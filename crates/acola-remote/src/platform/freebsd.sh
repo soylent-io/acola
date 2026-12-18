@@ -1,8 +1,8 @@
 # acola's build script on FreeBSD (change freebsd-host), run by the agent as
 #   sh -c SCRIPT acola-build AGENT WORK MODE SAME_PATH CWD CMD...
-# The agent has mounted the tree on WORK/src. fd 3 says which MODE the build got: always
-# `plain` (design.md H6), also left in `$work/overlay/mounted`. SAME_PATH is the agent's request
-# for the client's path, which is off here (H7).
+# The agent has mounted the tree on WORK/src. fd 3 says which MODE the build got, `overlay` or
+# `plain`, also left in `$work/overlay/mounted`. SAME_PATH is the agent's request for the
+# client's path, which is off here (design.md H7).
 set -eu
 agent=$1 work=$2 mode=$3 same_path=$4 cwd=$5
 shift 5
@@ -15,16 +15,29 @@ for old in .acola-scratch .acola.toml; do
 		echo "acola: $old is no longer read; output_dirs and the settings go in .acola (TOML)" >&2
 done
 
-[ "$mode" != overlay ] ||
-	echo "acola: the overlay mode is off on this host: FreeBSD hosts have no overlay file system acola can use" >&2
-printf 'plain\n' >"$work/overlay/mounted"
-printf 'plain\n' >&3
+# The overlay mode: unionfs over acola's mount, with the upper layer on this host's disk
+# (change freebsd-overlay G1). The agent unmounts it when the build ends, before the FUSE mount.
+got=plain
+if [ "$mode" = overlay ]; then
+	fs=$(df -T "$work/upper" | awk 'NR == 2 { print $2 }')
+	if ! kldstat -q -m unionfs; then
+		why='unionfs is not loaded (unionfs_load="YES" in /boot/loader.conf)'
+	elif [ "$fs" != ufs ] && [ "$fs" != tmpfs ]; then
+		why="${fs:-its file system} has no whiteouts; unionfs needs the upper directory on UFS or tmpfs"
+	elif why=$(mount -t unionfs "$work/upper" "$src" 2>&1); then
+		got=overlay
+	fi
+	[ "$got" = overlay ] || echo "acola: the overlay mode is off on this host: ${why:-mount failed}" >&2
+fi
+printf '%s\n' "$got" >"$work/overlay/mounted"
+printf '%s\n' "$got" >&3
 exec 3>&-
 
-# The tree's output directories (.acola), kept on this host's disk in the upper directory, as
-# on Linux (overlay-mode V12), by nullfs (H8). The agent unmounts them when the build ends; one
-# that a symlink leads out of the tree stays the client's, as a mount there would outlive it.
-if [ -f "$src/.acola" ]; then
+# Plain mode: the tree's output directories (.acola), kept on this host's disk in the upper
+# directory, as on Linux (overlay-mode V12), by nullfs (H8). The agent unmounts them when the
+# build ends; one that a symlink leads out of the tree stays the client's, as a mount there
+# would outlive it.
+if [ "$got" = plain ] && [ -f "$src/.acola" ]; then
 	"$agent" agent --output-dirs "$src" >"$run/output-dirs"
 	real_src=$(realpath "$src")
 	while IFS= read -r p; do

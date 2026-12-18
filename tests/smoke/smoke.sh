@@ -72,7 +72,7 @@ keeps_outputs=true
 
 descendants() { for c in $(pgrep -P "$1"); do echo "$c" && descendants "$c"; done; }
 
-trees="smoke hello-c hello-go hello-rust hello-java output-c"
+trees="smoke hello-c hello-go hello-rust hello-java output-c overlay-c"
 cleanup() {
 	trap - EXIT INT TERM
 	# timeout(1) runs in its own process group: kill by tree, not by group.
@@ -92,7 +92,9 @@ trap 'exit 130' INT TERM
 "$rb" --install "$host" || exit 1
 cp -R "$here/workspace" "$tmp/smoke"
 for d in $trees; do
-	[ -e "$tmp/$d" ] || cp -R "$top/sshfs/examples/$d" "$tmp/$d"
+	src=$d
+	[ "$d" != overlay-c ] || src=output-c
+	[ -e "$tmp/$d" ] || cp -R "$top/sshfs/examples/$src" "$tmp/$d"
 done
 ws=$tmp/smoke
 want='hello from build.rs from derive(Smoke)'
@@ -256,6 +258,39 @@ output_checks() {
 	fi
 }
 
+# The overlay mode (changes overlay-mode, freebsd-overlay) on a copy of output-c.
+overlay_checks() {
+	if $proto; then
+		skip "overlay mode" "prototype: no overlay mode"
+		return
+	fi
+	o=$tmp/overlay-c
+	printf '%s\n' 'overlay = true' 'outputs = ["obj"]' >"$o/.acola"
+	mkdir -p "$o/gone/sub" "$o/ren"
+	echo g >"$o/gone/sub/g"
+	echo r >"$o/ren/r"
+	echo j >"$o/junk.txt"
+	run overlay-c --stats "$host" sh -c "$mk && rm junk.txt && rm -r gone && mv ren ren2 &&
+		mkdir -p obj/t && : >obj/t/x && rm obj/t/x" >"$tmp/overlay.log" 2>&1
+	check "overlay: the build runs in the mode" grep -q 'overlay: on' "$tmp/overlay.log"
+	check "overlay: results come back" elf "$o/bin/app"
+	check "overlay: host outputs stay remote" test -z "$(ls -A "$o/obj" 2>/dev/null)"
+	check "overlay: removals come back" test ! -e "$o/junk.txt" -a ! -e "$o/gone"
+	if [ "$hostos" = FreeBSD ]; then
+		# unionfs renames a directory without its entries: the local one stays.
+		check "overlay: a renamed directory stays (unionfs)" \
+			sh -c 'test -f "$1/ren/r" && grep -q "ren: the build renamed" "$2"' - "$o" "$tmp/overlay.log"
+	else
+		check "overlay: a renamed directory comes back" test -f "$o/ren2/r" -a ! -e "$o/ren"
+	fi
+	run overlay-c "$host" "$mk" >"$tmp/overlay2.log" 2>&1
+	check "overlay: incremental rebuild" grep -q "is up to date" "$tmp/overlay2.log"
+	# unionfs's whiteouts in obj/t would keep a plain build from removing it.
+	printf '%s\n' 'outputs = ["obj"]' >"$o/.acola"
+	run overlay-c "$host" rmdir obj/t 2>"$tmp/overlay3.log"
+	check "overlay: a plain build removes a directory the mode emptied" test "$?" -eq 0
+}
+
 go_checks() {
 	run hello-go "$host" sh -c 'command -v go >/dev/null || exit 99; go build -o bin/hello .' 2>/dev/null
 	if [ $? -eq 99 ]; then skip "Go build" "no go on $host"; else
@@ -281,7 +316,7 @@ lang_checks() { # lang_checks NAME TOOL
 set -m
 ( workspace_checks; : >"$tmp/group0.end" ) | tee "$tmp/group0.out" &
 n=0
-for g in hello_c_checks output_checks go_checks "lang_checks rust cargo" "lang_checks java mvn"; do
+for g in hello_c_checks output_checks overlay_checks go_checks "lang_checks rust cargo" "lang_checks java mvn"; do
 	n=$((n + 1))
 	( $g; : >"$tmp/group$n.end" ) >"$tmp/group$n.out" 2>&1 &
 done

@@ -20,6 +20,9 @@ const SCRIPT: &str = include_str!("freebsd.sh");
 /// Mounts are global: builds of one tree take turns (design.md H5).
 pub const PRIVATE_MOUNTS: bool = false;
 
+/// unionfs renames a directory of the lower layer without its entries (freebsd-overlay G5).
+pub const RENAME_LOSES_DIRS: bool = true;
+
 /// The owner the FUSE file system reports: the agent's user, who owns the mount point, so that
 /// output directories can be mounted over its directories (H8).
 pub fn owner() -> (u32, u32) {
@@ -360,7 +363,8 @@ struct Mount {
     fsid: [i32; 2],
 }
 
-/// The mounts at or below `dir`, deepest first.
+/// The mounts at or below `dir`, deepest first; at one path the newest first, as the union over
+/// the FUSE mount (freebsd-overlay G4). `all` is oldest first, as `getfsstat` lists them.
 fn mounts_below(all: &[Mount], dir: &Path) -> Vec<Mount> {
     let dir = dir.as_os_str().as_bytes();
     let mut v: Vec<Mount> = all
@@ -369,6 +373,7 @@ fn mounts_below(all: &[Mount], dir: &Path) -> Vec<Mount> {
             m.on.strip_prefix(dir)
                 .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
         })
+        .rev()
         .cloned()
         .collect();
     v.sort_by_key(|m| std::cmp::Reverse(m.on.iter().filter(|&&b| b == b'/').count()));
@@ -467,12 +472,14 @@ mod tests {
             m("/h/w/src2", 4),
             m("/h/w/src/a/b", 5),
             m("/h/w", 6),
+            // The union over the FUSE mount: newer, so it goes first.
+            m("/h/w/src", 7),
         ];
         let got: Vec<i32> = mounts_below(&all, Path::new("/h/w/src"))
             .iter()
             .map(|m| m.fsid[0])
             .collect();
-        assert_eq!(got, [5, 3, 2]);
+        assert_eq!(got, [5, 3, 7, 2]);
         assert!(mounts_below(&all, Path::new("/x")).is_empty());
     }
 

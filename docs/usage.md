@@ -87,10 +87,12 @@ A FreeBSD build host (amd64, FreeBSD 15 or later) needs instead, set once by its
 - `fusefs` and `nullfs` loaded (`fusefs_load="YES"` and `nullfs_load="YES"` in
   `/boot/loader.conf`), and `vfs.usermount=1` (`/etc/sysctl.conf`), so your user mounts the tree
   and the output directories without privileges. `/dev/fuse` is usable by every user by default.
+- For the overlay mode: `unionfs` loaded (`unionfs_load="YES"`), and the home directory on UFS or
+  tmpfs (ZFS has no whiteouts); elsewhere the mode is off, with the reason.
 - What FreeBSD hosts lack: the tree's mounts are visible to your user's other processes during a
-  build; builds of one tree on one host run one at a time; the overlay mode and the client's path
-  are off (the build runs in plain mode at `~/.acola/work/<tree id>/src`, with the reason in
-  `--stats`, and on stderr when the setting is explicit); no FUSE fast paths.
+  build; builds of one tree on one host run one at a time; the client's path is off (the build
+  runs at `~/.acola/work/<tree id>/src`, with the reason in `--stats`, and on stderr when the
+  setting is explicit); no FUSE fast paths.
 
 A macOS build host (macOS 12 or later; Intel or Apple silicon) needs instead:
 
@@ -244,8 +246,8 @@ pull_files = [
 
 ### Overlay mode
 
-On a Linux build host, `overlay = true` in `.acola` runs the build on an overlay over the tree
-instead (off by default). The build's writes stay on the host until it ends, then come back.
+On a Linux or FreeBSD build host, `overlay = true` in `.acola` runs the build on an overlay over
+the tree instead (off by default). The build's writes stay on the host until it ends, then come back.
 Host outputs can be file globs as well as directories:
 
 ```toml
@@ -254,8 +256,10 @@ outputs = ["target", "**/*.o"]
 ```
 
 File globs apply only in this mode; without it their files come back. Where the host refuses the
-overlay, the build runs without it and says why. A directory of the tree that the build
-renames fails with `EXDEV`.
+overlay, the build runs without it and says why. On Linux a directory of the tree that the build
+renames fails with `EXDEV`. On FreeBSD (`unionfs`) the rename succeeds, but the build sees the
+directory empty under its new name; the local directory stays, with a line on stderr, unless
+the build listed it first: then it is removed here, as after `rm -r`.
 
 The results of a build that was interrupted (Ctrl-C, a lost connection) are copied back at the
 next build's start. A file you changed meanwhile stays; the build's version goes beside it as

@@ -15,4 +15,4 @@ FreeBSD build host (`unionfs` loaded); the smoke suite runs from the client agai
 
 - [ ] 2.1 Smoke suite: overlay-mode checks (results and a removal come back, host outputs stay, `--stats` says `overlay: on`, a renamed directory stays, a plain build after the mode removes a directory the overlay build emptied); run against a Linux and a FreeBSD build host
 - [ ] 2.2 Stress run on a FreeBSD build host in the mode: a large build (acola itself with Cargo), hard links, mmap, the FUSE session ending under the union; record in design.md
-- [ ] 2.3 Docs: `docs/usage.md`'s overlay mode on FreeBSD (requirements, the rename caveat), freebsd-host design.md H6's pointer; the build host's `unionfs_load`
+- [ ] 2.3 Docs: `docs/usage.md`'s overlay mode on FreeBSD (requirements, the rename caveat) and the README; the build host's `unionfs_load`

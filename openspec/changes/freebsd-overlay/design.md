@@ -27,6 +27,22 @@
   - A tmpfs upper directory has whiteouts too; ZFS has none (H6).
 - The man page's BUGS still says the file system "may destroy data"; the rename above is the
   case found.
+- `rmdir` through the union of a directory that exists only in the lower layer panics the kernel
+  [v] 2026-12-18, the FreeBSD build host (15.2-RELEASE), inside an acola build in the mode:
+  `rmdir g2` of an empty client directory gave `panic: newdirrem: inum 37319055 should be
+  37559815` (`newdirrem` ← `softdep_setup_remove` ← `ufs_dirremove` ← `ufs_rmdir` ←
+  `unionfs_rmdir` ← `kern_frmdirat`). The host rebooted into single-user mode; `fsck -y` cleared
+  directories written at the time.
+  - Cause, from the 15.2 source: `unionfs_lookup` makes the upper shadow directory of a
+    lower-only directory during the lookup itself, also for `DELETE` (`unionfs_mkshadowdir`,
+    with a `TODO: ... return ERELOOKUP here?`). Its `VOP_MKDIR` relooks up and enters the name
+    in the upper directory, so the offset UFS kept from the `DELETE` lookup no longer points at
+    the entry `ufs_rmdir` removes; soft updates catch the mismatch, without them the wrong entry
+    would go. FreeBSD main has the same code (2026-12-18).
+  - `rm -r` does not trigger it: its walk looks the directory up first, which makes the shadow
+    outside a `DELETE` lookup.
+- Shadow directories get the mode of `copymode=traditional` (0777 less the umask), not the lower
+  directory's; copy-back sets a client directory's mode from its upper directory (`replay.rs`).
 - `rmdir(2)` through the union reads the lower directory to check that each entry has a whiteout
   (`unionfs_check_rmdir`); a rename does not read it. Through acola's FUSE mount that read is an
   OPENDIR the agent serves. [?] task 1.4 checks it end to end.

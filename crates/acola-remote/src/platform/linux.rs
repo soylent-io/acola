@@ -23,6 +23,10 @@ pub fn owner() -> (u32, u32) {
 /// V8).
 pub const PRIVATE_MOUNTS: bool = true;
 
+/// overlayfs refuses to rename a directory of the lower layer (EXDEV), so a whiteout over a
+/// client directory is always a removal (freebsd-overlay G5).
+pub const RENAME_LOSES_DIRS: bool = false;
+
 pub mod samepath;
 
 /// The namespace script: the prototype's, with acola's mount in place of sshfs.

@@ -451,9 +451,18 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
             })?
     };
 
-    // What an earlier session left is settled before either mode mounts (V6, V7, V12).
+    // What an earlier session left is settled before either mode mounts (V6, V7, V12), with no
+    // union a killed agent left over the upper directory (freebsd-overlay G4). Held
+    // exclusively, the tree has no other session's mounts.
+    if settle {
+        platform::clear_mounts(&work)?;
+    }
     let disk = RealDisk;
+    let opened = |rel: &[u8]| fs.opened_dir(rel);
     let mut host = Host::new(&disk, paths.clone(), keep);
+    if platform::RENAME_LOSES_DIRS {
+        host.guard_dirs(&opened);
+    }
     let stopped = || h.stopped();
     let replay = || Replay::new(&fs, &stopped);
     // A client before the mode names no outputs: its session leaves the host state alone, and

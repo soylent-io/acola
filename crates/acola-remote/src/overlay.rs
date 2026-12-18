@@ -135,7 +135,7 @@ pub enum Kind {
     File,
     Dir,
     Symlink,
-    /// A character device 0/0: a deletion (V3).
+    /// A deletion (V3): a character device 0/0 on overlayfs, a `DT_WHT` entry on unionfs.
     Whiteout,
     /// Anything else (a FIFO, a socket, a device): it cannot come back.
     Other,
@@ -153,7 +153,7 @@ pub struct Meta {
     /// Device and inode, for hard links.
     pub id: (u64, u64),
     pub nlink: u64,
-    /// A directory with `user.overlay.opaque`.
+    /// A directory with `user.overlay.opaque` (overlayfs) or `UF_OPAQUE` (unionfs).
     pub opaque: bool,
 }
 
@@ -233,6 +233,10 @@ pub trait Disk {
     fn list(&self, dir: &Path) -> io::Result<Vec<Vec<u8>>>;
     fn meta(&self, p: &Path) -> io::Result<Option<Meta>>;
     fn set_opaque(&self, dir: &Path, on: bool) -> io::Result<()>;
+    /// Removes every whiteout below `dir`. unionfs leaves one for each removal, also in an
+    /// opaque directory, where it hides nothing; overlayfs leaves none there, so on Linux this
+    /// does nothing (change freebsd-overlay G3).
+    fn clear_whiteouts(&self, dir: &Path) -> io::Result<()>;
     /// Makes every change below `p` so far durable (`syncfs`).
     fn sync(&self, p: &Path) -> io::Result<()>;
 }
@@ -251,6 +255,13 @@ pub trait Client {
     /// Makes `rel` a directory with `mode`; with `only`, removes the local entries below it
     /// that `only` does not name (an opaque directory, V3).
     fn dir(&mut self, rel: &[u8], mode: u32, only: Option<&[Vec<u8>]>) -> io::Result<()>;
+}
+
+/// Whether the client has a directory at `rel`.
+fn client_dir(client: &mut dyn Client, rel: &[u8]) -> io::Result<bool> {
+    Ok(client
+        .stat(rel)?
+        .is_some_and(|s| s.kind == acola_proto::Kind::Dir))
 }
 
 /// An upper entry outside host outputs: a result not yet back on the client.
@@ -374,7 +385,13 @@ impl Report {
                 show(rel)
             )
         });
-        conflicts.chain(failed).chain(unsupported).collect()
+        let dirs_kept = self.dirs_kept.iter().map(|rel| {
+            format!(
+                "acola: {}: the build renamed or removed this directory without listing it; unionfs cannot rename a directory, so it stays here",
+                show(rel)
+            )
+        });
+        (conflicts.chain(failed).chain(unsupported).chain(dirs_kept)).collect()
     }
 }
 
@@ -395,7 +412,7 @@ impl Started {
             out.push("acola: host outputs written by that build may be empty or torn".into());
         }
         let r = &self.reconciled;
-        if r.sent + r.dropped + r.conflicts.len() > 0 {
+        if r.sent + r.dropped + r.conflicts.len() + r.dirs_kept.len() > 0 {
             out.push(format!(
                 "acola: results of an interrupted build: {} copied back, {} already here",
                 r.sent, r.dropped
@@ -416,12 +433,13 @@ impl Started {
 pub fn stats(mounted: bool, st: &Started, back: Option<&Report>) -> [(&'static str, u64); 7] {
     let r = &st.reconciled;
     let n = |v: usize| v as u64;
+    let conflicts = |r: &Report| r.conflicts.len() + r.dirs_kept.len();
     [
         ("overlay", mounted as u64),
         ("overlay_sent", n(back.map_or(0, |b| b.sent))),
         (
             "overlay_conflicts",
-            n(r.conflicts.len() + back.map_or(0, |b| b.conflicts.len())),
+            n(conflicts(r) + back.map_or(0, conflicts)),
         ),
         ("overlay_reconciled", n(r.sent + r.dropped)),
         ("overlay_lost", n(st.lost.len())),
@@ -443,6 +461,9 @@ pub struct Report {
     pub failed: Vec<(Vec<u8>, String)>,
     /// Entries that cannot come back (FIFOs, sockets, devices).
     pub unsupported: Vec<Vec<u8>>,
+    /// Client directories the build renamed or removed without listing them, where a rename
+    /// loses a directory's content (unionfs): they stayed (change freebsd-overlay G5).
+    pub dirs_kept: Vec<Vec<u8>>,
 }
 
 /// How the session started (V6, V7).
@@ -458,6 +479,9 @@ pub struct Started {
     pub kept_dropped: Vec<Vec<u8>>,
 }
 
+/// Whether the kernel listed the client's directory at a path in this session.
+pub type Listed<'a> = &'a dyn Fn(&[u8]) -> bool;
+
 /// The mode's host state for one session.
 pub struct Host<'a, D: Disk> {
     disk: &'a D,
@@ -467,6 +491,9 @@ pub struct Host<'a, D: Disk> {
     marker: Option<PathBuf>,
     /// Entries this session sent, as they were then: not sent again unchanged.
     sent: HashMap<Vec<u8>, Meta>,
+    /// Where a rename loses a directory's content (unionfs): whether the kernel listed a
+    /// directory in this session. None where every removal of a directory is one (overlayfs).
+    listed: Option<Listed<'a>>,
 }
 
 impl<'a, D: Disk> Host<'a, D> {
@@ -477,7 +504,29 @@ impl<'a, D: Disk> Host<'a, D> {
             keep,
             marker: None,
             sent: HashMap::new(),
+            listed: None,
         }
+    }
+
+    /// A whiteout or an opaque directory over a client directory comes back only where
+    /// `listed` says the build listed it, as every removal through unionfs does; a rename
+    /// does not (change freebsd-overlay G5).
+    pub fn guard_dirs(&mut self, listed: Listed<'a>) {
+        self.listed = Some(listed);
+    }
+
+    /// Whether `rel`, a client directory, may lose entries to the build: always on overlayfs,
+    /// only where the build listed it on unionfs.
+    fn dir_settles(&self, rel: &[u8]) -> bool {
+        self.listed.is_none_or(|listed| listed(rel))
+    }
+
+    /// G3: whiteouts in directory host outputs hide nothing.
+    fn clear_kept_whiteouts(&self) -> io::Result<()> {
+        for dir in self.keep.dirs() {
+            self.disk.clear_whiteouts(&self.paths.in_upper(dir))?;
+        }
+        Ok(())
     }
 
     /// Before the build mounts, in either mode: what an earlier session left is settled (a
@@ -503,6 +552,7 @@ impl<'a, D: Disk> Host<'a, D> {
         }
         let mut out = Started::default();
         if !stale.is_empty() {
+            self.clear_kept_whiteouts()?;
             let journal = Journal::parse(&d.read(&self.paths.journal())?.unwrap_or_default());
             let pending = self.scan()?;
             if stale.iter().any(|(_, same_boot)| !same_boot) {
@@ -583,6 +633,7 @@ impl<'a, D: Disk> Host<'a, D> {
     }
 
     fn note_pending(&mut self, bases: &dyn Fn(&[u8]) -> Base) -> io::Result<Vec<Pending>> {
+        self.clear_kept_whiteouts()?;
         let pending = self.scan()?;
         let records: Vec<u8> = pending
             .iter()
@@ -659,10 +710,18 @@ impl<'a, D: Disk> Host<'a, D> {
             }
             let res = match p.meta.kind {
                 Kind::Dir => {
-                    let only = (live && p.meta.opaque)
+                    let mut only = (live && p.meta.opaque)
                         .then(|| d.list(&upper))
                         .transpose()?;
+                    if only.is_some() && !self.dir_settles(&p.rel) && client_dir(client, &p.rel)? {
+                        r.dirs_kept.push(p.rel.clone());
+                        only = None;
+                    }
                     client.dir(&p.rel, p.meta.mode, only.as_deref())
+                }
+                Kind::Whiteout if !self.dir_settles(&p.rel) && client_dir(client, &p.rel)? => {
+                    r.dirs_kept.push(p.rel.clone());
+                    d.remove(&upper)
                 }
                 Kind::Other => {
                     r.unsupported.push(p.rel.clone());
@@ -888,17 +947,20 @@ fn not_found_ok<T: Default>(r: io::Result<T>) -> io::Result<T> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn c_path(p: &Path) -> io::Result<std::ffi::CString> {
     std::ffi::CString::new(p.as_os_str().as_bytes())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
 }
 
+#[cfg(target_os = "linux")]
 const OPAQUE: &std::ffi::CStr = c"user.overlay.opaque";
 
-fn is_opaque(p: &Path) -> bool {
+/// Whether the directory `p`, with `m` its metadata, is opaque.
+fn is_opaque(p: &Path, m: &std::fs::Metadata) -> bool {
     #[cfg(target_os = "linux")]
     {
+        let _ = m;
         let Ok(c) = c_path(p) else { return false };
         let mut v = [0u8; 4];
         // SAFETY: valid C strings and a buffer of the length given.
@@ -906,10 +968,113 @@ fn is_opaque(p: &Path) -> bool {
             unsafe { libc::lgetxattr(c.as_ptr(), OPAQUE.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
         n == 1 && v[0] == b'y'
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "freebsd")]
     {
-        let _ = (p, OPAQUE);
+        use std::os::freebsd::fs::MetadataExt;
+        let _ = p;
+        m.st_flags() & unionfs::OPAQUE != 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        let _ = (p, m);
         false
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+mod unionfs {
+    //! A unionfs upper layer (change freebsd-overlay G2): whiteouts are `DT_WHT` entries that
+    //! only `getdirentries(2)` shows and only `undelete(2)` removes; opacity is `UF_OPAQUE`.
+
+    use std::ffi::OsStr;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    pub const OPAQUE: u32 = libc::UF_OPAQUE as u32;
+    const DT_WHT: u8 = 14;
+
+    unsafe extern "C" {
+        fn getdirentries(
+            fd: libc::c_int,
+            buf: *mut libc::c_char,
+            nbytes: libc::size_t,
+            basep: *mut libc::off_t,
+        ) -> libc::ssize_t;
+        fn undelete(path: *const libc::c_char) -> libc::c_int;
+    }
+
+    /// The entries of `dir` with their `d_type`, whiteouts included; not `.` and `..`.
+    pub fn entries(dir: &Path) -> io::Result<Vec<(Vec<u8>, u8)>> {
+        let f = std::fs::File::open(dir)?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut base: libc::off_t = 0;
+        let mut out = Vec::new();
+        loop {
+            // SAFETY: a buffer of the length given.
+            let n = unsafe {
+                getdirentries(f.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), &mut base)
+            };
+            match n {
+                0 => return Ok(out),
+                n if n < 0 => return Err(io::Error::last_os_error()),
+                n => parse(&buf[..n as usize], &mut out),
+            }
+        }
+    }
+
+    /// `struct dirent` records as `getdirentries` packs them.
+    pub fn parse(buf: &[u8], out: &mut Vec<(Vec<u8>, u8)>) {
+        let reclen_at = std::mem::offset_of!(libc::dirent, d_reclen);
+        let type_at = std::mem::offset_of!(libc::dirent, d_type);
+        let name_at = std::mem::offset_of!(libc::dirent, d_name);
+        let mut at = 0;
+        while let Some(rec) = buf.get(at..).filter(|r| r.len() > name_at) {
+            let len = u16::from_ne_bytes([rec[reclen_at], rec[reclen_at + 1]]) as usize;
+            let Some(name) = rec.get(name_at..len) else {
+                break;
+            };
+            let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+            if name != b"." && name != b".." {
+                out.push((name.to_vec(), rec[type_at]));
+            }
+            at += len;
+        }
+    }
+
+    /// Whether `p` is a whiteout: `lstat` finds none, its directory lists one.
+    pub fn is_whiteout(p: &Path) -> io::Result<bool> {
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else {
+            return Ok(false);
+        };
+        let name = name.as_bytes();
+        Ok(super::not_found_ok(entries(dir))?
+            .iter()
+            .any(|(n, t)| n == name && *t == DT_WHT))
+    }
+
+    /// Removes the whiteout `p`.
+    pub fn remove(p: &Path) -> io::Result<()> {
+        let c = super::c_path(p)?;
+        // SAFETY: a valid C string.
+        if unsafe { undelete(c.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Removes every whiteout below `dir`.
+    pub fn clear(dir: &Path) -> io::Result<()> {
+        for (name, t) in entries(dir)? {
+            let p = dir.join(OsStr::from_bytes(&name));
+            match t {
+                DT_WHT => remove(&p)?,
+                libc::DT_DIR => clear(&p)?,
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -953,6 +1118,8 @@ impl Disk for RealDisk {
         let r = match std::fs::symlink_metadata(p) {
             Ok(m) if m.is_dir() => std::fs::remove_dir(p),
             Ok(_) => std::fs::remove_file(p),
+            #[cfg(target_os = "freebsd")]
+            Err(e) if e.kind() == io::ErrorKind::NotFound => unionfs::remove(p),
             Err(e) => Err(e),
         };
         not_found_ok(r)
@@ -977,29 +1144,46 @@ impl Disk for RealDisk {
     fn remove_all(&self, p: &Path) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let Some(m) = not_found_ok(std::fs::symlink_metadata(p).map(Some))? else {
-            return Ok(());
+            // A whiteout on unionfs.
+            return self.remove(p);
         };
         if !m.is_dir() {
             return std::fs::remove_file(p);
         }
         // The overlay leaves `work/work` with mode 000.
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
-        for e in std::fs::read_dir(p)? {
-            self.remove_all(&e?.path())?;
+        for name in self.list(p)? {
+            self.remove_all(&p.join(OsStr::from_bytes(&name)))?;
         }
         std::fs::remove_dir(p)
     }
 
     fn list(&self, dir: &Path) -> io::Result<Vec<Vec<u8>>> {
-        not_found_ok(std::fs::read_dir(dir).and_then(|r| {
+        #[cfg(target_os = "freebsd")]
+        let names = unionfs::entries(dir).map(|v| v.into_iter().map(|(n, _)| n).collect());
+        #[cfg(not(target_os = "freebsd"))]
+        let names = std::fs::read_dir(dir).and_then(|r| {
             r.map(|e| e.map(|e| e.file_name().as_bytes().to_vec()))
                 .collect()
-        }))
+        });
+        not_found_ok(names)
     }
 
     fn meta(&self, p: &Path) -> io::Result<Option<Meta>> {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let Some(m) = not_found_ok(std::fs::symlink_metadata(p).map(Some))? else {
+            #[cfg(target_os = "freebsd")]
+            if unionfs::is_whiteout(p)? {
+                return Ok(Some(Meta {
+                    kind: Kind::Whiteout,
+                    mode: 0,
+                    size: 0,
+                    mtime: 0,
+                    id: (0, 0),
+                    nlink: 1,
+                    opaque: false,
+                }));
+            }
             return Ok(None);
         };
         let t = m.file_type();
@@ -1021,7 +1205,7 @@ impl Disk for RealDisk {
             mtime: m.mtime() * 1_000_000_000 + m.mtime_nsec(),
             id: (m.dev(), m.ino()),
             nlink: m.nlink(),
-            opaque: kind == Kind::Dir && is_opaque(p),
+            opaque: kind == Kind::Dir && is_opaque(p, &m),
         }))
     }
 
@@ -1045,9 +1229,35 @@ impl Disk for RealDisk {
             }
             Ok(())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "freebsd")]
+        {
+            use std::os::freebsd::fs::MetadataExt;
+            let flags = std::fs::symlink_metadata(dir)?.st_flags();
+            let flags = if on {
+                flags | unionfs::OPAQUE
+            } else {
+                flags & !unionfs::OPAQUE
+            };
+            let c = c_path(dir)?;
+            // SAFETY: a valid C string.
+            if unsafe { libc::lchflags(c.as_ptr(), flags.into()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         {
             let _ = (dir, on);
+            Ok(())
+        }
+    }
+
+    fn clear_whiteouts(&self, dir: &Path) -> io::Result<()> {
+        #[cfg(target_os = "freebsd")]
+        return not_found_ok(unionfs::clear(dir));
+        #[cfg(not(target_os = "freebsd"))]
+        {
+            let _ = dir;
             Ok(())
         }
     }
