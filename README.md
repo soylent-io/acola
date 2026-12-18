@@ -18,8 +18,8 @@ Download a release, or install with cargo; then put the agent on each build host
 
 - macOS: `acola_<version>_macos_<arch>.zip`; Linux: `acola_<version>_linux_<arch>.tar.gz`. Unpack
   it and put `acola` on your PATH, keeping the `acola-linux-*` agents beside it.
-- Linux packages: `sudo apt install ./acola_<version>_linux_<arch>.deb`, or
-  `sudo dnf install ./acola_<version>_linux_<arch>.rpm`.
+- Linux packages: `sudo apt install ./acola_<version>_linux_<arch>.deb` (Ubuntu 22.04+,
+  Debian 12+), or `sudo dnf install ./acola_<version>_linux_<arch>.rpm` (Fedora 40+).
 - `SHA256SUMS` lists every file's checksum: `sha256sum -c --ignore-missing SHA256SUMS`
   (`shasum -a 256` on macOS).
 

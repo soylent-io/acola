@@ -1,21 +1,30 @@
 #!/bin/sh
-# Build acola through acola on a Linux build host: build.sh HOST [linux|macos ...]
-# Linux builds natively there; macOS is cross-built with cargo-zigbuild. Each target gets its own
-# output directory: dist/linux-x86_64/acola, dist/macos-x86_64/acola, dist/macos-aarch64/acola.
-# Cargo's target directory stays on the host, one per local checkout (~/acola/target/<checkout>),
-# so only the binaries come back and worktrees never share build state. The host needs rustup
-# with the darwin targets, zig and cargo-zigbuild, set up by ~/.acola/env/profile.
+# Build acola through acola on a Linux build host: build.sh HOST [TARGET ...]
+# TARGET is linux-x86_64 or linux-aarch64 (static musl, as released; linux = linux-x86_64),
+# macos-x86_64 or macos-aarch64, or packages: both Linux binaries, then scripts/package.sh's
+# .tar.gz, .deb and .rpm for each in dist/release. All are cross-built with cargo-zigbuild into
+# dist/<target>/acola. Cargo's target directory stays on the host, one per local checkout
+# (~/acola/target/<checkout>), so only the results come back and worktrees never share build
+# state. The host needs rustup with the musl and darwin targets, zig, cargo-zigbuild, cargo-deb
+# and cargo-generate-rpm, set up by ~/.acola/env/profile.
 set -eu
-[ $# -ge 1 ] || { echo "usage: build.sh HOST [linux|macos-x86_64|macos-aarch64 ...]" >&2; exit 64; }
+[ $# -ge 1 ] || { echo "usage: build.sh HOST [linux-x86_64|linux-aarch64|macos-x86_64|macos-aarch64|packages ...]" >&2; exit 64; }
 host=$1; shift
 [ $# -gt 0 ] || set -- linux macos-x86_64
-cmds=
+cmds='' built=''
+build() {
+  case " $built " in *" $1 "*) return ;; esac
+  built="$built $1"
+  cmds="$cmds cargo zigbuild --release --locked -p acola --target $2 && mkdir -p dist/$1 && cp \$T/$2/release/acola dist/$1/acola &&"
+}
 for t in "$@"; do
   case $t in
-    linux) cmds="$cmds cargo build --release --locked -p acola && mkdir -p dist/linux-x86_64 && cp \$T/release/acola dist/linux-x86_64/acola &&" ;;
-    macos-x86_64|macos-aarch64)
-      triple=${t#macos-}-apple-darwin
-      cmds="$cmds cargo zigbuild --release --locked -p acola --target $triple && mkdir -p dist/$t && cp \$T/$triple/release/acola dist/$t/acola &&" ;;
+    linux) build linux-x86_64 x86_64-unknown-linux-musl ;;
+    linux-x86_64|linux-aarch64) build "$t" "${t#linux-}-unknown-linux-musl" ;;
+    macos-x86_64|macos-aarch64) build "$t" "${t#macos-}-apple-darwin" ;;
+    packages)
+      for a in x86_64 aarch64; do build "linux-$a" "$a-unknown-linux-musl"; done
+      cmds="$cmds scripts/package.sh linux-x86_64 && scripts/package.sh linux-aarch64 &&" ;;
     *) echo "build.sh: unknown target $t" >&2; exit 64 ;;
   esac
 done

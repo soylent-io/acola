@@ -17,9 +17,10 @@ below are relative to the repository root.
 ## Install
 
 Releases are on [GitHub](https://github.com/soylent-io/acola/releases): static Linux binaries
-for x86_64 and arm64 (aarch64) as .deb, .rpm and .tar.gz, and macOS .zip files. The .tar.gz and
-.zip archives carry the Linux agents as `acola-linux-x86_64` and `acola-linux-aarch64` beside
-`acola`, so `acola --install buildhost` works as it is for either kind of host.
+for x86_64 and arm64 (aarch64) as .deb (Ubuntu 22.04+, Debian 12+), .rpm (Fedora 40+) and
+.tar.gz, and macOS .zip files. The .tar.gz and .zip archives carry the Linux agents as
+`acola-linux-x86_64` and `acola-linux-aarch64` beside `acola`, so `acola --install buildhost`
+works as it is for either kind of host.
 
 From crates.io, with a C compiler on this machine (for aws-lc-rs; on macOS the Xcode command line
 tools):
@@ -39,13 +40,18 @@ takes the host from `--host HOST` before the cargo arguments, else `host = "…"
 
 To build from source:
 
-acola builds itself: with an `acola` client on PATH and a Linux build host with rustup and the darwin targets, zig and
-cargo-zigbuild in `~/.acola/env/bin` (sourced from `~/.acola/env/profile`), both binaries are built on that host, the macOS one cross-built:
+acola builds itself: with an `acola` client on PATH and a Linux build host with rustup and the
+musl and darwin targets, zig and cargo-zigbuild in `~/.acola/env/bin` (sourced from
+`~/.acola/env/profile`), the binaries are cross-built on that host, the Linux ones static musl as
+released:
 
 ```sh
 scripts/build.sh buildhost       # dist/linux-x86_64/acola, dist/macos-x86_64/acola
-scripts/build.sh buildhost macos-aarch64
+scripts/build.sh buildhost linux-aarch64 macos-aarch64
+scripts/build.sh buildhost packages   # dist/release: .tar.gz, .deb, .rpm for x86_64 and aarch64
 ```
+
+`packages` also needs cargo-deb and cargo-generate-rpm on the host.
 
 Without a client yet, bootstrap with a local `cargo build --release` and the agent built in a
 container (Docker or a compatible engine), a static musl binary:

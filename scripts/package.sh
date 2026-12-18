@@ -3,8 +3,8 @@
 # TARGET is linux-x86_64, linux-aarch64, macos-x86_64 or macos-aarch64. Every archive carries the
 # Linux agents for the other architectures as acola-linux-<arch> beside acola, so
 # `acola --install` finds the one a host needs; Linux binaries come from scripts/build-linux.sh in
-# dist/linux-<arch>/acola. linux-*: .tar.gz, plus .deb and .rpm for the machine's own
-# architecture. macos-*: .zip. Writes OUT/acola_<version>_<os>_<arch>.<ext> (default OUT:
+# dist/linux-<arch>/acola. linux-*: .tar.gz, .deb and .rpm (cargo-deb, cargo-generate-rpm; any
+# Linux machine). macos-*: .zip. Writes OUT/acola_<version>_<os>_<arch>.<ext> (default OUT:
 # dist/release).
 set -eu
 cd "$(dirname "$0")/.."
@@ -31,11 +31,10 @@ chmod 755 "$stage"/acola*
 case $os in
   linux)
     tar -C dist/stage -czf "$out/$name.tar.gz" "$name"
-    # The packages hold dist/pkg/acola (Cargo.toml's metadata) for the machine's architecture.
-    [ "$arch" = "$(uname -m)" ] || { echo "package.sh: .deb and .rpm for $arch need a $arch machine" >&2; exit 1; }
+    # The packages hold dist/pkg/acola (Cargo.toml's metadata); --target names their architecture.
     mkdir -p dist/pkg && cp "dist/$target/acola" dist/pkg/acola
-    cargo deb -p acola --no-build --no-strip --deb-version "$pkg_version" -o "$out/$name.deb"
-    cargo generate-rpm -p crates/acola -s "version = \"$pkg_version\"" -o "$out/$name.rpm"
+    cargo deb -p acola --no-build --no-strip --target "$arch-unknown-linux-musl" --deb-version "$pkg_version" -o "$out/$name.deb"
+    cargo generate-rpm -p crates/acola --target "$arch-unknown-linux-musl" -s "version = \"$pkg_version\"" -o "$out/$name.rpm"
     ;;
   macos) (cd dist/stage && rm -f "$out/$name.zip" && zip -qr "$out/$name.zip" "$name") ;;
 esac
