@@ -54,11 +54,11 @@
 
 - `platform/mod.rs` keeps what both systems share: `Launch`, the profile, `send_fds`/`recv_fds`,
   `exec_build`, the umask, `free_space`, `mounted_mode`, `KILL_AFTER`, and a new
-  `end_build(child, work)` the agent calls once the build has ended (H4). `linux.rs` keeps
+  `end_build(script, work)` the agent calls once the build has ended, or the session failed (H4). `linux.rs` keeps
   `unshare`, the mount helper and `/proc`; `freebsd.rs` is new. The agent calls only the layer.
 - Also in the layer: `OWNER`, the owner the FUSE file system reports (uid 0 in Linux's user
   namespace, the agent's own uid and gid on FreeBSD), `boot_id` (Linux `/proc`, FreeBSD
-  `kern.boottime`), and `PRIVATE_MOUNTS` (H5).
+  `kern.boot_id`, random per boot; not `kern.boottime`, which a clock step moves), and `PRIVATE_MOUNTS` (H5).
 - Alternative: a trait with an implementation per system. Rejected: one system per binary, so
   `cfg` modules with one set of free functions are simpler and cost nothing at run time.
 
@@ -98,10 +98,12 @@
 ### H4. Mounts are global: unmount and clear
 
 - Without a mount namespace the mounts outlive the build. `end_build` and the start of `launch`
-  unmount every mount at or below the tree's `src`, deepest first (from `getmntinfo`): the
+  unmount every mount at or below the tree's `src` (symlinks resolved, as the kernel records
+  mounts), deepest first (from `getmntinfo`): the
   output directories' nullfs mounts, then the FUSE mount; `MNT_FORCE` where a plain unmount
   fails. At the end the FUSE session ends with the unmount (the kernel's DESTROY), so the agent's
   FUSE thread can be joined; on Linux the namespace's end does the same.
+- `acola --forget` and the expiry of old trees clear them too, once they hold the tree's lock.
 - At the start, a mount left by an agent that died is dead (its descriptor closed), so its unmount
   does not wait for INIT (H2's `fu_ini` wait needs a live, silent daemon, which an agent never
   is past its start) [v] 2026-12-18, task 3.3: after the agent's SIGKILL the next build cleared
@@ -145,6 +147,9 @@
   the host's disk and mounted over the tree's directory, with `mount -t nullfs` from the script.
   A user mount needs the mount point owned by the user, so the FUSE file system reports the
   agent's uid and gid (H1's `OWNER`).
+- An output directory a symlink leads out of the tree is not mounted (stderr says so): the kernel
+  would record the mount at the link's target, outside `src`, where H4's unmount never looks. H4
+  compares against `src` with symlinks resolved, as mounts are recorded.
 - Alternative (D23 before this change): serve output directories from the host's disk inside
   acola's file system. Rejected for now: every write to them would cross FUSE, which is what
   output directories avoid; nullfs gives the kernel's speed, and the measured user mount works.

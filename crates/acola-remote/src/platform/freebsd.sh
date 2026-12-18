@@ -22,13 +22,18 @@ printf 'plain\n' >&3
 exec 3>&-
 
 # The tree's output directories (.acola), kept on this host's disk in the upper directory, as
-# on Linux (overlay-mode V12), by nullfs (H8). The agent unmounts them when the build ends.
+# on Linux (overlay-mode V12), by nullfs (H8). The agent unmounts them when the build ends; one
+# that a symlink leads out of the tree stays the client's, as a mount there would outlive it.
 if [ -f "$src/.acola" ]; then
 	"$agent" agent --output-dirs "$src" >"$run/output-dirs"
+	real_src=$(realpath "$src")
 	while IFS= read -r p; do
 		mkdir -p "$work/upper/$p"
 		[ -d "$src/$p" ] || mkdir -p "$src/$p"
-		mount -t nullfs "$work/upper/$p" "$src/$p"
+		case $(realpath "$src/$p") in
+		"$real_src"/*) mount -t nullfs "$work/upper/$p" "$src/$p" ;;
+		*) echo "acola: output directory $p leads out of the tree; it is not kept on this host" >&2 ;;
+		esac
 	done <"$run/output-dirs"
 fi
 

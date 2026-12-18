@@ -60,7 +60,8 @@ jobs:
         with:
           tool: cargo-zigbuild@0.24.1
       - run: |
-          pip install ziglang==0.17.1
+          # The runner's system Python is externally managed (PEP 668).
+          pip install --break-system-packages ziglang==0.17.1
           rustup target add x86_64-unknown-freebsd
           cargo zigbuild --release --locked -p acola --target x86_64-unknown-freebsd
           mkdir -p dist/freebsd-x86_64

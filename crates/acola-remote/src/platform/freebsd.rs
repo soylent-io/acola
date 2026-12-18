@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use super::{Build, Launch, RUN_DIR, SRC_DIR, as_fd3, c, cvt, mode_pair, script_args};
@@ -27,22 +27,33 @@ pub fn owner() -> (u32, u32) {
     unsafe { (libc::geteuid(), libc::getegid()) }
 }
 
-/// This boot's id: the boot time, which changes at every boot.
+/// This boot's id: `kern.boot_id`, random at every boot; not the boot time, which a clock step
+/// moves.
 pub fn boot_id() -> io::Result<String> {
-    // SAFETY: zeroed plain data.
-    let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
-    let mut len = size_of::<libc::timeval>();
+    let mut id = [0u8; 16];
+    let mut len = id.len();
     // SAFETY: a valid name, and a buffer of the length given.
     cvt(unsafe {
         libc::sysctlbyname(
-            c"kern.boottime".as_ptr(),
-            (&raw mut tv).cast(),
+            c"kern.boot_id".as_ptr(),
+            id.as_mut_ptr().cast(),
             &mut len,
             std::ptr::null(),
             0,
         )
     })?;
-    Ok(format!("{}.{:06}", tv.tv_sec, tv.tv_usec))
+    Ok(acola_proto::hex(&id[..len.min(id.len())]))
+}
+
+/// The tree's `src` as the kernel names its mounts: with symlinks resolved, as where `/home`
+/// links to `/usr/home`.
+fn tree_src(work: &Path) -> io::Result<PathBuf> {
+    Ok(fs::canonicalize(work)?.join(SRC_DIR))
+}
+
+/// Removes the mounts a killed agent left in the tree `work`; the caller holds its lock.
+pub fn clear_mounts(work: &Path) -> io::Result<()> {
+    unmount_below(&tree_src(work)?)
 }
 
 /// `nmount(2)` with `opts`, name and value pairs; the error names the target and the kernel's
@@ -139,7 +150,7 @@ pub fn launch(l: &Launch) -> io::Result<Build> {
         fs::create_dir_all(l.work.join(d))?;
     }
     become_reaper()?;
-    let src = l.work.join(SRC_DIR);
+    let src = tree_src(&l.work)?;
     unmount_below(&src)?;
     let fuse = mount_fuse(&src)
         .map_err(|e| io::Error::new(e.kind(), format!("mounting the tree: {e}")))?;
@@ -311,12 +322,12 @@ pub fn kill_build(child: &mut Child) {
     let _ = child.kill();
 }
 
-/// After the build's script has exited: what the build left running is killed, as Linux's
+/// After the build's script has exited, or the session failed: what the build left running is killed, as Linux's
 /// `--kill-child` does, and the tree's mounts go, which ends the FUSE session (H3, H4).
-pub fn end_build(child: &mut Child, work: &Path) {
-    kill_subtree(child.id());
-    reap_subtree(child.id());
-    if let Err(e) = unmount_below(&work.join(SRC_DIR)) {
+pub fn end_build(script: u32, work: &Path) {
+    kill_subtree(script);
+    reap_subtree(script);
+    if let Err(e) = clear_mounts(work) {
         eprintln!("acola-agent: {e}");
     }
 }

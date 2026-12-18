@@ -194,6 +194,8 @@ fn remove_tree(dir: &Path, still: impl FnOnce() -> bool) -> io::Result<bool> {
         return Ok(false);
     }
     crate::samepath::release(dir);
+    // A mount a killed agent left would make the tree busy (freebsd-host H4).
+    let _ = crate::platform::clear_mounts(dir);
     if remove_below(dir, dev, Some(&lock_path))? {
         return Err(busy("a mount is inside"));
     }

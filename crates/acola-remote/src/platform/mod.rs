@@ -45,6 +45,12 @@ pub const SRC_DIR: &str = "src";
 /// The namespace's own files, below the tree's host directory.
 pub const RUN_DIR: &str = "run";
 
+/// Removes the mounts a killed agent left in the tree `work`: none where mounts are private.
+#[cfg(not(target_os = "freebsd"))]
+pub fn clear_mounts(_work: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 pub(crate) fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
     if r < 0 {
         Err(io::Error::last_os_error())

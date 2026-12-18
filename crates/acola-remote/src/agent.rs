@@ -486,6 +486,12 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         same_path: samepath::Request::new(run.same_path, run.same_path_explicit),
     };
     let mut build = platform::launch(&launch)?;
+    // What the build left ends, and where mounts outlive it they go, which ends the FUSE session;
+    // also when the session fails from here on.
+    let end = EndBuild {
+        script: build.child.id(),
+        work: &launch.work,
+    };
     let fuse_fs = crate::fuse::Fuse::new(fs.clone());
     let fuse_skipped = fuse_fs.skipped.clone();
     let fuse_meter = fuse_fs.meter.clone();
@@ -616,8 +622,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(10));
     };
-    // What the build left ends, and where mounts outlive it they go, which ends the FUSE session.
-    platform::end_build(&mut build.child, &launch.work);
+    drop(end);
     let _ = out.join();
     let _ = err.join();
     if let Some((f, fd)) = fuse {
@@ -835,6 +840,18 @@ fn pump(
 }
 
 /// `acola-agent forget ID`: removes a tree's host state (D24).
+/// Runs [`platform::end_build`] when dropped.
+struct EndBuild<'a> {
+    script: u32,
+    work: &'a Path,
+}
+
+impl Drop for EndBuild<'_> {
+    fn drop(&mut self) {
+        platform::end_build(self.script, self.work);
+    }
+}
+
 pub fn forget(home: &Path, id: &str) -> io::Result<bool> {
     workdir::forget(&workdir::work_root(home), &tree_id(id)?)
 }

@@ -154,7 +154,7 @@ pub fn kill_build(child: &mut Child) {
 }
 
 /// After the build's `unshare` has exited: nothing left, as the namespace ended with it.
-pub fn end_build(_child: &mut Child, _work: &Path) {}
+pub fn end_build(_script: u32, _work: &Path) {}
 
 /// This boot's id, which changes at every boot.
 pub fn boot_id() -> io::Result<String> {

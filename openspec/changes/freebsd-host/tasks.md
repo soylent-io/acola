@@ -17,7 +17,7 @@ host; the smoke suite runs from the client against a FreeBSD build host (amd64, 
 - [x] 2.2 FUSE mount and launch (H2, H3, H5): `nmount` of `fusefs` by the agent, the reaper, PDEATHSIG, the FreeBSD script with output directories by nullfs (H8) and the overlay refusal (H6), `signal_build`, `kill_build`, `end_build`, the exclusive tree lock; verify with acola-remote unit tests on a FreeBSD build host (the subtree filter from fake `pidinfo` entries; a reaper subtree with a `daemon` grandchild killed; mounts below a path ordered deepest first from fake `statfs` entries), and the smoke suite (task 3.1)
 - [x] 2.3 Mount cleanup (H4): unmount below `src` at the end and at the start; verify with an acola-remote unit test on fake mount lists (order, `MNT_FORCE` after a failed plain unmount, nothing outside `src`), and on a FreeBSD build host `mount` showing nothing below `~/.acola/work` after the smoke suite
 - [x] 2.4 same-path (H7): the FreeBSD helper's `off:` outcome and stderr line; verify with an acola-remote unit test of the outcome file and line, explicit and not (native-protocol task 11.5's FreeBSD half)
-- [x] 2.5 Owner and boot id (H1): `OWNER` from `geteuid`/`getegid`, `boot_id` from `kern.boottime`; verify with acola-remote unit tests on a FreeBSD build host (the owner is the test's uid; the boot id is stable across calls and not empty)
+- [x] 2.5 Owner and boot id (H1): `OWNER` from `geteuid`/`getegid`, `boot_id` from `kern.boot_id`; verify with acola-remote unit tests on a FreeBSD build host (the owner is the test's uid; the boot id is stable across calls and not empty)
 
 ## 3. Gates
 
