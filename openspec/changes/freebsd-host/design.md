@@ -58,7 +58,8 @@
   `unshare`, the mount helper and `/proc`; `freebsd.rs` is new. The agent calls only the layer.
 - Also in the layer: `OWNER`, the owner the FUSE file system reports (uid 0 in Linux's user
   namespace, the agent's own uid and gid on FreeBSD), `boot_id` (Linux `/proc`, FreeBSD
-  `kern.boot_id`, random per boot; not `kern.boottime`, which a clock step moves), and `PRIVATE_MOUNTS` (H5).
+  `kern.boot_id`, random per boot, or `kern.boottime` on a release without it; a clock step
+  moves the boot time), and `PRIVATE_MOUNTS` (H5).
 - Alternative: a trait with an implementation per system. Rejected: one system per binary, so
   `cfg` modules with one set of free functions are simpler and cost nothing at run time.
 
@@ -122,15 +123,30 @@
 
 ### H6. Overlay mode: refused
 
-- FreeBSD's `unionfs` is the nearest kind, but it differs from overlayfs in what the upper layer
-  holds (UFS whiteouts, no opaque xattr, copy-up rules), its user mount needs the same
-  ownership rules as nullfs, and its writes would be visible to every process of the user.
-  overlay-mode's parsing of the upper layer (V3–V7) assumes overlayfs. So a FreeBSD host
-  refuses the mode: the script says on stderr "the overlay mode is off on this host: FreeBSD
-  hosts have no overlay file system acola can use", and the build runs in plain mode, as on a
-  Linux kernel that refuses the mount (overlay-mode V1: `overlay_refused` in `--stats`, PLAIN to
-  the client).
-- Later, if a build needs it: unionfs with its own upper-layer reader, behind the same `Disk`.
+- In this change a FreeBSD host refuses the mode: the script says on stderr "the overlay mode is
+  off on this host: FreeBSD hosts have no overlay file system acola can use", and the build runs
+  in plain mode, as on a Linux kernel that refuses the mount (overlay-mode V1: `overlay_refused`
+  in `--stats`, PLAIN to the client).
+- `unionfs` can carry the mode, so the refusal is temporary (task 4.3). Probed 2026-12-18 on the
+  FreeBSD build host, inside a build: a user mount (`vfs.usermount=1`, `unionfs` loaded by root)
+  of an upper directory on the host's UFS disk over a directory of the FUSE tree works.
+  - Reads come from the FUSE layer below.
+  - Writes copy the file up whole; new files land in the upper directory.
+  - A deleted or renamed lower file leaves a whiteout entry (`DT_WHT`, `ls -W`). A directory made
+    again over a deleted one is marked opaque by the `UF_OPAQUE` flag.
+  - Unmounting leaves the lower layer, the client's tree, as it was.
+- What overlay mode on FreeBSD needs:
+  - an upper-layer reader of its own behind the same `Disk` (V3–V7), with whiteouts as
+    `DT_WHT` entries and opacity as `UF_OPAQUE`. overlayfs uses 0:0 character devices and an
+    xattr.
+  - cleanup that removes whiteouts (`rm -W`, `unlink` with whiteouts), since a plain removal
+    of the upper directory fails on them.
+  - an upper directory on UFS (ZFS has no whiteouts), checked at the start, with the mode
+    refused where it is not.
+  - `unionfs` loaded at boot.
+  - the mount over `src`, global as all mounts here, removed by H4.
+  - a stress run, given `unionfs`'s history: a large build, hard links, mmap, and a FUSE session
+    that dies under the mount.
 
 ### H7. The client's path (same-path): refused
 

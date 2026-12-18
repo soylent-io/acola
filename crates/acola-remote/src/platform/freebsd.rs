@@ -27,22 +27,43 @@ pub fn owner() -> (u32, u32) {
     unsafe { (libc::geteuid(), libc::getegid()) }
 }
 
-/// This boot's id: `kern.boot_id`, random at every boot; not the boot time, which a clock step
-/// moves.
+/// This boot's id: `kern.boot_id`, random at every boot; where a release lacks it, the boot
+/// time, which a clock step moves.
 pub fn boot_id() -> io::Result<String> {
     let mut id = [0u8; 16];
-    let mut len = id.len();
+    match sysctl(c"kern.boot_id", &mut id) {
+        Ok(n) => Ok(acola_proto::hex(&id[..n])),
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+            // SAFETY: zeroed plain data.
+            let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
+            // SAFETY: timeval is plain data, viewed as its bytes.
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (&raw mut tv).cast::<u8>(),
+                    size_of::<libc::timeval>(),
+                )
+            };
+            sysctl(c"kern.boottime", bytes)?;
+            Ok(format!("{}.{:06}", tv.tv_sec, tv.tv_usec))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads the sysctl `name` into `buf`; the length it filled.
+fn sysctl(name: &CStr, buf: &mut [u8]) -> io::Result<usize> {
+    let mut len = buf.len();
     // SAFETY: a valid name, and a buffer of the length given.
     cvt(unsafe {
         libc::sysctlbyname(
-            c"kern.boot_id".as_ptr(),
-            id.as_mut_ptr().cast(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
             &mut len,
             std::ptr::null(),
             0,
         )
     })?;
-    Ok(acola_proto::hex(&id[..len.min(id.len())]))
+    Ok(len.min(buf.len()))
 }
 
 /// The tree's `src` as the kernel names its mounts: with symlinks resolved, as where `/home`

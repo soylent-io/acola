@@ -30,3 +30,4 @@ host; the smoke suite runs from the client against a FreeBSD build host (amd64, 
 
 - [ ] 4.1 A FreeBSD arm64 build host: the agent cross-built for `aarch64-unknown-freebsd`; verify the smoke suite there
 - [ ] 4.2 Native-protocol task 5.9's comparison from a client to a FreeBSD build host over a WAN link, and FreeBSD's `src` buildkernel through acola on it; record in design.md
+- [ ] 4.3 Overlay mode on FreeBSD through `unionfs` (design.md H6): an upper-layer reader for `DT_WHT` whiteouts and `UF_OPAQUE` directories behind `Disk`, whiteout-aware cleanup, the mode refused where the upper directory is not on UFS, `unionfs` loaded at boot; verify with overlay-mode's unit tests on fakes of both layouts, the smoke suite's overlay checks against a FreeBSD build host, and a stress run (a large build, hard links, mmap, the FUSE session ending under the mount)
