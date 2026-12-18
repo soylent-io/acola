@@ -20,7 +20,7 @@ acola-tools.workspace = true
 libc.workspace = true
 aws-lc-rs.workspace = true
 
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies]
 acola-remote.workspace = true
 
 [dev-dependencies]

@@ -915,11 +915,11 @@ fn is_opaque(p: &Path) -> bool {
 
 impl Disk for RealDisk {
     fn boot_id(&self) -> io::Result<String> {
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
         {
             crate::platform::boot_id()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
         Ok("unknown".into())
     }
 

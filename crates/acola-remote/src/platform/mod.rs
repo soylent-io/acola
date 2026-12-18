@@ -1,6 +1,6 @@
 //! Remote platform layer (design.md D23): mounting the tree where only the build sees it, and
-//! ending every process of the build. Linux and FreeBSD (change freebsd-host); macOS later
-//! (task 11.3).
+//! ending every process of the build. Linux, FreeBSD (change freebsd-host) and macOS (change
+//! macos-host).
 
 #[cfg(target_os = "freebsd")]
 mod freebsd;
@@ -10,6 +10,10 @@ pub use freebsd::*;
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::*;
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, BufRead};

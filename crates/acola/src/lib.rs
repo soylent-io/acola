@@ -135,10 +135,10 @@ fn agent_output_dirs(src: &Path) -> Result<(), Box<dyn std::error::Error>> {
 /// `acola-agent --same-path WORK SRC REQUEST`, in the build's namespaces: gives the build the
 /// client's path where it can, and prints the directory the build runs below.
 fn agent_same_path(work: &Path, src: &Path, req: &str) -> Result<(), Box<dyn std::error::Error>> {
-    // The agent runs on Linux and FreeBSD only: elsewhere the build stays at `src`.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    // The agent runs on Linux, FreeBSD and macOS only: elsewhere the build stays at `src`.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
     let base = acola_remote::platform::samepath::helper(work, src, req.as_bytes())?;
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
     let base = {
         let _ = (work, req);
         src.to_path_buf()
@@ -178,7 +178,7 @@ fn output_dir_lines(dirs: &[PathBuf]) -> Result<String, String> {
     Ok(out)
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 fn agent_session(read_only: bool) -> Result<(), Box<dyn std::error::Error>> {
     let opts = acola_remote::agent::Options {
         home: home().ok_or("HOME is not set")?,
@@ -193,7 +193,7 @@ fn agent_session(read_only: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// `acola-agent lane SOCKET`: an extra lane's stub (D4).
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 fn agent_lane(socket: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(acola_remote::lanes::stub(socket)?)
 }
@@ -204,7 +204,7 @@ fn agent_mount(src: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// `acola-agent --exec CMD...`: the build's command, as a shell would run it (126, 127).
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 fn agent_exec(argv: &[OsString]) -> ExitCode {
     let e = acola_remote::platform::exec_build(argv);
     let cmd = argv
@@ -218,7 +218,7 @@ fn agent_exec(argv: &[OsString]) -> ExitCode {
     })
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 fn agent_forget(id: &str) -> Result<(), Box<dyn std::error::Error>> {
     let home = home().ok_or("HOME is not set")?;
     if !acola_remote::agent::forget(&home, id)? {
@@ -227,7 +227,7 @@ fn agent_forget(id: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 fn agent_drop_outputs(id: &str) -> Result<(), Box<dyn std::error::Error>> {
     let home = home().ok_or("HOME is not set")?;
     if acola_remote::agent::drop_outputs(&home, id)? {
@@ -238,15 +238,15 @@ fn agent_drop_outputs(id: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-const NOT_A_HOST: &str = "build hosts run Linux or FreeBSD for now";
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+const NOT_A_HOST: &str = "build hosts run Linux, FreeBSD or macOS";
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 fn agent_session(_: bool) -> Result<(), Box<dyn std::error::Error>> {
     Err(NOT_A_HOST.into())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 fn agent_lane(_: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Err(NOT_A_HOST.into())
 }
@@ -257,17 +257,17 @@ fn agent_mount(_: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Err("--mount is for Linux build hosts".into())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 fn agent_exec(_: &[OsString]) -> ExitCode {
     usage()
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 fn agent_forget(_: &str) -> Result<(), Box<dyn std::error::Error>> {
     Err(NOT_A_HOST.into())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 fn agent_drop_outputs(_: &str) -> Result<(), Box<dyn std::error::Error>> {
     Err(NOT_A_HOST.into())
 }
@@ -994,6 +994,8 @@ fn host_target(uname: &str) -> Result<(&'static str, &'static str), String> {
         ["Linux", "x86_64" | "amd64"] => Ok(("linux", "x86_64")),
         ["Linux", "aarch64" | "arm64"] => Ok(("linux", "aarch64")),
         ["FreeBSD", "amd64" | "x86_64"] => Ok(("freebsd", "x86_64")),
+        ["Darwin", "x86_64"] => Ok(("macos", "x86_64")),
+        ["Darwin", "arm64"] => Ok(("macos", "aarch64")),
         _ => Err(format!("no agent for a {} host", uname.trim())),
     }
 }
@@ -1566,7 +1568,8 @@ mod tests {
         assert_eq!(host_target("Linux arm64"), Ok(("linux", "aarch64")));
         assert_eq!(host_target("FreeBSD amd64\n"), Ok(("freebsd", "x86_64")));
         assert!(host_target("FreeBSD arm64").is_err());
-        assert!(host_target("Darwin x86_64").is_err());
+        assert_eq!(host_target("Darwin x86_64\n"), Ok(("macos", "x86_64")));
+        assert_eq!(host_target("Darwin arm64\n"), Ok(("macos", "aarch64")));
         assert!(host_target("Linux riscv64").is_err());
         assert!(host_target("").is_err());
     }

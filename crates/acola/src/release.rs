@@ -55,8 +55,9 @@ fn sha256_hex(path: &Path) -> io::Result<String> {
 }
 
 /// The agent for a host of `os` and `arch`, from `~/.acola/agents/<version>/`; if it is not
-/// there, taken from `acola_<version>_<os>_<arch>.tar.gz` of the release at `base`, checked
-/// against the release's `SHA256SUMS`, and put there.
+/// there, taken from `acola_<version>_<os>_<arch>` of the release at `base` (`.zip` for macOS,
+/// `.tar.gz` elsewhere, scripts/package.sh), checked against the release's `SHA256SUMS`, and put
+/// there.
 pub(crate) fn agent(
     home: &Path,
     base: &str,
@@ -73,15 +74,23 @@ pub(crate) fn agent(
     let tmp = cache.join(format!(".download-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir(&tmp)?;
-    let r = download(&tmp, base, &format!("acola_{version}_{os}_{arch}"), fetch)
-        .and_then(|bin| std::fs::rename(bin, &dest).map_err(Into::into));
+    let zip = os == "macos";
+    let r = download(
+        &tmp,
+        base,
+        &format!("acola_{version}_{os}_{arch}"),
+        zip,
+        fetch,
+    )
+    .and_then(|bin| std::fs::rename(bin, &dest).map_err(Into::into));
     let _ = std::fs::remove_dir_all(&tmp);
     r.map(|()| dest)
 }
 
-/// Downloads and checks `<name>.tar.gz` into `tmp`, and returns its `<name>/acola`.
-fn download(tmp: &Path, base: &str, name: &str, fetch: &dyn Fetch) -> Result<PathBuf> {
-    let archive = format!("{name}.tar.gz");
+/// Downloads and checks `<name>.zip` (`zip`) or `<name>.tar.gz` into `tmp`, and returns its
+/// `<name>/acola`.
+fn download(tmp: &Path, base: &str, name: &str, zip: bool, fetch: &dyn Fetch) -> Result<PathBuf> {
+    let archive = format!("{name}.{}", if zip { "zip" } else { "tar.gz" });
     let sums_file = tmp.join("SHA256SUMS");
     fetch.fetch(&format!("{base}/SHA256SUMS"), &sums_file)?;
     let sums = std::fs::read_to_string(&sums_file)?;
@@ -95,13 +104,20 @@ fn download(tmp: &Path, base: &str, name: &str, fetch: &dyn Fetch) -> Result<Pat
         return Err(format!("{archive}: SHA-256 is {got}, SHA256SUMS lists {want}").into());
     }
     let member = format!("{name}/acola");
-    let status = Command::new("tar")
-        .args([OsStr::new("-xzf"), path.as_os_str(), OsStr::new("-C")])
-        .args([tmp.as_os_str(), OsStr::new(&member)])
-        .status()
-        .map_err(|e| format!("tar: {e}"))?;
+    let (p, m) = (path.as_os_str(), OsStr::new(&member));
+    let (tool, args) = match zip {
+        true => (
+            "unzip",
+            [OsStr::new("-q"), p, m, OsStr::new("-d"), tmp.as_os_str()],
+        ),
+        false => (
+            "tar",
+            [OsStr::new("-xzf"), p, OsStr::new("-C"), tmp.as_os_str(), m],
+        ),
+    };
+    let status = (Command::new(tool).args(args).status()).map_err(|e| format!("{tool}: {e}"))?;
     if !status.success() {
-        return Err(format!("tar: {archive}: no {member} ({status})").into());
+        return Err(format!("{tool}: {archive}: no {member} ({status})").into());
     }
     let bin = tmp.join(&member);
     if !std::fs::symlink_metadata(&bin)?.is_file() {
@@ -216,6 +232,30 @@ mod tests {
         let again = agent(home.path(), BASE, "1.2.3", ("linux", "x86_64"), &r).unwrap();
         assert_eq!(again, got);
         assert!(r.urls.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_macos_agent_comes_from_the_zip() {
+        let r = release(b"agent", None);
+        let name = "acola_1.2.3_macos_x86_64";
+        let stage = r.root.path().join("zstage");
+        std::fs::create_dir_all(stage.join(name)).unwrap();
+        std::fs::write(stage.join(name).join("acola"), b"mac agent").unwrap();
+        let zip = r.root.path().join(format!("{name}.zip"));
+        let Ok(st) = Command::new("zip")
+            .current_dir(&stage)
+            .args([OsStr::new("-qr"), zip.as_os_str(), OsStr::new(name)])
+            .status()
+        else {
+            return; // no zip(1) here
+        };
+        assert!(st.success());
+        let sums = format!("{}  {name}.zip\n", sha256_hex(&zip).unwrap());
+        std::fs::write(r.root.path().join("SHA256SUMS"), sums).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let got = agent(home.path(), BASE, "1.2.3", ("macos", "x86_64"), &r).unwrap();
+        assert!(got.ends_with("acola-macos-x86_64"));
+        assert_eq!(std::fs::read(&got).unwrap(), b"mac agent");
     }
 
     #[test]
