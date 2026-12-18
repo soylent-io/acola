@@ -711,12 +711,13 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     };
 
     // What `pull_files` names comes back as results of the build, before they finish.
-    // In the overlay mode, files kept by file globs come back too (change pull-files P8).
+    // In the overlay mode, files kept by file globs come back too (change pull-files P8), once
+    // the start's kept check ran: else a host copy older than the local file could win.
     let pulled = run.pull.as_ref().filter(|_| !opts.read_only).map(|rules| {
         let globs: Vec<String> = (run.output_globs.iter())
             .filter_map(|g| String::from_utf8(g.clone()).ok())
             .collect();
-        let rules = match mounted {
+        let rules = match mounted && started.kept_checked {
             true => rules.clone().with_globs(&globs).unwrap_or_else(|e| {
                 warn(format!("pull: outputs: {e}"));
                 rules.clone()

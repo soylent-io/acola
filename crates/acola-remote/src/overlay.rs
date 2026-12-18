@@ -482,6 +482,8 @@ pub struct Started {
     pub lost_here: usize,
     /// The reconcile of what an interrupted session left.
     pub reconciled: Report,
+    /// The kept check ran: no pending result held it off (V6).
+    pub kept_checked: bool,
     /// Host outputs dropped: changed on the client, or their directory gone there (V6).
     pub kept_dropped: Vec<Vec<u8>>,
 }
@@ -609,8 +611,9 @@ impl<'a, D: Disk> Host<'a, D> {
             }
             // Host outputs are checked against the client's tree before the mode would show
             // them; a plain build never sees file globs (V12).
-            if overlay {
-                out.kept_dropped = self.check_kept(client)?;
+            if overlay && let Some(dropped) = self.check_kept(client)? {
+                out.kept_checked = true;
+                out.kept_dropped = dropped;
             }
         }
         if overlay {
@@ -820,8 +823,8 @@ impl<'a, D: Disk> Host<'a, D> {
     /// copy that a pull left is no change (change pull-files P8). A kept
     /// entry goes when a directory above it is gone from the client. Results still pending hold
     /// the check off: they keep their directories until they come back. Returns the entries
-    /// dropped.
-    fn check_kept(&self, client: &mut dyn Client) -> io::Result<Vec<Vec<u8>>> {
+    /// dropped; none when held off.
+    fn check_kept(&self, client: &mut dyn Client) -> io::Result<Option<Vec<Vec<u8>>>> {
         let d = self.disk;
         let before = d.read(&self.paths.kept())?.unwrap_or_default();
         let old = Journal::parse(&before).bases;
@@ -836,7 +839,7 @@ impl<'a, D: Disk> Host<'a, D> {
             drop: Vec::new(),
         };
         if !self.check_dir(client, b"", &mut c)? {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         for rel in &c.drop {
             d.remove_all(&self.paths.in_upper(rel))?;
@@ -847,7 +850,7 @@ impl<'a, D: Disk> Host<'a, D> {
         if !c.drop.is_empty() {
             d.sync(&self.paths.upper())?;
         }
-        Ok(c.drop)
+        Ok(Some(c.drop))
     }
 
     /// Walks `dir` for `check_kept`; false at a pending result.

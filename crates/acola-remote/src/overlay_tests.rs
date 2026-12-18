@@ -1045,7 +1045,8 @@ fn a_pulled_copy_does_not_drop_its_kept_file() {
     )
     .unwrap();
     let mut h = Host::new(&d, paths(), keep());
-    assert!(h.start(&mut c, true, true).unwrap().kept_dropped.is_empty());
+    let st = h.start(&mut c, true, true).unwrap();
+    assert!(st.kept_checked && st.kept_dropped.is_empty());
     assert!(d.exists(&up("src/a.o")));
     c.bye();
     h.confirm().unwrap();
@@ -1088,6 +1089,7 @@ fn pending_results_hold_off_the_kept_check() {
     let mut h = Host::new(&d, paths(), keep());
     let st = h.start(&mut c, true, true).unwrap();
     assert!(st.kept_dropped.is_empty());
+    assert!(!st.kept_checked, "held off: no pull of glob-kept files");
     assert!(d.exists(&up("drv/x/x.o")) && d.exists(&up("drv/x/new.txt")));
 }
 
