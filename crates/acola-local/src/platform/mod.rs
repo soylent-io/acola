@@ -361,7 +361,104 @@ pub fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
     File::open("/dev/urandom")?.read_exact(buf)
 }
 
+/// One name at a time; the caller checks that the result is on the root's mount.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) fn open_beneath_walk(root: BorrowedFd, names: &[&[u8]]) -> io::Result<OwnedFd> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    let mut fd = reopen_dir(root)?;
+    for name in names {
+        fd = openat(fd.as_fd(), &c_name(name)?, flags, 0)?;
+    }
+    Ok(fd)
+}
+
+/// The file system id of the volume holding `fd` (on Linux derived from its UUID on ext4, XFS
+/// and Btrfs), or its device where the file system gives none.
+#[cfg(not(target_os = "macos"))]
+pub fn volume_id(fd: BorrowedFd) -> io::Result<[u8; 16]> {
+    fsid(fd)
+}
+
+/// Whether names in `dir` differ by case. Linux and FreeBSD file systems are taken to be
+/// case-sensitive.
+#[cfg(not(target_os = "macos"))]
+pub fn case_sensitive(_dir: BorrowedFd) -> bool {
+    true
+}
+
+/// Writes a file's content to the disk (overlay-mode V5).
+#[cfg(not(target_os = "macos"))]
+pub fn sync_file(fd: BorrowedFd) -> io::Result<()> {
+    // SAFETY: valid fd.
+    cvt(unsafe { libc::fdatasync(fd.as_raw_fd()) }).map(drop)
+}
+
+/// The client's data directory: `$XDG_DATA_HOME/acola`, or `~/.local/share/acola`.
+#[cfg(not(target_os = "macos"))]
+pub fn data_dir(home: std::path::PathBuf) -> std::path::PathBuf {
+    match std::env::var_os("XDG_DATA_HOME").filter(|d| std::path::Path::new(d).is_absolute()) {
+        Some(d) => std::path::PathBuf::from(d).join("acola"),
+        None => home.join(".local/share/acola"),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+pub fn fstat(fd: BorrowedFd) -> io::Result<Stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: valid fd and buffer.
+    cvt(unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) })?;
+    // SAFETY: fstat succeeded and filled it.
+    let st = unsafe { st.assume_init() };
+    Ok(from_stat(&st))
+}
+
+/// Attributes of `name` in `dir`, without following a symlink.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+pub fn stat_at(dir: BorrowedFd, name: &[u8]) -> io::Result<Stat> {
+    let name = c_name(name)?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: valid fd, name and buffer.
+    cvt(unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })?;
+    // SAFETY: fstatat succeeded and filled it.
+    let st = unsafe { st.assume_init() };
+    Ok(from_stat(&st))
+}
+
+/// Sets the permission bits of `name` in `dir` without following a symlink. As on Linux and as
+/// `fchmod` does, setgid is dropped where the file's group is not one of the user's, which makes
+/// macOS's `fchmodat` fail with EPERM.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+pub fn set_mode_at(dir: BorrowedFd, name: &[u8], mode: u32) -> io::Result<()> {
+    let name = c_name(name)?;
+    let chmod = |mode: u32| {
+        // SAFETY: valid fd and name.
+        cvt(unsafe {
+            libc::fchmodat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                (mode & 0o7777) as libc::mode_t,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        })
+        .map(drop)
+    };
+    let setgid = libc::S_ISGID as u32;
+    match chmod(mode) {
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) && mode & setgid != 0 => {
+            chmod(mode & !setgid)
+        }
+        r => r,
+    }
+}
+
 /// The Linux errno for an error of this platform, for the wire (acola-proto: errno is Linux's).
 pub fn linux_errno(e: &io::Error) -> u32 {
-    to_linux_errno(e.raw_os_error().unwrap_or(libc::EIO))
+    acola_proto::errno::to_wire(e.raw_os_error().unwrap_or(libc::EIO))
 }

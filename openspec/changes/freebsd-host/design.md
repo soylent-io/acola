@@ -154,7 +154,7 @@
 - `acola_proto::errno::{to_wire, from_wire}`: identity on Linux; on FreeBSD and macOS one table of
   (host, Linux) pairs from `libc`'s constants, numbers up to 34 equal but for EDEADLK and EAGAIN,
   unknown ones EIO. The agent converts the client's ErrReply with `from_wire`; acola-local's
-  FreeBSD layer uses `to_wire`. macOS's own table in acola-local stays as it is.
+  `linux_errno` uses `to_wire` on every system, in place of macOS's own table.
 
 ### H10. Agent binaries and install
 

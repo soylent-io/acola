@@ -74,12 +74,12 @@ fn nmount(target: &Path, opts: &[(&CStr, &[u8])], flags: libc::c_int) -> io::Res
         return Ok(());
     }
     let e = io::Error::last_os_error();
-    let msg = CStr::from_bytes_until_nul(&errmsg).map_or("", |m| m.to_str().unwrap_or(""));
-    let msg = if msg.is_empty() {
-        String::new()
-    } else {
-        format!(" ({msg})")
-    };
+    let msg = CStr::from_bytes_until_nul(&errmsg)
+        .ok()
+        .and_then(|m| m.to_str().ok())
+        .filter(|m| !m.is_empty())
+        .map(|m| format!(" ({m})"))
+        .unwrap_or_default();
     Err(io::Error::new(
         e.kind(),
         format!("mount on {}: {e}{msg}", target.display()),
@@ -112,21 +112,22 @@ fn mount_fuse(src: &Path) -> io::Result<OwnedFd> {
     Ok(dev.into())
 }
 
+/// `procctl(2)`'s reaper command `cmd` on the agent itself.
+///
+/// # Safety
+/// `arg` is null or points at the type `cmd` reads or fills.
+unsafe fn reap_ctl(cmd: libc::c_int, arg: *mut libc::c_void) -> io::Result<()> {
+    // SAFETY: as the caller ensures; P_PID 0 is the calling process.
+    cvt(unsafe { libc::procctl(libc::P_PID, 0, cmd, arg) }).map(drop)
+}
+
 /// Makes the agent a reaper: the build's orphans stay its descendants (H3).
 fn become_reaper() -> io::Result<()> {
-    // SAFETY: no argument.
-    let r = unsafe {
-        libc::procctl(
-            libc::P_PID,
-            libc::getpid() as libc::id_t,
-            libc::PROC_REAP_ACQUIRE,
-            std::ptr::null_mut(),
-        )
-    };
-    match cvt(r) {
+    // SAFETY: PROC_REAP_ACQUIRE takes no argument.
+    match unsafe { reap_ctl(libc::PROC_REAP_ACQUIRE, std::ptr::null_mut()) } {
         // Already one, from an earlier call.
         Err(e) if e.raw_os_error() == Some(libc::EBUSY) => Ok(()),
-        r => r.map(drop),
+        r => r,
     }
 }
 
@@ -232,20 +233,10 @@ struct Descendant {
 
 /// The agent's descendants, also those it inherited as their reaper.
 fn descendants() -> Vec<Descendant> {
-    // SAFETY: no preconditions.
-    let me = unsafe { libc::getpid() } as libc::id_t;
     // SAFETY: zeroed plain data.
     let mut st: reaper::Status = unsafe { std::mem::zeroed() };
     // SAFETY: a buffer of the type PROC_REAP_STATUS fills.
-    if unsafe {
-        libc::procctl(
-            libc::P_PID,
-            me,
-            libc::PROC_REAP_STATUS,
-            (&raw mut st).cast(),
-        )
-    } != 0
-    {
+    if unsafe { reap_ctl(libc::PROC_REAP_STATUS, (&raw mut st).cast()) }.is_err() {
         return Vec::new();
     }
     // Room for processes started meanwhile.
@@ -257,15 +248,7 @@ fn descendants() -> Vec<Descendant> {
     rp.count = n as u32;
     rp.pids = info.as_mut_ptr();
     // SAFETY: `rp` points at `n` entries, which the kernel fills at most.
-    if unsafe {
-        libc::procctl(
-            libc::P_PID,
-            me,
-            libc::PROC_REAP_GETPIDS,
-            (&raw mut rp).cast(),
-        )
-    } != 0
-    {
+    if unsafe { reap_ctl(libc::PROC_REAP_GETPIDS, (&raw mut rp).cast()) }.is_err() {
         return Vec::new();
     }
     info.iter()
@@ -302,14 +285,7 @@ fn kill_subtree(script: u32) {
     rk.flags = reaper::KILL_SUBTREE;
     rk.subtree = script as libc::pid_t;
     // SAFETY: a buffer of the type PROC_REAP_KILL takes; ESRCH, nothing left, is fine.
-    unsafe {
-        libc::procctl(
-            libc::P_PID,
-            libc::getpid() as libc::id_t,
-            libc::PROC_REAP_KILL,
-            (&raw mut rk).cast(),
-        )
-    };
+    let _ = unsafe { reap_ctl(libc::PROC_REAP_KILL, (&raw mut rk).cast()) };
 }
 
 /// Waits up to 2 s for the killed subtree of `script` to be gone. Its orphans are the agent's
@@ -529,21 +505,10 @@ mod tests {
         }
         kill_build(&mut build);
         let _ = build.wait();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let left = build_processes(&descendants(), build.id());
-            if left.is_empty() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the subtree lives on: {left:?}");
-            std::thread::sleep(Duration::from_millis(20));
-            // Reaps those the kill left as zombies of this process, and only those: other
-            // tests wait for their own children.
-            for pid in left {
-                // SAFETY: no memory preconditions.
-                unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
-            }
-        }
+        // Reaps only the subtree's zombies: other tests wait for their own children.
+        reap_subtree(build.id());
+        let left = build_processes(&descendants(), build.id());
+        assert!(left.is_empty(), "the subtree lives on: {left:?}");
         assert!(
             other.try_wait().unwrap().is_none(),
             "another subtree was killed"

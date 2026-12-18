@@ -23,8 +23,6 @@ mod imp {
 
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 mod imp {
-    const EIO: i32 = 5;
-
     /// (host, Linux) for the numbers that differ; 1 to 34 agree but for EDEADLK (11 here) and
     /// EAGAIN (35 here). Where two host errnos have one Linux number, the first is the one
     /// `from_wire` gives.
@@ -86,7 +84,7 @@ mod imp {
         TABLE
             .iter()
             .find(|&&(h, _)| h == host)
-            .map_or(EIO as u32, |&(_, l)| l)
+            .map_or(libc::EIO as u32, |&(_, l)| l)
     }
 
     pub fn from_wire(linux: u32) -> i32 {
@@ -97,7 +95,7 @@ mod imp {
         TABLE
             .iter()
             .find(|&&(_, w)| w == linux)
-            .map_or(EIO, |&(h, _)| h)
+            .map_or(libc::EIO, |&(h, _)| h)
     }
 }
 

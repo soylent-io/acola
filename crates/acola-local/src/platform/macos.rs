@@ -2,7 +2,6 @@
 
 use std::ffi::CStr;
 use std::io;
-use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 
@@ -13,7 +12,7 @@ use super::{
     retry,
 };
 
-fn from_stat(st: &libc::stat) -> Stat {
+pub(super) fn from_stat(st: &libc::stat) -> Stat {
     Stat {
         ino: st.st_ino,
         mount: st.st_dev as u32 as u64,
@@ -25,33 +24,6 @@ fn from_stat(st: &libc::stat) -> Stat {
         nlink: u32::from(st.st_nlink),
         birth: Some(ns(st.st_birthtime, st.st_birthtime_nsec)),
     }
-}
-
-pub fn fstat(fd: BorrowedFd) -> io::Result<Stat> {
-    let mut st = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: valid fd and buffer.
-    cvt(unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) })?;
-    // SAFETY: fstat succeeded and filled it.
-    let st = unsafe { st.assume_init() };
-    Ok(from_stat(&st))
-}
-
-/// Attributes of `name` in `dir`, without following a symlink.
-pub fn stat_at(dir: BorrowedFd, name: &[u8]) -> io::Result<Stat> {
-    let name = c_name(name)?;
-    let mut st = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: valid fd, name and buffer.
-    cvt(unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            st.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    })?;
-    // SAFETY: fstatat succeeded and filled it.
-    let st = unsafe { st.assume_init() };
-    Ok(from_stat(&st))
 }
 
 /// `path` (its names joined) below `root`, following no symlink anywhere on the way. The
@@ -94,32 +66,6 @@ pub fn rename_at(
         )
     })
     .map(drop)
-}
-
-/// Sets the permission bits of `name` in `dir` without following a symlink. As on Linux and as
-/// `fchmod` does, setgid is dropped where the file's group is not one of the user's, which makes
-/// macOS's `fchmodat` fail with EPERM.
-pub fn set_mode_at(dir: BorrowedFd, name: &[u8], mode: u32) -> io::Result<()> {
-    let name = c_name(name)?;
-    let chmod = |mode: u32| {
-        // SAFETY: valid fd and name.
-        cvt(unsafe {
-            libc::fchmodat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                (mode & 0o7777) as libc::mode_t,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        })
-        .map(drop)
-    };
-    let setgid = libc::S_ISGID as u32;
-    match chmod(mode) {
-        Err(e) if e.raw_os_error() == Some(libc::EPERM) && mode & setgid != 0 => {
-            chmod(mode & !setgid)
-        }
-        r => r,
-    }
 }
 
 /// The UUID of the volume holding `fd`.
@@ -339,37 +285,4 @@ fn parse(dir: BorrowedFd, rec: &[u8], mount: u64) -> io::Result<Option<RawEntry>
         stat,
         mount_point,
     }))
-}
-
-/// macOS errno → Linux errno; the numbers up to ERANGE (34) agree but for EAGAIN.
-pub fn to_linux_errno(e: i32) -> u32 {
-    let linux = match e {
-        1..=10 | 12..=34 => e,
-        libc::EDEADLK => 35,
-        libc::EAGAIN => 11,
-        libc::EINPROGRESS => 115,
-        libc::EALREADY => 114,
-        libc::ENOTSOCK => 88,
-        libc::EMSGSIZE => 90,
-        libc::ENOTSUP | libc::EOPNOTSUPP => 95,
-        libc::EADDRINUSE => 98,
-        libc::ECONNRESET => 104,
-        libc::ENOBUFS => 105,
-        libc::ENOTCONN => 107,
-        libc::ETIMEDOUT => 110,
-        libc::ECONNREFUSED => 111,
-        libc::ELOOP => 40,
-        libc::ENAMETOOLONG => 36,
-        libc::ENOTEMPTY => 39,
-        libc::EDQUOT => 122,
-        libc::ESTALE => 116,
-        libc::ENOLCK => 37,
-        libc::ENOSYS => 38,
-        libc::EOVERFLOW => 75,
-        libc::ECANCELED => 125,
-        libc::EILSEQ => 84,
-        libc::ENOATTR => 61,
-        _ => 5,
-    };
-    linux as u32
 }

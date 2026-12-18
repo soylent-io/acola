@@ -3,13 +3,12 @@
 use std::ffi::CStr;
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use acola_proto::Kind;
 
-use super::{RawEntry, Stat, c_name, cvt, entry_at, err, kind_of, ns, openat, reopen_dir, retry};
+use super::{RawEntry, Stat, c_name, cvt, entry_at, err, kind_of, ns, reopen_dir, retry};
 
 const MASK: u32 = libc::STATX_BASIC_STATS | libc::STATX_BTIME | libc::STATX_MNT_ID;
 
@@ -63,17 +62,7 @@ pub(super) fn open_path(root: BorrowedFd, joined: &CStr, names: &[&[u8]]) -> io:
             r => return r,
         }
     }
-    open_beneath_walk(root, names)
-}
-
-/// One name at a time; the caller checks that the result is on the root's mount.
-pub(crate) fn open_beneath_walk(root: BorrowedFd, names: &[&[u8]]) -> io::Result<OwnedFd> {
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
-    let mut fd = reopen_dir(root)?;
-    for name in names {
-        fd = openat(fd.as_fd(), &c_name(name)?, flags, 0)?;
-    }
-    Ok(fd)
+    super::open_beneath_walk(root, names)
 }
 
 fn openat2(root: BorrowedFd, path: &CStr) -> io::Result<OwnedFd> {
@@ -142,36 +131,11 @@ pub fn set_mode_at(dir: BorrowedFd, name: &[u8], mode: u32) -> io::Result<()> {
     .map(drop)
 }
 
-/// The file system id of the volume holding `fd` (derived from its UUID on ext4, XFS and Btrfs),
-/// or its device where the file system gives none.
-pub fn volume_id(fd: BorrowedFd) -> io::Result<[u8; 16]> {
-    super::fsid(fd)
-}
-
-/// Whether names in `dir` differ by case. Linux file systems are taken to be case-sensitive.
-pub fn case_sensitive(_dir: BorrowedFd) -> bool {
-    true
-}
-
-/// Writes a file's content to the disk (overlay-mode V5).
-pub fn sync_file(fd: BorrowedFd) -> io::Result<()> {
-    // SAFETY: valid fd.
-    cvt(unsafe { libc::fdatasync(fd.as_raw_fd()) }).map(drop)
-}
-
 /// Writes the file system holding `fd` to the disk, names included, before results are
 /// confirmed.
 pub fn sync_volume(fd: BorrowedFd) -> io::Result<()> {
     // SAFETY: valid fd.
     cvt(unsafe { libc::syncfs(fd.as_raw_fd()) }).map(drop)
-}
-
-/// The client's data directory: `$XDG_DATA_HOME/acola`, or `~/.local/share/acola`.
-pub fn data_dir(home: PathBuf) -> PathBuf {
-    match std::env::var_os("XDG_DATA_HOME").filter(|d| std::path::Path::new(d).is_absolute()) {
-        Some(d) => PathBuf::from(d).join("acola"),
-        None => home.join(".local/share/acola"),
-    }
 }
 
 /// Lists `dir`, on mount `mount`, with `getdents64` and one `statx` per entry, sorted by name.
@@ -211,9 +175,4 @@ pub fn list(dir: BorrowedFd, mount: u64) -> io::Result<Vec<RawEntry>> {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
-}
-
-/// The wire's errno is Linux's.
-pub fn to_linux_errno(e: i32) -> u32 {
-    e as u32
 }

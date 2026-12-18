@@ -249,7 +249,7 @@ fn open_beneath_without_openat2() {
     symlink("a", t.path().join("l")).unwrap();
     let root = platform::open_root(t.path()).unwrap();
     let mount = platform::fstat(root.as_fd()).unwrap().mount;
-    let walk = |p: &[&[u8]]| platform::linux::open_beneath_walk(root.as_fd(), p);
+    let walk = |p: &[&[u8]]| platform::open_beneath_walk(root.as_fd(), p);
     assert!(walk(&[b"a", b"b"]).is_ok());
     assert!(walk(&[b"l", b"b"]).is_err());
     assert!(platform::open_beneath(root.as_fd(), mount, &[b"l", b"b"]).is_err());
