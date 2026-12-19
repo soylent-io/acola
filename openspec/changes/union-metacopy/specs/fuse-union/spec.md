@@ -29,11 +29,11 @@ The agent's union SHALL behave as overlayfs with `metacopy` and without `redirec
 
 ## ADDED Requirements
 
-### Requirement: Attribute changes come back
-The overlay mode's copy-back SHALL apply a change of a client file's mode or mtime that the build
-made, on every build host, without sending the file's content where the host has a metadata copy.
+### Requirement: Metadata copies come back without content
+The overlay mode's copy-back SHALL apply a metadata copy's mode and mtime to the client without
+sending the file's content.
 
 #### Scenario: chmod in the build
 - **WHEN** the build runs `chmod +x` on a script from the client and changes nothing else
-- **THEN** the script is executable on the client after the build, and on a macOS build host
-  `--stats` counts no data read for it
+- **THEN** the script is executable on the client after the build, and `--stats` counts no data
+  read or sent for it

@@ -8,9 +8,6 @@ not on the host waits for all of it from the client. A no-op git build on a macO
 spends 1.3–2.2 s of reply time in 275 such setattrs (union-async, design.md Measurement): most
 of the 2–3 s a no-op overlay build takes over a plain one.
 
-The copy-back also loses a change of a client file's mode alone: it takes an upper file with the
-client's size and mtime for the client's own.
-
 ## What Changes
 
 - A change of a client file's mode or times makes a metadata copy in the upper layer: the
@@ -18,7 +15,6 @@ client's size and mtime for the client's own.
   the client's tree until something writes to it, renames it or links it; then it is copied.
 - An open with `O_TRUNC` and a truncation to size 0 copy no content.
 - The copy-back sends a metadata copy's mode and mtime to the client, without content.
-- The copy-back compares an upper file's mode too, so a mode change comes back on every host.
 
 ## Capabilities
 
@@ -28,8 +24,8 @@ None.
 
 ### Modified Capabilities
 
-- `fuse-union` (macos-overlay): the union's semantics gain overlayfs's `metacopy`; a change of
-  a client file's mode comes back.
+- `fuse-union` (macos-overlay): the union's semantics gain overlayfs's `metacopy`; a metadata
+  copy's attributes come back without its content.
 
 ## Impact
 
