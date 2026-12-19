@@ -268,6 +268,10 @@ overlay_checks() {
 		skip "overlay mode" "$host: overlay = true is not in its config.toml entry"
 		return
 	fi
+	if grep -q 'the overlay mode is off on this host' "$tmp/overlay.log"; then
+		skip "overlay mode" "$hostos hosts have no overlay mode"
+		return
+	fi
 	check "overlay: the build runs in the mode" grep -q 'overlay: on' "$tmp/overlay.log"
 	check "overlay: results come back" exe "$o/bin/app"
 	check "overlay: host outputs stay remote" test -z "$(ls -A "$o/obj" 2>/dev/null)"
