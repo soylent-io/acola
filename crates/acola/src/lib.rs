@@ -1310,8 +1310,6 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    /// The client path is the one `getcwd` gives for each spelling of the root, on a
-    /// case-insensitive volume and on a case-sensitive one (`TMPDIR` on each).
     #[test]
     fn clock_line_gives_the_offset() {
         let k = session::Skew {
@@ -1325,6 +1323,8 @@ mod tests {
         assert_eq!(clock_line(None), "clock: - (not reported by the agent)");
     }
 
+    /// The client path is the one `getcwd` gives for each spelling of the root, on a
+    /// case-insensitive volume and on a case-sensitive one (`TMPDIR` on each).
     #[test]
     fn the_client_path_is_the_spelling_on_disk() {
         let t = tempfile::tempdir().unwrap();
