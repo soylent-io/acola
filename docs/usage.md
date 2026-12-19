@@ -268,12 +268,13 @@ outputs = ["target", "**/*.o"]
 File globs apply only in this mode; without it their files come back. `overlay = false` in a
 host's entry of `~/.config/acola/config.toml` turns the mode off for that host; on FreeBSD it is
 off unless the entry has `overlay = true` (below). Where the host refuses the
-overlay, the build runs without it and says why. On Linux a directory of the tree that the build
-renames fails with `EXDEV`, and `mv` copies it instead, as on macOS, where the agent's file system
-is the overlay and its results come back only at the build's end; so it does on FreeBSD with the
-`unionfs` rename fix. Without that fix the rename succeeds, but the build sees the directory empty
-under its new name; the local directory stays, with a line on stderr, unless the build listed it
-first: then it is removed here, as after `rm -r`.
+overlay, the build runs without it and says why. On Linux and macOS a directory of the tree that
+the build renames fails with `EXDEV`, and `mv` copies it instead; so it does on FreeBSD with the
+`unionfs` rename fix. (On macOS the agent's
+file system is the overlay, and its results come back only at the build's end.) Without that
+fix the rename succeeds, but the build sees the directory empty under its new name; the local
+directory stays, with a line on stderr, unless the build listed it first: then it is removed
+here, as after `rm -r`.
 
 The results of a build that was interrupted (Ctrl-C, a lost connection) are copied back at the
 next build's start. A file you changed meanwhile stays; the build's version goes beside it as
