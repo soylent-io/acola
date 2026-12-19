@@ -13,7 +13,7 @@ macOS build host over ssh; the comparison (2.3) on a macOS build host on real ha
 
 - [x] 2.1 The smoke suite from a Mac client to a macOS build host with the overlay checks on: 0 failed, no skip for the overlay mode; verify with the suite's output and `--stats`
 - [x] 2.2 Linux and FreeBSD unchanged: the smoke suite against a Linux build host passes in the overlay mode on overlayfs
-- [ ] 2.3 A C project of the corpus on a macOS build host on real hardware: wall time of a clean and a no-op build in the overlay mode against plain mode; waits for the user's confirmation; record in design.md Risks
+- [x] 2.3 A C project of the corpus on a macOS build host on real hardware: wall time of a clean and a no-op build in the overlay mode against plain mode; waits for the user's confirmation; record in design.md Risks (2026-12-19, on a macOS VM, from a Linux client VM: git clean 29.4–31.8 s against 24.6–25.9 s plain, no-op 8.4–9.3 s against 5.6–6.1 s; the agent's open files limit raised for it)
 
 ## 3. Docs
 

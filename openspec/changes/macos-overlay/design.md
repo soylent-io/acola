@@ -91,7 +91,24 @@
 ## Risks / Trade-offs
 
 - [Every request crosses the agent, reads from the lower layer too] → as in plain mode; writes
-  stay on the host's disk. [?] task 2.3 measures a corpus build against plain mode.
+  stay on the host's disk. Task 2.3 [v] (2026-12-19): git v2.56.1, `make -j16 NO_GETTEXT=1`
+  (git's own Makefile, outputs in the tree), from a 4-vCPU Linux client VM to a 16-vCPU macOS
+  26.7 build host VM on the same performance host (pod network, LAN), agent 02698d6 with the
+  open files limit raised (d450353); three rounds, modes alternating, each a clean build after
+  `git clean -fdx` and then a no-op build; all exit 0:
+
+  | Mode | Clean | No-op |
+  |---|---|---|
+  | plain | 24.6, 25.9, 25.2 s | 5.9, 6.1, 5.6 s |
+  | overlay | 31.8, 29.6, 29.4 s | 9.3, 8.6, 8.4 s |
+
+  The mode costs +20% on a clean build and +50% on a no-op one. Clean: 270k requests against
+  238k, 19.2 s summed in replies against 6.8 s; lookups 6.9 s against 1.8 s (each walks the
+  upper layer and may wait for the client on a worker), setattr 1.9 s against 0.1 s (copy-ups),
+  getattr 2.9 s against 0.4 s. No-op: 275 setattrs take 2.1 s, each copying up a file the
+  previous build's copy-back left on the client. 1456 results copied back per clean build.
+  Without the raised limit both modes ran out of descriptors in the agent (an ssh session on
+  macOS starts at 256). Task 2.3 asked for real hardware; this is the VM the user named.
 - [A large file copied up blocks its request] → as the read of it would.
 - [16 workers wait on the client] → reads, writes and fsyncs of upper files are answered on the
   FUSE thread; only requests that may reach the lower layer go to the workers. Callback-style
