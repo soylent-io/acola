@@ -161,3 +161,12 @@
 - On a FreeBSD build host: `RealDisk` against a real `unionfs` upper layer (whiteouts listed,
   found, removed, cleared; opacity set and cleared); the smoke suite's overlay checks; the stress
   run.
+- Stress run (task 2.2), FreeBSD 15.2 with the fixed module, acola's own tree in the mode with
+  `target` as a host output: a cold `cargo build --workspace --all-targets` and
+  `cargo test --workspace` pass; a C program writes a lower file through a shared mapping and
+  reads one through a private one; hard links (`ln`, a link in a new directory) and a symlink to
+  a lower file come back with their link count. Ctrl-C and a killed client mid-build leave no
+  union, FUSE mount or build process on the host; the next build reconciles the interrupted
+  session (nothing lost) and passes.
+- By hand (tasks 1.5, 1.6): with `unionfs` unloaded, with the upper directory on tmpfs, and
+  without `overlay = true` in the host's entry, the build runs plain with the matching refusal.
