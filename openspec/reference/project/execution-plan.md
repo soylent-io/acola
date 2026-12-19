@@ -80,7 +80,7 @@ specs are read, not documents. So the order lives here, in `openspec/reference/`
 | S19 | FreeBSD build hosts | freebsd-host 1.1–3.4 (archive 2026-12-18-freebsd-host; native-protocol 11.3's and 11.5's FreeBSD half) | S5 | the smoke suite against a FreeBSD build host (3.1) | — | — |
 | S20 | macOS build hosts: macFUSE, process groups and descendants, Linux-only features refused | macos-host 1.1–4.3 | S5, S19 | the smoke suite from a Mac client to a macOS build host (3.1) | — | macFUSE installed and its kernel extension allowed on the macOS build host |
 | S21 | Output directories served by acola's file system on hosts without kernel mounts (macOS) | fuse-outputs 1.1–4.1 | S20 | the smoke suite from a Mac client to a macOS build host with kept-output checks (2.1) | 2.2's comparison on real hardware | a macOS build host on real hardware for 2.2 |
-| S22 | Overlay mode on macOS build hosts as a union in acola's file system | macos-overlay 1.1–4.1 | S21 | the smoke suite from a Mac client to a macOS build host with the overlay checks (2.1) | 2.3's comparison on real hardware | a macOS build host on real hardware for 2.3 |
+| S22 | Overlay mode on macOS build hosts as a union in acola's file system | macos-overlay 1.1–4.1, union-async 1.1–1.4, union-metacopy 1.1–3.1 | S21 | the smoke suite from a Mac client to a macOS build host with the overlay checks (2.1) | 2.3's comparison on real hardware | a macOS build host on real hardware for 2.3 |
 | X | Checks across modes, and the README | project-requirements 1.1–2.1 | at the gates below | below | 1.4 (older profile) | — |
 
 Critical path: S1 → S2 → S3 → S5 → S6 → S7 → S13 → S14 → S15. S4 runs beside S3.
