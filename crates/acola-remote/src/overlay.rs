@@ -1257,7 +1257,7 @@ impl Disk for RealDisk {
             let c = p.join(OsStr::from_bytes(&e.name));
             match e.kind {
                 Some(Kind::Whiteout) => self.remove(&c)?,
-                Some(Kind::File | Kind::Symlink) => std::fs::remove_file(&c)?,
+                Some(Kind::File | Kind::Symlink) => not_found_ok(std::fs::remove_file(&c))?,
                 _ => self.remove_all(&c)?,
             }
         }
@@ -1279,10 +1279,9 @@ impl Disk for RealDisk {
         let entries = std::fs::read_dir(dir).and_then(|r| {
             r.map(|e| {
                 let e = e?;
-                let t = e.file_type()?;
-                Ok(Entry {
-                    name: e.file_name().into_vec(),
-                    kind: if t.is_dir() {
+                // Where the type needs an `lstat` and the entry is gone, `meta` says so later.
+                let kind = e.file_type().ok().and_then(|t| {
+                    if t.is_dir() {
                         Some(Kind::Dir)
                     } else if t.is_file() {
                         Some(Kind::File)
@@ -1290,7 +1289,11 @@ impl Disk for RealDisk {
                         Some(Kind::Symlink)
                     } else {
                         None
-                    },
+                    }
+                });
+                Ok(Entry {
+                    name: e.file_name().into_vec(),
+                    kind,
                 })
             })
             .collect()
