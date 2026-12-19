@@ -1,0 +1,68 @@
+diff --git a/gradle/base/settings.gradle.kts b/gradle/base/settings.gradle.kts
+index 67d0cda..b786225 100644
+--- a/gradle/base/settings.gradle.kts
++++ b/gradle/base/settings.gradle.kts
+@@ -8,3 +8,16 @@ dependencyResolutionManagement {
+ 
+ include("code-generator-model")
+ include("dsl-extensions")
++
++// Build the build logic with the Kotlin Gradle plugin of the main build instead of the one
++// embedded in Gradle (2.0.21), which fails on hosts Kotlin/Native does not know, e.g. FreeBSD.
++gradle.beforeProject {
++	buildscript {
++		repositories {
++			gradlePluginPortal()
++		}
++		dependencies {
++			classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.2.21")
++		}
++	}
++}
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index 8388407..e28b687 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -96,7 +96,7 @@ japicmp = { id = "me.champeau.gradle.japicmp", version = "0.4.6" }
+ jmh = { id = "me.champeau.jmh", version = "0.7.3" }
+ jreleaser = { id = "org.jreleaser", version = "1.19.0" }
+ # check if workaround in gradle.properties can be removed when updating
+-kotlin = { id = "org.jetbrains.kotlin.jvm", version = "2.1.21" }
++kotlin = { id = "org.jetbrains.kotlin.jvm", version = "2.2.21" }
+ node = { id = "com.github.node-gradle.node", version = "7.1.0" }
+ plantuml = { id = "io.freefair.plantuml", version = "8.13.1" }
+ shadow = { id = "com.gradleup.shadow", version = "8.3.6" }
+diff --git a/gradle/plugins/common/src/main/kotlin/junitbuild.kotlin-library-conventions.gradle.kts b/gradle/plugins/common/src/main/kotlin/junitbuild.kotlin-library-conventions.gradle.kts
+index 73680fc..163c77c 100644
+--- a/gradle/plugins/common/src/main/kotlin/junitbuild.kotlin-library-conventions.gradle.kts
++++ b/gradle/plugins/common/src/main/kotlin/junitbuild.kotlin-library-conventions.gradle.kts
+@@ -13,7 +13,7 @@ tasks.named("kotlinSourcesJar") {
+ 
+ tasks.withType<KotlinCompile>().configureEach {
+ 	compilerOptions {
+-		apiVersion = KotlinVersion.fromVersion("1.6")
++		apiVersion = KotlinVersion.fromVersion("1.8")
+ 		languageVersion = apiVersion
+ 		allWarningsAsErrors = false
+ 		// Compiler arg is required for Kotlin 1.6 and below
+diff --git a/gradle/plugins/settings.gradle.kts b/gradle/plugins/settings.gradle.kts
+index b483cf0..f87da4b 100644
+--- a/gradle/plugins/settings.gradle.kts
++++ b/gradle/plugins/settings.gradle.kts
+@@ -27,3 +27,16 @@ include("japicmp")
+ include("publishing")
+ 
+ enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")
++
++// Build the build logic with the Kotlin Gradle plugin of the main build instead of the one
++// embedded in Gradle (2.0.21), which fails on hosts Kotlin/Native does not know, e.g. FreeBSD.
++gradle.beforeProject {
++	buildscript {
++		repositories {
++			gradlePluginPortal()
++		}
++		dependencies {
++			classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.2.21")
++		}
++	}
++}
