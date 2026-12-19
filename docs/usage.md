@@ -342,6 +342,22 @@ the end it adds a block after a `# push hints` line: a line per wait
 (`T W data|listing WAIT_MS SERIAL_MS PATH`, T the wait's start in seconds on the build host) and
 one per hint (`0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN`).
 
+## Performance hints
+
+acola suggests `push_files` patterns; `pull_files` you choose yourself.
+
+- `push_files`: run the build once with `--stats` over the link you build on. Its last line,
+  `push_files hints`, names up to three patterns for `.acola` with the seconds each would save
+  and the MB it would push; acola suggests a pattern only when the time saved exceeds the time
+  its push takes. It finds them from the reads the build made one after another on the link
+  (name stems such as `**/Kconfig*`, extensions such as `**/*.mk`, subtrees such as
+  `sys/conf/**`). When listing waits dominate it advises the breadth walk instead. Add the
+  patterns, run again and compare `chained reads`; `--trace-out` lists every wait and every
+  candidate (Statistics and traces).
+- `pull_files`: no suggestions. The build host does not know which outputs you use on this
+  machine. Start from the ecosystem table in Output directories; `--stats` reports what the
+  pull sent (with its MB), found unchanged, removed, left (changed locally) and failed.
+
 ## Limits
 
 - Build hosts run Linux on x86_64 or arm64 (aarch64), FreeBSD on x86_64, or macOS with macFUSE;
