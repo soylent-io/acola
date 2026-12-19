@@ -248,8 +248,9 @@ pull_files = [
   the client already has with the same size, mtime and permissions is not sent again.
 - A pulled file the build removed is removed locally while the local copy is still the one that
   came back; one the user changed stays, with a line on stderr.
-- Files are copied as they are: absolute paths of the build host in them (rpaths, debug info,
-  SwiftPM's resource bundle paths) do not hold on the client.
+- Files are copied as they are: absolute paths the build wrote into them (rpaths, debug info,
+  SwiftPM's resource bundle paths) hold on the client only when the build ran at the tree's own
+  path (`same_path`, above).
 - Copying elsewhere, packaging or installing is the local side's job, after acola: kernel and
   FreeBSD installs go into an in-tree directory (`INSTALL_PATH`, `DESTDIR`) that `pull_files`
   names.

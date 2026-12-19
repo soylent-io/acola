@@ -33,12 +33,15 @@
 - SwiftPM: `swift test --skip-build` on macOS runs the test bundle
   `.build/<triple>/debug/<Package>PackageTests.xctest` and the resource bundles
   `.build/<triple>/debug/<Package>_<Target>.bundle` beside it; `.build/debug` is a symlink to
-  the triple's directory. Which other files under `.build` it reads before running (build
-  description, workspace state) [?] task 6.1.
+  the triple's directory. It reads nothing else under `.build`: the test bundle and the
+  resource bundle are enough, the `.build/debug` link included only for convenience (task 6.1,
+  2026-12-19, Swift 6.3.3 on both sides).
 - SwiftPM's generated resource bundle accessor (`Bundle.module`) looks for the bundle beside the
   main bundle and then at the absolute path where the build put it. For an `.xctest` run by
-  `xctest` the first lookup misses, so a bundle built at the host's mount path is not found on
-  the client [?] task 6.1.
+  `xctest` the first lookup misses (it looks beside the toolchain's test helper). The second
+  holds on the client when the build ran at the tree's own path (`same_path`), and only then:
+  run from a copy of the tree at another path, the test stops with "could not load resource
+  bundle" (task 6.1).
 
 ## Goals / Non-Goals
 
@@ -257,12 +260,12 @@ pull_files = ["**/target/*.jar"]
 - A pulled file can hold absolute paths of the build host: SwiftPM's resource bundle accessor
   falls back to the bundle's build path, executables have rpaths and debug info with the mount
   path, symlinks may point at it. `pull_files` copies bytes and never rewrites them, so such
-  files fail or misbehave on the client: an `.xctest` whose code uses `Bundle.module` does not
-  find its resources [?] task 6.1.
-- The planned change that builds at the client's path makes the build's mount path the client's
-  path, so these paths resolve on the client too. Pulled test bundles that use resources need
-  that change; `docs/usage.md` says so. This change depends on it for nothing else: the manifest
-  and patterns are relative to the tree root, so they hold at either mount path.
+  files fail or misbehave on the client where the build ran elsewhere.
+- With `same_path` the build's mount path is the client's path, so these paths resolve on the
+  client: an `.xctest` cross-built on a Linux build host finds its resources through
+  `Bundle.module` (task 6.1). With `same_path: off` it does not; `docs/usage.md` says so. This
+  change depends on it for nothing else: the manifest and patterns are relative to the tree
+  root, so they hold at either mount path.
 
 ### P11. Hand-over to tool-integration
 

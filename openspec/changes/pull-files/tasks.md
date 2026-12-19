@@ -35,7 +35,7 @@ the SwiftPM toolchain and macOS SDK for cross builds. Everything else is unit te
 
 ## 6. SwiftPM from a Mac client
 
-- [ ] 6.1 From the older Intel Mac client to a Linux build host that cross-builds SwiftPM packages for macOS: a package with a test target that has resources, `.build` in `output_dirs` and P2's SwiftPM `pull_files`; then `swift test --skip-build` locally; record in design.md Context which files under `.build` it needs besides the bundles (adding them to P2's example), whether `Bundle.module` finds the resources (expected not, P10), and the bytes pulled against the size of `.build`; verify by the recorded results, with the test target without resources passing
+- [x] 6.1 From the older Intel Mac client to a Linux build host that cross-builds SwiftPM packages for macOS: a package with a test target that has resources, `.build` in `output_dirs` and P2's SwiftPM `pull_files`; then `swift test --skip-build` locally; record in design.md Context which files under `.build` it needs besides the bundles (adding them to P2's example), whether `Bundle.module` finds the resources (expected not, P10), and the bytes pulled against the size of `.build`; verify by the recorded results, with the test target without resources passing (2026-12-19: a package with a Swift Testing target that reads a resource through `Bundle.module` and one that does not, cross-built with the Linux host's macOS Swift SDK, which has no XCTest; both pass locally; only the `.xctest` and the resource bundle are needed; `Bundle.module` finds the resources through the build path, which `same_path` made the client's; 2.2 MB pulled, 9 files, of a 158 MB `.build`)
 
 ## 7. Later environments
 
