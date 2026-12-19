@@ -68,12 +68,13 @@ The analysis is in [linux-wan.md](linux-wan.md).
   ("…"): their 3f2e4cc runs failed, and the pairs run again once the WAN link is back to its
   rate of that day. Containerization, added later, is queued too.
 - **LAN acola 26.12.3**: as LAN acola 26.12.0, with release v26.12.3 as client and agent and
-  the corpus of the WAN acola push-all column. Over v26.12.1 it keeps OPEN and RELEASE in the
+  the corpus of 6d71dbd: directory listings are pushed, and only the Linux and FreeBSD rows push
+  files, with WAN acola push-uncapped's patterns. Over v26.12.1 it keeps OPEN and RELEASE in the
   kernel where it offers `NO_OPEN_SUPPORT` (change fuse-no-open), answers FLUSH with ENOSYS, and
   adds FUSE requests per opcode in `--stats` and the `fuse_queues` host setting (default 1); the
   `store_size` host setting (K, M, G, T; 3845882's `store_mib`) came with v26.12.1. FUSE over
   io_uring is compiled out, so the builder's `enable_uring=Y` has no effect. Each row starts
-  cold after `acola --forget` (`buildkernel` reuses `kernel-toolchain`'s), on 2026-12-15.
+  cold after `acola --forget` (`buildkernel` reuses `kernel-toolchain`'s), on 2026-12-19.
 
 |  | Version |
 |---|---|
@@ -88,26 +89,26 @@ why some of them are faster than Local.
 | Project | Build | Build cache | Mac | Local | LAN reverse sshfs | WAN reverse sshfs | LAN acola 26.12.0 | WAN acola 26.12.0 | LAN acola push-uncapped | WAN acola push-uncapped | WAN acola push-all | LAN acola 26.12.3 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | acola PoC (its Cargo workspace) | `cargo build --release` | warm download | 96.8 s | 33.2 s | 34.1 s (+3%) | 54.0 s (+63%) | 26.5 s (-20%) | 28.0 s (-16%) | 26.4 s (-20%) | 29.0 s (-13%)⁹ | 27.0 s (-19%) | 26.8 s (-19%) |
-| curl (v8.23.0) | configure, make | — | — | 23.4 s | 31.5 s (+35%) | 750.0 s (+3105%) | 24.4 s (+4%) | 74.0 s (+216%) | 24.6 s (+5%) | 75.0 s (+221%)⁹ | 26.0 s (+11%) | 24.7 s (+6%) |
+| curl (v8.23.0) | configure, make | — | — | 23.4 s | 31.5 s (+35%) | 750.0 s (+3105%) | 24.4 s (+4%) | 74.0 s (+216%) | 24.6 s (+5%) | 75.0 s (+221%)⁹ | 26.0 s (+11%) | 26.1 s (+12%) |
 | git (v2.56.1) | Meson, ninja | — | — | 6.6 s | 10.5 s (+59%) | — | 7.7 s (+17%) | 511.0 s (+7642%) | 6.8 s (+3%) | 55.0 s (+733%)⁹ | … | 7.2 s (+9%) |
-| git (v2.56.1, release tarball) | Meson, ninja | — | — | 6.0 s | 7.9 s (+32%) | — | 6.3 s (+5%) | 35.0 s (+483%) | 6.4 s (+7%) | 43.0 s (+617%)⁹ | 10.0 s (+67%) | 6.4 s (+7%) |
-| Protocol Buffers (v36.2) | CMake | — | — | 56.0 s | 78.6 s (+40%) | 1044.0 s (+1764%) | 57.6 s (+3%) | 65.0 s (+16%) | 57.5 s (+3%) | 65.0 s (+16%)⁹ | 58.0 s (+4%) | 58.7 s (+5%) |
-| Nushell (v0.117.0) | Cargo | warm download | — | 183.4 s | 185.5 s (+1%) | 1887.0 s (+929%) | 128.4 s (-30%) | 312.0 s (+70%) | 128.7 s (-30%) | 334.0 s (+82%)⁹ | 131.0 s (-29%) | 131.9 s (-28%) |
-| Prometheus (v3.16.0) | `go build` | warm download | — | 52.0 s | 55.3 s (+6%) | 1170.0 s (+2150%) | 54.9 s (+6%) | 281.0 s (+440%) | 52.0 s (+0%) | 149.0 s (+187%)⁹ | 58.0 s (+12%) | 52.8 s (+2%) |
-| pydantic-core (v2.41.5) | maturin wheel | warm download | — | 104.8 s | 115.7 s (+10%) | 196.0 s (+87%) | 71.2 s (-32%) | 97.0 s (-7%) | 71.3 s (-32%) | 88.0 s (-16%)⁹ | 84.0 s (-20%) | 71.9 s (-31%) |
-| TypeScript (v6.0.3) | npm, hereby | warm download | — | 18.5 s⁴ | 19.7 s (+6%)⁴ | 120.0 s (+549%) | 18.8 s (+2%)⁶ | 22.0 s (+19%) | 19.2 s (+4%) | 35.0 s (+89%)⁹ | 20.0 s (+8%) | 19.8 s (+7%) |
-| TypeScript (v6.0.3) | Bun, hereby | cold | — | 15.4 s | 16.6 s (+8%) | 109.0 s (+608%) | 15.6 s (+1%) | 19.0 s (+23%) | 16.0 s (+4%) | 24.0 s (+56%)⁹ | 19.0 s (+23%) | 16.2 s (+5%) |
-| Containerization (0.60.1), cross-built for macOS x86_64 | SwiftPM, Swift SDK `macosx` | warm download | — | 217.0 s | — | — | — | — | — | — | … | 231.8 s (+7%)¹¹ |
+| git (v2.56.1, release tarball) | Meson, ninja | — | — | 6.0 s | 7.9 s (+32%) | — | 6.3 s (+5%) | 35.0 s (+483%) | 6.4 s (+7%) | 43.0 s (+617%)⁹ | 10.0 s (+67%) | 6.6 s (+10%) |
+| Protocol Buffers (v36.2) | CMake | — | — | 56.0 s | 78.6 s (+40%) | 1044.0 s (+1764%) | 57.6 s (+3%) | 65.0 s (+16%) | 57.5 s (+3%) | 65.0 s (+16%)⁹ | 58.0 s (+4%) | 58.4 s (+4%) |
+| Nushell (v0.117.0) | Cargo | warm download | — | 183.4 s | 185.5 s (+1%) | 1887.0 s (+929%) | 128.4 s (-30%) | 312.0 s (+70%) | 128.7 s (-30%) | 334.0 s (+82%)⁹ | 131.0 s (-29%) | 130.8 s (-29%) |
+| Prometheus (v3.16.0) | `go build` | warm download | — | 52.0 s | 55.3 s (+6%) | 1170.0 s (+2150%) | 54.9 s (+6%) | 281.0 s (+440%) | 52.0 s (+0%) | 149.0 s (+187%)⁹ | 58.0 s (+12%) | 51.8 s (+0%) |
+| pydantic-core (v2.41.5) | maturin wheel | warm download | — | 104.8 s | 115.7 s (+10%) | 196.0 s (+87%) | 71.2 s (-32%) | 97.0 s (-7%) | 71.3 s (-32%) | 88.0 s (-16%)⁹ | 84.0 s (-20%) | 71.4 s (-32%) |
+| TypeScript (v6.0.3) | npm, hereby | warm download | — | 18.5 s⁴ | 19.7 s (+6%)⁴ | 120.0 s (+549%) | 18.8 s (+2%)⁶ | 22.0 s (+19%) | 19.2 s (+4%) | 35.0 s (+89%)⁹ | 20.0 s (+8%) | 19.0 s (+3%) |
+| TypeScript (v6.0.3) | Bun, hereby | cold | — | 15.4 s | 16.6 s (+8%) | 109.0 s (+608%) | 15.6 s (+1%) | 19.0 s (+23%) | 16.0 s (+4%) | 24.0 s (+56%)⁹ | 19.0 s (+23%) | 16.8 s (+9%) |
+| Containerization (0.60.1), cross-built for macOS x86_64 | SwiftPM, Swift SDK `macosx` | warm download | — | 217.0 s | — | — | — | — | — | — | … | 233.7 s (+8%)¹⁰ |
 | **No output dirs on the host** |  |  |  |  |  |  |  |  |  |  |  |  |
-| Apache Maven (v3.10.2) | Maven, `-T 1C` | warm download | — | 23.4 s | ❌ failed¹ | — | 25.6 s (+9%)⁷ | 213.0 s (+810%)⁷ | 25.3 s (+8%)⁷ | 221.0 s (+844%)⁷,⁹ | … | 24.6 s (+5%)¹⁰ |
-| JUnit 5 (v5.14.5) | Gradle, `--parallel` | warm download | — | 123.3 s | 141.1 s (+14%) | — | 124.7 s (+1%) | 270.0 s (+119%) | 124.8 s (+1%) | 251.0 s (+104%)⁹ | 125.0 s (+1%) | 127.6 s (+3%) |
+| Apache Maven (v3.10.2) | Maven, `-T 1C` | warm download | — | 23.4 s | ❌ failed¹ | — | 25.6 s (+9%)⁷ | 213.0 s (+810%)⁷ | 25.3 s (+8%)⁷ | 221.0 s (+844%)⁷,⁹ | … | 25.9 s (+11%) |
+| JUnit 5 (v5.14.5) | Gradle, `--parallel` | warm download | — | 123.3 s | 141.1 s (+14%) | — | 124.7 s (+1%) | 270.0 s (+119%) | 124.8 s (+1%) | 251.0 s (+104%)⁹ | 125.0 s (+1%) | 126.1 s (+2%) |
 | Jellyfin (v12.4) | .NET SDK 11 | warm download | — | 29.0 s⁵ | 41.3 s (+42%)⁵ | — | 30.2 s (+4%) | 60.0 s (+107%) | 29.7 s (+2%) | 59.0 s (+103%)⁹ | 31.0 s (+7%) | 29.2 s (+1%) |
 | **Kernel/world** |  |  |  |  |  |  |  |  |  |  |  |  |
-| Linux (v7.3.7) | `defconfig` | — | — | 105.2 s | 169.8 s (+61%)<br>9 + 161 | — | 116.1 s (+10%)<br>6 + 110 | 250.0 s (+138%)<br>15 + 235 | 116.6 s (+11%)<br>6 + 111 | 136.0 s (+29%)<br>10 + 125 | … | 112.6 s (+7%)<br>7 + 105 |
-| Linux (v7.3.7) | `allmodconfig` | — | — | 1299.5 s | 2094.6 s (+61%)<br>8 + 2086 | — | 1436.3 s (+11%)<br>6 + 1431 | 1615.0 s (+24%)<br>13 + 1603 | 1435.5 s (+10%)<br>6 + 1429 | 1592.0 s (+23%)<br>64 + 1521 | 1656.0 s (+27%)<br>190 + 1466 | 1319.5 s (+2%)<br>7 + 1312 |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `kernel-toolchain` through `make.py`, objdir `obj-GENERIC` | — | — | 354.6 s | 365.6 s (+3%) | — | 357.6 s (+1%) | 454.0 s (+28%) | 357.9 s (+1%) | 386.0 s (+9%) | 410.0 s (+16%) | 357.1 s (+1%) |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildkernel` GENERIC through `make.py`, objdir `obj-GENERIC` | — | — | 96.6 s | ❌ failed² | — | 104.3 s (+8%) | 190.0 s (+97%) | 105.1 s (+9%) | 164.0 s (+70%) | 156.0 s (+61%) | 100.8 s (+4%) |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildworld` through `make.py`, objdir `obj-world` | — | — | 1419.5 s | ❌ failed³ | — | 1441.0 s (+2%) | 1783.0 s (+26%) | 1447.3 s (+2%) | 1710.0 s (+20%) | 1560.0 s (+10%) | 1432.6 s (+1%) |
+| Linux (v7.3.7) | `defconfig` | — | — | 105.2 s | 169.8 s (+61%)<br>9 + 161 | — | 116.1 s (+10%)<br>6 + 110 | 250.0 s (+138%)<br>15 + 235 | 116.6 s (+11%)<br>6 + 111 | 136.0 s (+29%)<br>10 + 125 | … | 108.4 s (+3%)<br>6 + 102 |
+| Linux (v7.3.7) | `allmodconfig` | — | — | 1299.5 s | 2094.6 s (+61%)<br>8 + 2086 | — | 1436.3 s (+11%)<br>6 + 1431 | 1615.0 s (+24%)<br>13 + 1603 | 1435.5 s (+10%)<br>6 + 1429 | 1592.0 s (+23%)<br>64 + 1521 | 1656.0 s (+27%)<br>190 + 1466 | 1312.8 s (+1%)<br>6 + 1306 |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `kernel-toolchain` through `make.py`, objdir `obj-GENERIC` | — | — | 354.6 s | 365.6 s (+3%) | — | 357.6 s (+1%) | 454.0 s (+28%) | 357.9 s (+1%) | 386.0 s (+9%) | 410.0 s (+16%) | 356.4 s (+1%) |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildkernel` GENERIC through `make.py`, objdir `obj-GENERIC` | — | — | 96.6 s | ❌ failed² | — | 104.3 s (+8%) | 190.0 s (+97%) | 105.1 s (+9%) | 164.0 s (+70%) | 156.0 s (+61%) | 99.9 s (+3%) |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildworld` through `make.py`, objdir `obj-world` | — | — | 1419.5 s | ❌ failed³ | — | 1441.0 s (+2%) | 1783.0 s (+26%) | 1447.3 s (+2%) | 1710.0 s (+20%) | 1560.0 s (+10%) | 1424.9 s (+0%) |
 
 Under each Linux time is its split into the config step (`make O=$obj defconfig` or
 `allmodconfig`, which first builds kconfig's `conf`) and `make -j32`, as config + make in
@@ -205,11 +206,46 @@ the link back to the client. What each writes, from a Local build's tree on the 
    to file pushes. git (Meson) was not cold: the run before it had written the builder's
    `.git/index` back to the client, so `git describe --dirty` read 1,413 files (46.8 MB) instead
    of 4,946 (67.9 MB).
-10. The first run failed apache-rat as in footnote 1 (4 unapproved files in `maven-settings`'
-    `target/`), after 6.9 s; the time shown is a second run, cold again after `acola --forget`.
-11. `acola --forget` drops the builder's `.build` too, so SwiftPM refills its 30 dependency
+10. `acola --forget` drops the builder's `.build` too, so SwiftPM refills its 30 dependency
     checkouts from its own cache on the builder within the timed build. A run without the
     forget, after the warm-up, took 218.4 s (+1%).
+
+## Second builder
+
+The corpus on a smaller builder, measured from 2026-12-18 to 2026-12-19: 16 vCPUs (16 cores, one
+thread each) of a Xeon (Granite Rapids) host, one NUMA node; AES-NI, VAES, AVX-512; 31 GiB;
+Ubuntu 26.04.1, kernel 7.0, `enable_uring=Y`; 1 TB virtio-blk. Its toolchains are the first
+builder's, except that Java 21 comes through `JAVA_HOME` (the host's default is 25) and Maven is
+3.9.16 (3.9.12 on the first builder). **Local** builds on the builder's own disk; **LAN acola 26.12.3** builds
+from the client VM above, with release v26.12.3 as client and agent and the corpus of 6d71dbd,
+each row cold after `acola --forget` (`buildkernel` reuses `kernel-toolchain`'s). Percentages
+compare with this table's Local column; Linux splits as above.
+
+| Project | Build | Local | LAN acola 26.12.3 |
+|---|---|---|---|
+| acola PoC (its Cargo workspace) | `cargo build --release` | 28.2 s | 27.1 s (-4%) |
+| curl (v8.23.0) | configure, make | 30.0 s | 38.3 s (+28%) |
+| git (v2.56.1) | Meson, ninja | 8.8 s | 13.5 s (+53%) |
+| git (v2.56.1, release tarball) | Meson, ninja | 8.4 s | 10.2 s (+21%) |
+| Protocol Buffers (v36.2) | CMake | 72.5 s | 90.0 s (+24%) |
+| Nushell (v0.117.0) | Cargo | 150.9 s | 176.1 s (+17%) |
+| Prometheus (v3.16.0) | `go build` | 71.2 s | 97.9 s (+38%) |
+| pydantic-core (v2.41.5) | maturin wheel | 61.9 s | 81.8 s (+32%) |
+| TypeScript (v6.0.3) | npm, hereby | 20.5 s | 22.9 s (+12%) |
+| TypeScript (v6.0.3) | Bun, hereby | 17.8 s | 19.5 s (+10%) |
+| Containerization (0.60.1), cross-built for macOS x86_64 | SwiftPM, Swift SDK `macosx` | 263.1 s | 602.1 s (+129%)¹ |
+| Apache Maven (v3.10.2) | Maven, `-T 1C` | 30.1 s | 37.4 s (+24%) |
+| JUnit 5 (v5.14.5) | Gradle, `--parallel` | 138.6 s | 144.9 s (+5%) |
+| Jellyfin (v12.4) | .NET SDK 11 | 40.1 s | 44.3 s (+10%) |
+| Linux (v7.3.7) | `defconfig` | 167.5 s<br>9 + 159 | 166.6 s (-1%)<br>8 + 159 |
+| Linux (v7.3.7) | `allmodconfig` | 2495.2 s<br>9 + 2486 | 2323.3 s (-7%)<br>9 + 2314 |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `kernel-toolchain` through `make.py`, objdir `obj-GENERIC` | 496.9 s | 511.1 s (+3%) |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildkernel` GENERIC through `make.py`, objdir `obj-GENERIC` | 152.3 s | 146.4 s (-4%) |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildworld` through `make.py`, objdir `obj-world` | 2151.6 s | 2183.9 s (+2%) |
+
+1. 300 s of it is SwiftPM's fetch of `swift-certificates` from GitHub, which timed out
+   ("Connection timed out after 300033 milliseconds") before SwiftPM went on with its cached
+   checkout; acola's data stall was 0.2 s. A re-run is queued.
 
 ## FUSE requests
 
