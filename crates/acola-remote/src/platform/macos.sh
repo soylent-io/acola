@@ -28,7 +28,7 @@ exec 4<&-
 
 for old in .acola-scratch .acola.toml; do
 	[ -f "$src/.acola" ] || [ ! -f "$src/$old" ] ||
-		echo "acola: $old is no longer read; output_dirs and the settings go in .acola (TOML)" >&2
+		echo "acola: $old is no longer read; pull_files and the settings go in .acola (TOML)" >&2
 done
 
 # The agent's file system serves the overlay mode's union itself (change macos-overlay U1).

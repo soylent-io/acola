@@ -165,7 +165,7 @@ the sources are now read during the compile instead of during `git describe`.
 WAN reverse sshfs is skipped ("—") for git and from Apache Maven onward: at 20 to 30 times
 Local on the rows before them, the rest would have taken days.
 
-In the remote columns, `output_dirs` in `.acola` keeps build outputs and installed
+In the remote columns, output directories in `.acola` keep build outputs and installed
 packages on the builder's disk: `node_modules/` and `built/` for TypeScript.
 
 The rows under "No output dirs on the host" ran without them, so everything they wrote crossed

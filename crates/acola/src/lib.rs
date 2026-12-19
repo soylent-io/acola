@@ -121,11 +121,11 @@ fn agent_output_dirs(src: &Path) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
     let plan = acola_tools::Plan::without_presets(src, &config)?;
-    // File globs keep files only in the overlay mode (overlay-mode V2).
-    if !plan.output_globs.is_empty() {
+    // File globs keep files only in the overlay mode (overlay-mode V2, pull-list L3).
+    for g in &plan.output_globs {
         eprintln!(
-            "acola: outputs {} apply only in the overlay mode; their files come back",
-            plan.output_globs.join(", ")
+            "acola: pull_files `!{g}` keeps nothing on the host in plain mode; a directory \
+             ends in `/`"
         );
     }
     std::io::stdout().write_all(output_dir_lines(&plan.output_dirs)?.as_bytes())?;
@@ -500,8 +500,13 @@ fn run_build(
     let plan =
         (acola_tools::Plan::without_presets(&root, &tree_config).ok()).filter(|_| tree_config_ok);
     for p in plan.iter().flat_map(|p| p.pull_rules().idle()) {
-        eprintln!("acola: pull_files `{p}` names nothing in an output directory");
+        eprintln!("acola: pull_files `{p}` names nothing kept on the host");
     }
+    // The pull rules without the output directories, which RUN's `outputs` carries.
+    let pull_files = match plan {
+        Some(_) => tree_config.pull_files.pulls.clone(),
+        None => Vec::new(),
+    };
     let outputs = tree_outputs(plan, &tree_config, host_config.overlay, read_only);
     // The walk skips the output directories; pull_files names files in them.
     let output_dirs = match breadth {
@@ -558,7 +563,7 @@ fn run_build(
             .filter(|_| breadth > 0)
             .map(|m| -> acola_local::breadth::Matcher { Arc::new(Pushed(m)) }),
         log_waits,
-        pull_files: tree_config.pull_files.clone(),
+        pull_files,
         store_size,
         fuse_queues,
         lanes,
@@ -1337,6 +1342,22 @@ mod tests {
         let o = tree_outputs(plan, &config, None, false);
         assert!(o.known && o.overlay);
         assert!(!tree_outputs(None, &config, None, true).overlay);
+    }
+
+    #[test]
+    fn outputs_come_from_the_kept_entries() {
+        // RUN's outputs and globs are the `!` entries; the pull rules keep the others.
+        let config = acola_tools::Config::parse(
+            "pull_files = [\"!target/\", \"!**/*.o\", \"target/app\", \"!target/x/*.o\"]",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let plan = acola_tools::Plan::without_presets(dir.path(), &config).ok();
+        let o = tree_outputs(plan, &config, None, false);
+        assert_eq!(o.dirs, [PathBuf::from("target")]);
+        assert_eq!(o.globs, ["**/*.o"]);
+        let pulls: Vec<_> = config.pull_files.pulls.iter().map(|p| p.text()).collect();
+        assert_eq!(pulls, ["!**/*.o", "target/app", "!target/x/*.o"]);
     }
 
     #[test]

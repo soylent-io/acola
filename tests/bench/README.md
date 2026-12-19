@@ -18,9 +18,9 @@ How the corpus in [corpus.toml](corpus.toml) is built, queued, re-run and record
 - The one exception to clean builds is an incremental build after an edit (native-protocol
   tasks 6.7 and 10.3, persistent-mode task 5.2).
 - Outputs go to `$obj` on the build host where the tool allows it. Otherwise the row lists its
-  output and package directories in `output_dirs`, written as `output_dirs` into the tree's
-  `.acola` before the warm-up. Rows that can do neither sit under "No output dirs on the
-  host" in the table.
+  output and package directories in `output_dirs`, written as `!DIR/` entries of `pull_files`
+  into the tree's `.acola` before the warm-up. Rows that can do neither sit under "No output
+  dirs on the host" in the table.
 - The project's own build command is not changed to make a row pass without the maintainer's
   OK. A change that was approved is noted in a footnote.
 - Toolchains are pinned to the versions the project asks for, installed in the user's

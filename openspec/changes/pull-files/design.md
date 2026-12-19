@@ -87,6 +87,9 @@
 
 ### P2. Patterns
 
+Change pull-list (2026-12-19) makes `pull_files` also say what stays on the host: its `!`
+entries replace `output_dirs` and `outputs`.
+
 - Compiled with `plan::glob_set` and matched against the path from the tree root, exactly as
   `push_files`: `**` crosses directories; `*`, `?`, `[...]` and `{a,b}` stay within one name; a
   pattern that names a directory names every file below it, so `.build/*/debug/*.xctest` takes

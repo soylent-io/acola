@@ -142,7 +142,7 @@ impl Host {
 
     fn rules(&self, toml: &str) -> PullRules {
         let c = acola_tools::Config::parse(toml).unwrap();
-        PullRules::new(&self.dirs, &c.pull_files).unwrap()
+        PullRules::new(&self.dirs, &c.pull_files.pulls).unwrap()
     }
 
     fn pull(&self, rules: &PullRules, client: &mut Fake) -> (Counts, Vec<String>) {

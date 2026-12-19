@@ -1,15 +1,18 @@
-//! The `.acola` model (TOML, in the tree root): output directories, pull and push rules,
-//! preset overrides and the output store (tool-integration design.md T3, T4, T10; change
-//! pull-files).
+//! The `.acola` model (TOML, in the tree root): pull and push rules, preset overrides and the
+//! output store (tool-integration design.md T3, T4, T10; changes pull-files, pull-list).
+//! `pull_files` says what stays on the host (`!` entries) and what comes back from there.
 //!
 //! ```toml
 //! host = "buildhost"
 //! output_store = "encrypted"          # disk | encrypted | tmpfs
 //! output_store_fallback = "disk"
 //! presets = ["cargo"]                 # replaces detection
-//! output_dirs = ["out", { dir = "obj", var = "OBJDIR" }]
-//! pull_files = ["out/*.bin", { pattern = "out/bin/*", kind = "executable" }, "!out/tmp"]
-//! outputs = ["target", "**/*.o"]     # output_dirs, plus file globs with `**` (overlay-mode V2)
+//! pull_files = [
+//!     "!out/", "!**/*.o",                  # stay on the host; file globs in the overlay mode
+//!     { pattern = "!obj/", var = "OBJDIR" }, # under the output root, named by OBJDIR
+//!     { pattern = "!target/", marker = "pom.xml" }, # target/ beside each pom.xml
+//!     "out/*.bin", { pattern = "out/bin/*", kind = "executable" }, "!out/tmp",
+//! ]
 //! overlay = false                     # no overlay; on Linux hosts the overlay is the default
 //! push = [{ from = "kernel.config", to = "linux/.config" }]
 //! vars = { CFLAGS = "-O2" }
@@ -17,7 +20,7 @@
 //! push_files = ["**/Kconfig*", "!scripts/**"]  # contents pushed with their listing (D12)
 //!
 //! [preset.cargo]                       # each key replaces the preset's own; vars merge
-//! output_dirs = ["target", "target-alt"]
+//! pull_files = ["!target/", "!target-alt/"]
 //!
 //! [preset.make]
 //! enabled = false
@@ -29,7 +32,8 @@ use std::path::{Component, Path};
 
 use serde::Deserialize;
 
-use crate::preset::{OutputDir, Preset, Pull, Rules, Transfer, Var};
+use crate::plan::has_glob;
+use crate::preset::{Kind, OutputDir, Preset, Pull, Rules, Transfer, Var};
 use crate::pull::{Patterns, PullRules};
 
 /// The project config in the tree root.
@@ -55,20 +59,14 @@ pub struct Config {
     pub output_store_fallback: Option<Store>,
     /// When set, these presets apply instead of the detected ones.
     pub presets: Option<Vec<String>>,
-    /// Added to the presets' output directories.
-    #[serde(default)]
-    pub output_dirs: Vec<OutputDir>,
-    /// Added to `output_dirs`, whose entries it takes; an entry with `**` is a file glob
-    /// (change overlay-mode V2).
-    #[serde(default)]
-    pub outputs: Vec<OutputDir>,
     /// `false`: no overlay. `true`: the build runs on an overlay where the build host allows it;
     /// absent: so on a Linux build host, which takes the mode by default (overlay-mode V1).
     pub overlay: Option<bool>,
-    /// Files of output directories that come back, relative to the tree root; they apply to
-    /// every output directory, the presets' too (change pull-files P2).
+    /// What stays on the host (`!` entries) and what of it comes back, relative to the tree
+    /// root; everything else the build writes comes back. They apply to every output
+    /// directory, the presets' too (changes pull-files P2, pull-list L1).
     #[serde(default)]
-    pub pull_files: Vec<Pull>,
+    pub pull_files: PullList,
     #[serde(default)]
     pub push: Vec<Transfer>,
     /// Variables for the build, overriding the presets'.
@@ -89,7 +87,7 @@ pub struct Config {
 }
 
 /// Keys `.acola` no longer takes, and what replaced them: added to the unknown key's error.
-const OLD_KEYS: [(&str, &str); 3] = [
+const OLD_KEYS: [(&str, &str); 4] = [
     (
         "returns",
         "`returns` is now `pull_files`, with patterns from the tree root",
@@ -99,6 +97,10 @@ const OLD_KEYS: [(&str, &str); 3] = [
         "fetch",
         "`fetch` is gone: `pull_files` names files of in-tree output directories, which come \
          back at their own paths",
+    ),
+    (
+        "output_dirs",
+        "`output_dirs` is now `!` entries of `pull_files`, each directory ending in `/`",
     ),
 ];
 
@@ -110,8 +112,9 @@ pub struct PresetOverride {
     /// `false` turns a detected preset off; `true` turns an undetected one on.
     pub enabled: Option<bool>,
     pub tools: Option<Vec<String>>,
-    pub output_dirs: Option<Vec<OutputDir>>,
-    pub pull_files: Option<Vec<Pull>>,
+    /// Its `!` directory entries, if any, replace the preset's output directories; its other
+    /// entries, if any, the preset's pull rules.
+    pub pull_files: Option<PullList>,
     pub host_caches: Option<Vec<String>>,
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
@@ -194,9 +197,15 @@ impl PresetOverride {
         macro_rules! replace {
             ($($f:ident),*) => { $(if let Some(v) = &self.$f { r.$f = v.clone(); })* };
         }
-        replace!(tools, output_dirs, pull_files, host_caches);
-        if self.pull_files.is_some() {
-            r.dir_pulls.clear();
+        replace!(tools, host_caches);
+        if let Some(list) = &self.pull_files {
+            if !list.dirs.is_empty() {
+                r.output_dirs = list.dirs.clone();
+            }
+            if !list.pulls.is_empty() {
+                r.pull_files = list.pulls.clone();
+                r.dir_pulls.clear();
+            }
         }
         merge_vars(&mut r.vars, user_vars(&self.vars));
     }
@@ -211,7 +220,14 @@ impl Config {
                 .iter()
                 .find(|(k, _)| e.contains(&format!("unknown field `{k}`")))
             {
-                Some((_, why)) => Error(format!("{FILE}: {why}")),
+                Some((k, why)) => {
+                    let instead = match *k {
+                        "output_dirs" => replace_output_dirs(text),
+                        _ => None,
+                    };
+                    let instead = instead.map(|p| format!(": {p}")).unwrap_or_default();
+                    Error(format!("{FILE}: {why}{instead}"))
+                }
                 None => Error(format!("{FILE}: {e}")),
             }
         })?;
@@ -236,8 +252,8 @@ impl Config {
     /// The tree's own rules: added to the presets'.
     pub fn rules(&self) -> Rules {
         Rules {
-            output_dirs: self.all_output_dirs().cloned().collect(),
-            pull_files: self.pull_files.clone(),
+            output_dirs: self.pull_files.dirs.clone(),
+            pull_files: self.pull_files.pulls.clone(),
             vars: user_vars(&self.vars).collect(),
             ..Rules::default()
         }
@@ -257,8 +273,7 @@ impl Config {
         for name in self.vars.keys().chain(override_vars) {
             var_name(name)?;
         }
-        let own: Vec<OutputDir> = self.all_output_dirs().cloned().collect();
-        check_rules(&own, &self.pull_files)?;
+        check_rules(&self.pull_files)?;
         for t in &self.push {
             relative("from", &t.from)?;
             if !t.to.is_empty() {
@@ -267,17 +282,11 @@ impl Config {
         }
         self.push_files()?;
         for o in self.preset.values() {
-            check_rules(
-                o.output_dirs.as_deref().unwrap_or_default(),
-                o.pull_files.as_deref().unwrap_or_default(),
-            )?;
+            if let Some(l) = &o.pull_files {
+                check_rules(l)?;
+            }
         }
         Ok(())
-    }
-
-    /// `output_dirs` and `outputs` together.
-    pub fn all_output_dirs(&self) -> impl Iterator<Item = &OutputDir> {
-        self.output_dirs.iter().chain(&self.outputs)
     }
 
     /// The matcher of `push_files`; None when it is empty.
@@ -303,43 +312,185 @@ impl Config {
     }
 }
 
-fn check_rules(output_dirs: &[OutputDir], pulls: &[Pull]) -> Result<(), Error> {
-    for s in output_dirs {
-        match s {
-            OutputDir::InTree(p) if is_file_glob(p) => {
-                relative("outputs", p)?;
-                crate::plan::glob_set([p.as_str()])?;
-            }
-            OutputDir::InTree(p) => {
-                relative("output_dirs", p)?;
-                let parent = Path::new(p)
+fn check_rules(list: &PullList) -> Result<(), Error> {
+    PullRules::new(&[], &list.pulls).map(drop)
+}
+
+/// `pull_files`, read as what stays on the host and what comes back (change pull-list L1–L4).
+/// Inside an output directory only what an entry without `!` names comes back, so the pull
+/// rules are every entry but the directories, in order; the last one that names a file decides.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullList {
+    /// `!` entries ending in `/` or `/**`; with `marker` beside each marker file, with `var`
+    /// out of the tree.
+    pub dirs: Vec<OutputDir>,
+    /// The other entries; a `!` one is a file glob the overlay mode keeps (L2).
+    pub pulls: Vec<Pull>,
+}
+
+/// The table form of a `pull_files` entry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PullTable {
+    pattern: String,
+    #[serde(default)]
+    kind: Kind,
+    marker: Option<String>,
+    var: Option<String>,
+}
+
+impl PullList {
+    fn add(&mut self, t: PullTable) -> Result<(), String> {
+        relative("pull_files", t.pattern.trim_start_matches('!')).map_err(|e| e.0)?;
+        let mut e = Pull::parse(&t.pattern, t.kind)?;
+        let what = |e: &Pull, why: &str| format!("pull_files `{}`: {why}", e.text());
+        let dir = (e.pattern.strip_suffix("/**"))
+            .or_else(|| e.pattern.strip_suffix('/'))
+            .filter(|d| e.exclude && !d.contains("**"))
+            .filter(|d| {
+                !Path::new(d)
                     .parent()
-                    .and_then(|x| x.to_str())
-                    .unwrap_or_default();
-                if parent.contains(['*', '?', '[', '{']) {
-                    return Err(Error(format!(
-                        "output_dirs `{p}`: a glob only in the last component"
-                    )));
+                    .and_then(|p| p.to_str())
+                    .is_some_and(has_glob)
+            })
+            .map(str::to_string);
+        if let Some(d) = &dir {
+            relative("pull_files", d).map_err(|_| what(&e, "names no directory of the tree"))?;
+        }
+        let placed = t.marker.is_some() || t.var.is_some();
+        match (t.marker, t.var, dir) {
+            (None, None, None) => {
+                // A `!` glob ending in `/` names what is below it, as one without the `/` does.
+                if e.exclude && e.pattern.ends_with('/') {
+                    e.pattern.truncate(e.pattern.trim_end_matches('/').len());
                 }
+                self.pulls.push(e);
             }
-            OutputDir::InEachDirWith { marker, dir } => {
+            (None, None, Some(d)) => {
+                // Inside an earlier output directory, the entry also excludes there: the last
+                // entry decides.
+                let inside = self.dirs.iter().any(|o| {
+                    matches!(o, OutputDir::InTree(o) if Path::new(&d).starts_with(o) && *o != d)
+                });
+                if inside {
+                    self.pulls.push(Pull {
+                        pattern: d.clone(),
+                        ..e
+                    });
+                }
+                self.dirs.push(OutputDir::InTree(d));
+            }
+            (_, _, Some(d)) if placed && has_glob(&d) => {
+                return Err(what(&e, "a directory with `marker` or `var` takes no glob"));
+            }
+            (Some(marker), None, Some(d)) => {
                 if marker.is_empty() || marker.contains('/') {
-                    return Err(Error(format!(
-                        "output_dirs marker `{marker}` must be a file name"
-                    )));
+                    return Err(what(&e, "`marker` must be a file name"));
                 }
-                relative("output_dirs", dir)?;
+                crate::plan::glob(&marker).map_err(|e| e.0)?;
+                self.dirs.push(OutputDir::InEachDirWith { marker, dir: d });
             }
-            OutputDir::OutOfTree { dir, var } => {
-                relative("output_dirs", dir)?;
-                var_name(var)?;
+            (None, Some(var), Some(d)) => {
+                var_name(&var).map_err(|e| e.0)?;
+                self.dirs.push(OutputDir::OutOfTree { dir: d, var });
+            }
+            (Some(_), Some(_), _) => return Err(what(&e, "`marker` or `var`, not both")),
+            (_, _, None) => {
+                return Err(what(
+                    &e,
+                    "`marker` and `var` are for a `!` directory, ending in `/`, without a glob",
+                ));
             }
         }
+        Ok(())
     }
-    for p in pulls {
-        relative("pull_files", &p.pattern)?;
+}
+
+/// A list of strings or `{ pattern, kind, marker, var }`; serde's own errors name a bad key or
+/// kind.
+impl<'de> Deserialize<'de> for PullList {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<PullList, D::Error> {
+        struct Entry(PullTable);
+        impl<'de> Deserialize<'de> for Entry {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Entry, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = Entry;
+
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        f.write_str("a pattern or { pattern, kind, marker, var }")
+                    }
+
+                    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Entry, E> {
+                        Ok(Entry(PullTable {
+                            pattern: s.into(),
+                            kind: Kind::Any,
+                            marker: None,
+                            var: None,
+                        }))
+                    }
+
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        m: A,
+                    ) -> Result<Entry, A::Error> {
+                        PullTable::deserialize(serde::de::value::MapAccessDeserializer::new(m))
+                            .map(Entry)
+                    }
+                }
+                d.deserialize_any(V)
+            }
+        }
+        let mut list = PullList::default();
+        for Entry(t) in Vec::<Entry>::deserialize(d)? {
+            list.add(t).map_err(serde::de::Error::custom)?;
+        }
+        Ok(list)
     }
-    PullRules::new(&[], pulls).map(drop)
+}
+
+/// The `pull_files` that replaces `.acola`'s `output_dirs`, for the error that refuses it: its
+/// entries ahead of the table's own `pull_files`, one per table that has `output_dirs`; None
+/// when they cannot be read.
+fn replace_output_dirs(text: &str) -> Option<String> {
+    use toml::Value;
+    let table: toml::Table = toml::from_str(text).ok()?;
+    let presets = (table.get("preset").and_then(Value::as_table).into_iter()).flat_map(|t| {
+        t.iter()
+            .map(|(name, p)| (format!("in [preset.{name}]: "), p))
+    });
+    // An entry with `**` was a file glob (`outputs`); the others are directories.
+    let kept = |d: &str| match d.contains("**") {
+        true => format!("!{d}"),
+        false => format!("!{}/", d.trim_end_matches('/')),
+    };
+    let lines = std::iter::once((String::new(), &Value::Table(table.clone())))
+        .chain(presets)
+        .filter_map(|(at, t)| {
+            let old = t.get("output_dirs")?.as_array()?;
+            let mut new = (old.iter())
+                .map(|v| match v {
+                    Value::String(d) => Some(Value::String(kept(d))),
+                    Value::Table(t) => {
+                        let mut e = toml::Table::new();
+                        e.insert("pattern".into(), kept(t.get("dir")?.as_str()?).into());
+                        for k in ["marker", "var"] {
+                            if let Some(v) = t.get(k) {
+                                e.insert(k.into(), v.clone());
+                            }
+                        }
+                        Some(Value::Table(e))
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            if let Some(own) = t.get("pull_files").and_then(Value::as_array) {
+                new.extend(own.iter().cloned());
+            }
+            Some(format!("{at}pull_files = {}", Value::Array(new)))
+        })
+        .collect::<Vec<_>>();
+    (!lines.is_empty()).then(|| lines.join("; "))
 }
 
 /// A `push_files` entry: its glob, and whether it excludes (`!` first).
@@ -348,12 +499,6 @@ fn entry(text: &str) -> (&str, bool) {
         Some(p) => (p, true),
         None => (text, false),
     }
-}
-
-/// Whether an in-tree output entry is a file glob: it has `**`, so it matches files and
-/// directories at any depth instead of naming directories (overlay-mode V2).
-pub fn is_file_glob(p: &str) -> bool {
-    p.contains("**")
 }
 
 /// A name that can be set in an environment.

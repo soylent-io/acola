@@ -23,7 +23,8 @@ pub struct Plan {
     /// In-tree output directories, relative to the tree root, sorted and without nesting.
     pub output_dirs: Vec<PathBuf>,
     /// File globs that stay on the host in the overlay mode, relative to the tree root
-    /// (overlay-mode V2).
+    /// (overlay-mode V2): `!` entries of `pull_files` that are not directories and may name
+    /// files outside every output directory (pull-list L2, L3).
     pub output_globs: Vec<String>,
     /// Directories under the output root and the variable that names each.
     pub out_of_tree: Vec<(String, String)>,
@@ -38,6 +39,11 @@ pub struct Plan {
 
 /// Directories the scan for module markers never enters.
 const VCS: &[&str] = &[".git", ".hg", ".svn"];
+
+/// Whether `s` has a glob character.
+pub(crate) fn has_glob(s: &str) -> bool {
+    s.contains(['*', '?', '[', '{'])
+}
 
 pub(crate) fn glob(pattern: &str) -> Result<Glob, Error> {
     GlobBuilder::new(pattern)
@@ -113,15 +119,9 @@ impl Plan {
         let mut out_of_tree = Vec::new();
         let mut markers = Vec::new();
         let mut marker_globs = GlobSetBuilder::new();
-        let mut output_globs = Vec::new();
         for (i, g) in groups.iter().enumerate() {
             for s in &g.output_dirs {
                 match s {
-                    OutputDir::InTree(p) if config::is_file_glob(p) => {
-                        if !output_globs.contains(p) {
-                            output_globs.push(p.clone());
-                        }
-                    }
                     OutputDir::InTree(p) => {
                         for d in resolve_in_tree(root, p)? {
                             owners.entry(d).or_default().insert(i);
@@ -159,6 +159,17 @@ impl Plan {
         let mut output_dirs: Vec<PathBuf> = owners.keys().cloned().collect();
         output_dirs.sort();
         output_dirs.dedup_by(|inner, outer| inner.starts_with(&*outer));
+        // `!` globs the overlay mode keeps; one inside an output directory keeps nothing more,
+        // and stays a pull rule only.
+        let mut output_globs: Vec<String> = Vec::new();
+        // The tree's own: a preset's apply only in its directories.
+        let kept = groups.last().into_iter().flat_map(|g| &g.pull_files);
+        for p in kept.filter(|p| p.exclude) {
+            let inside = output_dirs.iter().any(|d| within(&p.pattern, d));
+            if !inside && !output_globs.contains(&p.pattern) {
+                output_globs.push(p.pattern.clone());
+            }
+        }
 
         let pulls = pull_rules(&groups, &owners)?.with_globs(&output_globs)?;
         let flat = |f: fn(&Rules) -> &Vec<String>| {
@@ -187,8 +198,8 @@ impl Plan {
         self.pulls.dir_of(rel).is_some()
     }
 
-    /// Whether a file the build wrote at `rel` comes back to the local tree. Outside output
-    /// directories every file does; inside, only what `pull_files` names there.
+    /// Whether a file the build wrote at `rel` comes back to the local tree in plain mode.
+    /// Outside output directories every file does; inside, only what `pull_files` names there.
     pub fn comes_back(&self, rel: &Path, executable: bool) -> bool {
         !self.is_output_dir(rel) || self.pulls.pulls(rel, executable)
     }
@@ -221,6 +232,21 @@ impl Plan {
     }
 }
 
+/// Whether every path glob `g` names is in directory `dir`: its leading components match
+/// `dir`'s, without `**` among them.
+fn within(g: &str, dir: &Path) -> bool {
+    let parts: Vec<&str> = g
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    let names: Vec<_> = dir.iter().collect();
+    parts.len() > names.len()
+        && names
+            .iter()
+            .zip(&parts)
+            .all(|(n, c)| *c != "**" && glob(c).is_ok_and(|g| g.compile_matcher().is_match(n)))
+}
+
 /// A path, or a glob in its last component matched against existing directories.
 fn resolve_in_tree(root: &Path, p: &str) -> Result<Vec<PathBuf>, Error> {
     let path: PathBuf = Path::new(p).components().collect();
@@ -228,7 +254,7 @@ fn resolve_in_tree(root: &Path, p: &str) -> Result<Vec<PathBuf>, Error> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    if !name.contains(['*', '?', '[', '{']) {
+    if !has_glob(name) {
         return Ok(vec![path]);
     }
     let parent = path.parent().unwrap_or(Path::new(""));

@@ -85,6 +85,9 @@
 
 ### V2. Host outputs by pattern
 
+Superseded in its keys by change pull-list (2026-12-19): `outputs` and `output_dirs` are `!`
+entries of `pull_files`; what stays on the host and what comes back are as below.
+
 - `outputs` lists what stays on the host: directories (as `output_dirs` today, with its
   forms: paths, globs in the last component, `{ marker, dir }`) and file globs with `**`
   (`"**/*.o"`, `"**/.deps"`, matched against the path from the tree root). `output_dirs` stays

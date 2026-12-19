@@ -243,8 +243,8 @@ Tagged fields:
 | 2 | `log_waits` | bool | Log the build's waits on the link and send them in EXIT (push hints); absent: none. |
 | 3 | `overlay` | bool | The client asks for the overlay mode: neither `.acola` nor the host's entry in `config.toml` sets `overlay = false`, and the session is not read-only (overlay-mode V1). Absent: a client before the mode, which sends no outputs either. |
 | 4 | `outputs` | list of bytes | In-tree output directories of `.acola`, resolved, relative to the tree root (overlay-mode V2); absent: none. |
-| 5 | `output_globs` | list of bytes | File globs of `.acola`'s `outputs` (overlay-mode V2); absent: none. |
-| 6 | `pull_files` | list of [`PullFile`](#pullfile) | `.acola`'s `pull_files`, in order (change pull-files): files of `outputs` that come back after the build; absent: none. |
+| 5 | `output_globs` | list of bytes | File globs of `.acola`'s `!` entries of `pull_files` outside output directories (overlay-mode V2, pull-list L2); absent: none. |
+| 6 | `pull_files` | list of [`PullFile`](#pullfile) | `.acola`'s pull rules, in order (changes pull-files, pull-list): files of what stays on the host that come back after the build; absent: none. |
 | 8 | `same_path` | bytes | The client's canonical tree root path, for the build to see the tree at (change same-path); absent: the host path. |
 | 9 | `same_path_explicit` | bool | `same_path` was set in `.acola` or `config.toml`, not taken by default. |
 | 10 | `host_overlay` | bool | `overlay = true` in the host's entry of `config.toml`: the overlay mode may run where the agent needs the host's word for it (change freebsd-overlay G7); absent: not given. |

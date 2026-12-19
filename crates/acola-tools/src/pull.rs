@@ -137,8 +137,8 @@ impl PullRules {
         })
     }
 
-    /// Adds the file globs of host outputs (`outputs` entries with `**`): their files outside
-    /// output directories come back too, as the overlay mode keeps them (P8).
+    /// Adds the file globs of host outputs (`!` entries that are not directories): their files
+    /// outside output directories come back too, as the overlay mode keeps them (P8).
     pub fn with_globs(mut self, globs: &[String]) -> Result<PullRules, Error> {
         if !globs.is_empty() {
             let on = (0..self.entries.len())
@@ -177,7 +177,8 @@ impl PullRules {
     pub fn pulls(&self, rel: &Path, executable: bool) -> bool {
         let on = match (self.dir(rel), &self.globs) {
             (Some((_, on)), _) => on,
-            (None, Some((set, on))) if set.is_match(rel) => on,
+            // A glob keeps what it names and what is below it.
+            (None, Some((set, on))) if rel.ancestors().any(|a| set.is_match(a)) => on,
             _ => return false,
         };
         let p = &self.patterns;

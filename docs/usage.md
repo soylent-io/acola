@@ -200,39 +200,47 @@ puts the toolchains in `PATH`.
 
 ### Output directories
 
-`output_dirs` (or `outputs`) in `.acola` (TOML) in the tree root lists directories that stay on
-the build host's disk (`~/.acola/work/<tree id>/upper/`): heavy intermediate output never crosses the wire, and
-stays for the next build. Locally they are empty directories.
+`pull_files` in `.acola` (TOML) in the tree root says what stays on the build host's disk
+(`~/.acola/work/<tree id>/upper/`) and what of it comes back. Everything the build writes comes
+back, except what a `!` entry keeps on the host; an entry without `!` after it takes some of that
+back. Heavy intermediate output never crosses the wire, and stays for the next build.
 
 ```toml
-output_dirs = ["target", "node_modules"]
-```
-
-The agent reads the list through the mount (`acola agent --output-dirs SRC`); on a macOS host
-it takes the same list from the client and serves the directories itself. It mounts the
-in-tree entries: paths, globs in the last component and `{ marker, dir }` (which walks the whole
-tree through the mount before each build); presets are not wired in yet. An invalid `.acola`
-fails the build with its error.
-
-| Ecosystem | Output directories | `pull_files` |
-|---|---|---|
-| Rust | `target` | as below |
-| C/C++ | `obj`, `bin` | `bin` |
-| Maven/Gradle | `target` / `build`, `.gradle` | `target/*.jar` / `build/libs` |
-| SwiftPM | `.build` | `.build/*/debug/*.xctest` |
-| npm/TS | `node_modules`, `.next/cache` | none: `dist/` is not an output directory |
-
-`pull_files` names the files of output directories that come back to the tree after the build,
-at their own paths, as if the build had run locally:
-
-```toml
-output_dirs = ["target"]
 pull_files = [
+  "!target/",                                 # an output directory: stays on the host
   { pattern = "target/*/*", kind = "executable" },
   # Cargo's own directories: a pattern that names a directory names what is below it
   "!target/*/{deps,build,incremental,.fingerprint,examples}",
 ]
 ```
+
+- A `!` entry ending in `/` or `/**` is an output directory; locally it is an empty directory.
+  Its last component may be a glob (`"!cmake-build-*/"`, directories that exist before the
+  build). `{ pattern = "!target/", marker = "pom.xml" }` is `target/` beside each `pom.xml`, at
+  any depth (a walk of the whole tree through the mount before each build);
+  `{ pattern = "!obj/", var = "KBUILD_OUTPUT" }` is `obj/` under the tree's output root, outside
+  the tree, named to the build by the variable. Inside an output directory only what an entry
+  without `!` names comes back; a `!` directory inside another one excludes there too.
+  An agent of an earlier release reads `!` entries as exclusions only and keeps nothing on the
+  host; the client warns of it.
+- Any other `!` entry (`"!**/*.o"`, `"!config.log"`) keeps files on the host in the overlay mode
+  only (Overlay mode); in plain mode it applies inside output directories, and acola warns of
+  one that names files outside them, whose files then come back.
+- `output_dirs` is refused, with the `pull_files` entries that replace it in the error.
+
+The agent reads the list through the mount (`acola agent --output-dirs SRC`); on a macOS host
+it takes the same list from the client and serves the directories itself. Presets are not wired
+in yet. An invalid `.acola` fails the build with its error.
+
+| Ecosystem | Kept on the host | Back again |
+|---|---|---|
+| Rust | `!target/` | as above |
+| C/C++ | `!obj/`, `!bin/` | `bin` |
+| Maven/Gradle | `!target/` / `!build/`, `!.gradle/` | `target/*.jar` / `build/libs` |
+| SwiftPM | `!.build/` | `.build/*/debug/*.xctest` |
+| npm/TS | `!node_modules/`, `!.next/cache/` | none: `dist/` is not kept |
+
+What comes back from the host is applied at its own path, as if the build had run locally:
 
 - Patterns are globs from the tree root, as in `push_files`: `**` crosses directories, `*`, `?`,
   `[...]` and `{a,b}` stay within one name. A pattern that names a directory names every file
@@ -240,10 +248,10 @@ pull_files = [
 - `kind` takes a pattern's files of one kind only: `executable` (an execute bit or `.exe`, not a
   library), `library` (`.so`, `.so.N`, `.dylib`, `.dll`, `.a`, `.lib`, `.rlib`) or `artifact`
   (either). Without it, any file.
-- An entry starting with `!` excludes, as in `.gitignore`: the last entry that names a file, or a
-  directory above it, decides. `push_files` takes `!` too.
-- Only files in output directories come back; acola warns of a pattern that names nothing there.
-  Symlinks come back as symlinks.
+- An entry starting with `!` keeps, as `.gitignore` ignores: the last entry that names a file,
+  or a directory above it, decides. In `push_files` a `!` entry excludes from what is pushed.
+- An entry without `!` that names nothing kept on the host is warned of. Symlinks come back as
+  symlinks.
 - Files are made again by the agent once the build has exited, and applied as any other result
   (a signal stops this between files; the next build pulls the rest and does the removals):
   a local file changed during the build is kept and the build's goes beside it (exit 70). A file
@@ -261,11 +269,11 @@ pull_files = [
 
 On a Linux build host the build runs on an overlay over the tree by default; on a FreeBSD or
 macOS build host, `overlay = true` in `.acola` asks for it. `overlay = false` in `.acola` turns
-it off. The build's writes stay on the host until it ends, then come back. Host outputs can be
-file globs as well as directories:
+it off. The build's writes stay on the host until it ends, then come back. What stays on the
+host can be file globs as well as directories:
 
 ```toml
-outputs = ["target", "**/*.o"]
+pull_files = ["!target/", "!**/*.o"]
 ```
 
 File globs apply only in this mode; without it their files come back. `overlay = false` in a
@@ -349,7 +357,7 @@ one per hint (`0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN`).
 
 ## Performance hints
 
-acola suggests `push_files` patterns; `pull_files` and `outputs` you choose yourself.
+acola suggests `push_files` patterns; `pull_files` you choose yourself.
 
 - `push_files`: run the build once with `--stats` over the link you build on. Its last line,
   `push_files hints`, names up to three patterns for `.acola` with the seconds each would save
@@ -363,8 +371,8 @@ acola suggests `push_files` patterns; `pull_files` and `outputs` you choose your
   machine. Start from the ecosystem table in Output directories; `--stats` reports what the
   pull sent (with its MB), found unchanged, removed, left (changed locally) and failed.
 - Overlay mode: on by default on a Linux build host (Overlay mode); `--stats` has an
-  `overlay: on` line when the build ran in it. For an in-tree build, file globs in `outputs`
-  (`**/*.o`) keep objects on the host, which output directories cannot: on a Linux kernel build
+  `overlay: on` line when the build ran in it. For an in-tree build, `!` file globs in
+  `pull_files` (`!**/*.o`) keep objects on the host, which output directories cannot: on a Linux kernel build
   that sent 59 % fewer bytes back. `overlay = false` when results must arrive before the build
   ends, or the build renames directories of the tree.
 

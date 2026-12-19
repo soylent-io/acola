@@ -6,8 +6,9 @@
 # warm, clean and build run through CMD, e.g. "acola HOST --", which runs a command in the
 # current directory's tree on a build host. Dependency caches live in CACHE on the build host
 # (default DIR/cache). With -n, only fetches and checks the sources.
-# Optional fields: `output_dirs` lists paths for `output_dirs` in `.acola`; `output_rules` adds
-# rules written there as they are (`{ marker = '*.csproj', dir = 'bin' }`); `push_files` lists
+# Optional fields: `output_dirs` lists directories kept on the host, written as `!DIR/` entries of
+# `pull_files` in `.acola`; `output_rules` adds entries written there as they are
+# (`{ pattern = '!bin/', marker = '*.csproj' }`); `push_files` lists
 # patterns for `push_files` in `.acola` (`**/Kconfig*`); `src` names a checkout
 # shared by several rows (default: the row's name),
 # `shallow = "true"` fetches only the pinned commit. `tarball` and `sha256` take a release
@@ -64,7 +65,7 @@ config() {
 	set -f # split, never glob
 	# shellcheck disable=SC2086 # plain relative paths and patterns without spaces
 	{
-		[ -z "$1$2" ] || printf 'output_dirs = [%s%s]\n' "${1:+$(printf "'%s', " $1)}" "$2"
+		[ -z "$1$2" ] || printf 'pull_files = [%s%s]\n' "${1:+$(printf "'!%s/', " $1)}" "$2"
 		[ -z "$3" ] || printf 'push_files = [%s]\n' "$(printf "'%s', " $3)"
 	} >"$src/.acola"
 	set +f

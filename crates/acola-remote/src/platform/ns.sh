@@ -22,7 +22,7 @@ mount --bind "$run/passwd" /etc/passwd
 
 for old in .acola-scratch .acola.toml; do
 	[ -f "$src/.acola" ] || [ ! -f "$src/$old" ] ||
-		echo "acola: $old is no longer read; output_dirs and the settings go in .acola (TOML)" >&2
+		echo "acola: $old is no longer read; pull_files and the settings go in .acola (TOML)" >&2
 done
 
 prev=$(cat "$work/overlay/mounted" 2>/dev/null) || prev=

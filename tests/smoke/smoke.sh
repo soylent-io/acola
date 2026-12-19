@@ -92,6 +92,16 @@ for d in $trees; do
 	src=$d
 	[ "$d" != overlay-c ] || src=output-c
 	[ -e "$tmp/$d" ] || cp -R "$top/sshfs/examples/$src" "$tmp/$d"
+	# The prototype's examples name `output_dirs`, which it alone reads; native acola takes
+	# `!DIR/` in `pull_files`. The workspace starts in the native form.
+	f=$tmp/$d/.acola
+	[ -f "$f" ] || continue
+	if $proto; then
+		sed 's|^pull_files = \["!\([^"/]*\)/".*|output_dirs = ["\1"]|' "$f" >"$f.new"
+	else
+		sed 's|^output_dirs = \["\([^"]*\)"\]|pull_files = ["!\1/"]|' "$f" >"$f.new"
+	fi
+	mv "$f.new" "$f"
 done
 ws=$tmp/smoke
 want='hello from build.rs from derive(Smoke)'
@@ -239,8 +249,9 @@ hello_c_checks() {
 }
 
 output_checks() {
-	$proto || printf '%s\n' 'output_dirs = ["obj", "bin"]' \
-		'pull_files = [{ pattern = "bin/app", kind = "executable" }]' >"$tmp/output-c/.acola"
+	$proto || printf '%s\n' \
+		'pull_files = ["!obj/", "!bin/", { pattern = "bin/app", kind = "executable" }]' \
+		>"$tmp/output-c/.acola"
 	run output-c "$host" sh -c "$mk && $mk" >"$tmp/output.log" 2>&1
 	check "output dirs: build and incremental rebuild" grep -q "is up to date" "$tmp/output.log"
 	check "output dir objects stay remote" test -z "$(ls -A "$tmp/output-c/obj")"
@@ -256,7 +267,7 @@ overlay_checks() {
 		return
 	fi
 	o=$tmp/overlay-c
-	printf '%s\n' 'overlay = true' 'outputs = ["obj"]' >"$o/.acola"
+	printf '%s\n' 'overlay = true' 'pull_files = ["!obj/"]' >"$o/.acola"
 	mkdir -p "$o/gone/sub" "$o/ren" "$o/empty"
 	echo g >"$o/gone/sub/g"
 	echo r >"$o/ren/r"
@@ -287,7 +298,7 @@ overlay_checks() {
 	run overlay-c "$host" "$mk" >"$tmp/overlay2.log" 2>&1
 	check "overlay: incremental rebuild" grep -q "is up to date" "$tmp/overlay2.log"
 	# unionfs's whiteouts in obj/t would keep a plain build from removing it.
-	printf '%s\n' 'overlay = false' 'outputs = ["obj"]' >"$o/.acola"
+	printf '%s\n' 'overlay = false' 'pull_files = ["!obj/"]' >"$o/.acola"
 	run overlay-c "$host" rmdir obj/t 2>"$tmp/overlay3.log"
 	check "overlay: a plain build removes a directory the mode emptied" test "$?" -eq 0
 }

@@ -29,7 +29,7 @@ was explicit; for the overlay mode both SHALL give it where `.acola` sets `overl
 #### Scenario: Overlay not set
 - **WHEN** `.acola` does not set `overlay` and the build runs on a FreeBSD host
 - **THEN** the build runs in plain mode, and stderr and `--stats` say nothing of a refusal (the
-  notice that `outputs` file globs apply only in the mode remains)
+  notice that `!` file globs apply only in the mode remains)
 
 #### Scenario: same_path explicit
 - **WHEN** `.acola` has `same_path = true` and the build runs on a FreeBSD host

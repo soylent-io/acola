@@ -66,7 +66,8 @@ pub struct Params {
     pub push_files: Option<breadth::Matcher>,
     /// The agent logs the build's waits on the link and sends them (push hints).
     pub log_waits: bool,
-    /// `.acola`'s `pull_files`: what of the output directories comes back (change pull-files).
+    /// `.acola`'s pull rules: what of the output directories comes back (changes pull-files,
+    /// pull-list).
     pub pull_files: Vec<acola_tools::Pull>,
     /// The agent's content store in bytes, from the host's `store_size` setting; none: the
     /// agent's default.
@@ -101,7 +102,7 @@ pub struct Outputs {
     pub overlay_explicit: bool,
     /// In-tree output directories, resolved, relative to the tree root.
     pub dirs: Vec<PathBuf>,
-    /// File globs with `**`.
+    /// `!` file globs of `pull_files` outside output directories (change pull-list L2).
     pub globs: Vec<String>,
 }
 
@@ -349,6 +350,18 @@ struct Shared {
     /// Results after this journal operation need no sync: the build ran without the overlay it
     /// asked for (PLAIN, overlay-mode V5).
     plain_after: Arc<AtomicU64>,
+    /// `.acola` keeps something on the host, which an agent before the overlay mode does not
+    /// read from `pull_files` (change pull-list).
+    keeps: bool,
+}
+
+/// The warning for an agent of a release before `pull_files` named what stays on the host: it
+/// reads `!` entries as exclusions only, so everything the build writes comes back.
+fn old_agent_warning(agreed: &acola_proto::hello::Agreed, keeps: bool) -> Option<&'static str> {
+    (keeps && !agreed.has(acola_proto::hello::caps::OVERLAY)).then_some(
+        "acola: the agent predates `!` directories in pull_files: everything the build writes \
+         comes back; update it with `acola --install HOST`",
+    )
 }
 
 /// A result for the applier thread.
@@ -538,6 +551,7 @@ fn run_with(
         output: Bounded::new(OUTPUT_QUEUE),
         apply: Bounded::new(APPLY_QUEUE),
         plain_after: Arc::new(AtomicU64::new(u64::MAX)),
+        keeps: !p.outputs.dirs.is_empty() || !p.outputs.globs.is_empty(),
     });
     // Ends when the queue is closed and drained; `written` disconnects then.
     let (done, written) = channel::<()>();
@@ -939,6 +953,9 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
             if !agreed.has(acola_proto::hello::caps::OVERLAY) {
                 s.plain_after.store(0, Ordering::Relaxed);
             }
+            if let Some(w) = old_agent_warning(&agreed, s.keeps) {
+                eprintln!("{w}");
+            }
             // A socket path that is not UTF-8 could not be named to ssh: no extra lanes.
             if let (true, Some(Ok(socket)), Some(token)) = (
                 agreed.has(acola_proto::hello::caps::LANES),
@@ -989,6 +1006,18 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicU32;
     use std::sync::mpsc;
+
+    #[test]
+    fn old_agents_are_warned_of_when_outputs_stay_on_the_host() {
+        use acola_proto::hello::{Agreed, caps};
+        let with = |capabilities| Agreed {
+            version: 1,
+            capabilities,
+        };
+        assert!(old_agent_warning(&with(caps::ZSTD), true).is_some());
+        assert!(old_agent_warning(&with(caps::ZSTD), false).is_none());
+        assert!(old_agent_warning(&with(caps::OVERLAY), true).is_none());
+    }
 
     #[derive(Clone, Default)]
     struct Sink(Arc<Mutex<Vec<u8>>>);

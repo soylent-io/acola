@@ -57,8 +57,9 @@ The agent starts the build in its own user, mount and PID namespaces (`unshare -
   libfuse).
 - The mount is visible to the build only. The path is the same on every run of a tree, so
   absolute paths in outputs and in tools' caches stay valid.
-- Output directories from `.acola` (`output_dirs`) are bind mounts in the namespace from
-  `~/.acola/work/<tree id>/output/`: on the host's disk, kept between builds, never sent back.
+- Output directories from `.acola` (`!DIR/` entries of `pull_files`) are bind mounts in the
+  namespace from `~/.acola/work/<tree id>/output/`: on the host's disk, kept between builds,
+  never sent back.
 - The PID namespace ends every process of the build when the session ends. Ctrl-C, SIGTERM and
   SIGHUP go to the build's process group as SIGNAL; whatever still runs 1 s later is killed
   (D21). A second one ends the session at once and stops applying results.

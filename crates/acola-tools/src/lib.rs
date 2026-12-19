@@ -9,7 +9,7 @@ pub mod plan;
 pub mod preset;
 pub mod pull;
 
-pub use config::{Config, Error, PresetOverride, PushFiles, Settings, Store};
+pub use config::{Config, Error, PresetOverride, PullList, PushFiles, Settings, Store};
 pub use plan::{Mode, Plan};
 pub use preset::{Kind, OutputDir, Preset, Pull, RootFiles, Rules, Transfer, Var, detect};
 pub use pull::PullRules;

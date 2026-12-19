@@ -1,20 +1,20 @@
 ## ADDED Requirements
 
 ### Requirement: Pull files from output directories
-Files under the tree's output directories that `pull_files` in `.acola` names SHALL come back to
-the client at the same path relative to the tree root, and SHALL stay on the build host. Every
-other file of those directories SHALL stay on the build host only, and without `pull_files`
-nothing of them SHALL come back.
+Files under the tree's output directories (`!` directory entries of `pull_files`, change
+pull-list) that an entry without `!` names SHALL come back to the client at the same path
+relative to the tree root, and SHALL stay on the build host. Every other file of those
+directories SHALL stay on the build host only.
 
 #### Scenario: Cargo executable
-- **WHEN** `.acola` has `output_dirs = ["target"]` and
-  `pull_files = [{ pattern = "target/debug/*", kind = "executable" },
-  "!target/debug/{deps,build,incremental,.fingerprint,examples}"]`, and `cargo build` runs
+- **WHEN** `.acola` has `pull_files = ["!target/", { pattern = "target/debug/*", kind =
+  "executable" }, "!target/debug/{deps,build,incremental,.fingerprint,examples}"]`, and
+  `cargo build` runs
 - **THEN** the local `target/debug/` holds the built executables and nothing else, the local
   `target/` holds nothing else, and a second build on the host compiles nothing
 
 #### Scenario: No pull_files
-- **WHEN** `output_dirs` lists `target` and `.acola` has no `pull_files`
+- **WHEN** `.acola` has `pull_files = ["!target/"]` only
 - **THEN** the local `target` stays empty
 
 ### Requirement: Pull patterns
@@ -23,14 +23,14 @@ that names a directory SHALL name every file below it, an entry starting with `!
 what it names, and the last entry that matches a file SHALL decide.
 
 #### Scenario: Test bundle
-- **WHEN** `.acola` has `output_dirs = [".build"]` and `pull_files = [".build/*/debug/*.xctest"]`,
+- **WHEN** `.acola` has `pull_files = ["!.build/", ".build/*/debug/*.xctest"]`,
   and a SwiftPM package is built for macOS
 - **THEN** every file of the test bundle is in the local `.build/<triple>/debug/`, and no object
   file under `.build` is
 
 #### Scenario: Exclusion
-- **WHEN** `.acola` has `output_dirs = ["build"]` and
-  `pull_files = [{ pattern = "build/**", kind = "artifact" }, "!build/**/CMakeFiles/**"]`, and a
+- **WHEN** `.acola` has `pull_files = ["!build/",
+  { pattern = "build/**", kind = "artifact" }, "!build/**/CMakeFiles/**"]`, and a
   CMake build runs
 - **THEN** the executables and libraries under the local `build/` are there, and nothing under
   any `CMakeFiles/` is
@@ -101,6 +101,6 @@ SHALL stay in the upper layer, and its local copy SHALL NOT count as a local cha
 the host's copy.
 
 #### Scenario: Incremental build after a pull
-- **WHEN** a Cargo tree with `overlay = true`, `outputs = ["target"]` and an executable in
-  `pull_files` builds twice with no local change
+- **WHEN** a Cargo tree with `overlay = true` and `pull_files = ["!target/", "target/debug/app"]`
+  builds twice with no local change
 - **THEN** the second build compiles nothing and sends no pulled bytes

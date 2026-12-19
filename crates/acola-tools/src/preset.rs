@@ -30,9 +30,9 @@ pub enum Preset {
     FreeBsdSrc,
 }
 
-/// An output directory: stays on the host, under the tree's output root.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+/// An output directory: stays on the host, under the tree's output root (change pull-list L3,
+/// L4).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputDir {
     /// A path relative to the tree root. Its last component may be a glob (`cmake-build-*`),
     /// which matches only directories that exist when the plan is made.
@@ -60,10 +60,9 @@ pub enum Kind {
     Artifact,
 }
 
-/// An entry of `pull_files` (change pull-files P2): a glob relative to the tree root, `!`
-/// first for an exclusion. In `.acola` either `"glob"` or
-/// `{ pattern = "glob", kind = "executable" }`; an exclusion takes no `kind`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A pull rule (change pull-files P2): a glob relative to the tree root, `!` first for an
+/// exclusion, which in `.acola` keeps what it names on the host (change pull-list).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pull {
     /// Without the `!`.
     pub pattern: String,
@@ -96,39 +95,6 @@ impl Pull {
             kind,
             exclude,
         })
-    }
-}
-
-/// The table form of a `pull_files` entry.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PullTable {
-    pattern: String,
-    #[serde(default)]
-    kind: Kind,
-}
-
-/// A string or a table; serde's own errors name a bad key or kind.
-impl<'de> Deserialize<'de> for Pull {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Pull, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = Pull;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a pattern or { pattern, kind }")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Pull, E> {
-                Pull::parse(s, Kind::Any).map_err(E::custom)
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, m: A) -> Result<Pull, A::Error> {
-                let t = PullTable::deserialize(serde::de::value::MapAccessDeserializer::new(m))?;
-                Pull::parse(&t.pattern, t.kind).map_err(serde::de::Error::custom)
-            }
-        }
-        d.deserialize_any(V)
     }
 }
 
@@ -196,15 +162,15 @@ fn pull(pattern: &str, kind: Kind) -> Pull {
     Pull {
         pattern: pattern.into(),
         kind,
-        exclude: false,
+        ..Pull::default()
     }
 }
 
 fn except(pattern: &str) -> Pull {
     Pull {
         pattern: pattern.into(),
-        kind: Kind::Any,
         exclude: true,
+        ..Pull::default()
     }
 }
 

@@ -2,8 +2,9 @@
 # tarball checksum.
 # `clean` brings a warmed tree back to a fresh checkout (untimed); `build` is timed. Outputs that
 # can go outside the tree go to `$obj` on the build host, which every run starts empty.
-# `output_dirs` lists paths that a remote build keeps on the build host's disk (`output_dirs` in
-# `.acola`), and `output_rules` adds `.acola` rules such as one directory beside each project file;
+# `output_dirs` lists paths that a remote build keeps on the build host's disk (`!DIR/` entries
+# of `pull_files` in `.acola`), and `output_rules` adds `pull_files` entries such as one directory
+# beside each project file;
 # the clean step empties them without removing them, since they are mount points there.
 # `push_files` lists patterns (`push_files` in `.acola`) whose files' contents are pushed to the
 # build host with their listing: build-description files a build reads one after another.
@@ -107,7 +108,7 @@ commit = "83d0d0e7f76e23e2e085c8ff67d28b772d35967d"
 warm = "sed -i 's/latestMinor/latestMajor/' global.json && dotnet restore"
 # bin/ and obj/ beside each project file: bin/ holds a copy of every dependency per project.
 clean = "dotnet build-server shutdown >/dev/null && git clean -fdxq -e bin -e obj && for f in $(git ls-files '*.csproj'); do for d in bin obj; do p=$(dirname $f)/$d; [ ! -d $p ] || find $p -mindepth 1 -delete; done; done && git checkout -q . && sed -i 's/latestMinor/latestMajor/' global.json && sed -i 's/^dotnet_diagnostic.CA1860.severity = error/dotnet_diagnostic.CA1860.severity = suggestion/' .editorconfig"
-output_rules = "{ marker = '*.csproj', dir = 'bin' }, { marker = '*.csproj', dir = 'obj' }"
+output_rules = "{ pattern = '!bin/', marker = '*.csproj' }, { pattern = '!obj/', marker = '*.csproj' }"
 build = "dotnet build -c Release"
 
 [pydantic-core]

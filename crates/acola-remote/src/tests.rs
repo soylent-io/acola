@@ -1860,7 +1860,7 @@ fn pull_through_the_file_system(no_open: bool) {
     std::fs::write(&app, b"elf").unwrap();
     std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
     let c = acola_tools::Config::parse(r#"pull_files = ["target/debug/app"]"#).unwrap();
-    let rules = acola_tools::PullRules::new(&["target".into()], &c.pull_files).unwrap();
+    let rules = acola_tools::PullRules::new(&["target".into()], &c.pull_files.pulls).unwrap();
     let stopped = || false;
     let pull = || {
         let mut client = crate::replay::Replay::new(&t.fs, &stopped);

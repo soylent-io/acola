@@ -351,15 +351,17 @@ same_path = true
 output_store = "encrypted"
 output_store_fallback = "tmpfs"
 presets = ["cargo", "make"]
-output_dirs = ["out", { dir = "obj", var = "OBJDIR" }, { marker = "Cargo.toml", dir = "gen" }]
-pull_files = ["out/*.bin", { pattern = "out/bin/*", kind = "executable" }, "!out/bin/tmp*"]
+pull_files = [
+    "!out/", { pattern = "!obj/", var = "OBJDIR" }, { pattern = "!gen/**", marker = "Cargo.toml" },
+    "out/*.bin", { pattern = "out/bin/*", kind = "executable" }, "!out/bin/tmp*",
+]
 push = [{ from = "kernel.config", to = "linux/.config" }]
 vars = { CFLAGS = "-O2" }
 breadth = false
 push_files = ["**/Kconfig*"]
 
 [preset.cargo]
-output_dirs = ["target", "target-alt"]
+pull_files = ["!target/", "!target-alt/"]
 host_caches = []
 
 [preset.make]
@@ -376,30 +378,29 @@ fn config_parses() {
     assert_eq!(c.host.as_deref(), Some("buildhost"));
     assert_eq!(c.output_store, Some(Store::Encrypted));
     assert_eq!(
-        c.output_dirs[1],
-        OutputDir::OutOfTree {
-            dir: "obj".into(),
-            var: "OBJDIR".into()
-        }
+        c.rules().output_dirs,
+        [
+            OutputDir::InTree("out".into()),
+            OutputDir::OutOfTree {
+                dir: "obj".into(),
+                var: "OBJDIR".into()
+            },
+            OutputDir::InEachDirWith {
+                marker: "Cargo.toml".into(),
+                dir: "gen".into()
+            },
+        ]
     );
+    assert_eq!(c.pull_files.pulls[1].kind, Kind::Executable);
     assert_eq!(
-        c.output_dirs[2],
-        OutputDir::InEachDirWith {
-            marker: "Cargo.toml".into(),
-            dir: "gen".into()
-        }
-    );
-    assert_eq!(c.pull_files[1].kind, Kind::Executable);
-    assert_eq!(
-        c.pull_files[0],
+        c.pull_files.pulls[0],
         Pull {
             pattern: "out/*.bin".into(),
-            kind: Kind::Any,
-            exclude: false
+            ..Pull::default()
         }
     );
-    assert!(c.pull_files[2].exclude);
-    assert_eq!(c.pull_files[2].text(), "!out/bin/tmp*");
+    assert!(c.pull_files.pulls[2].exclude);
+    assert_eq!(c.pull_files.pulls[2].text(), "!out/bin/tmp*");
     assert_eq!(c.push[0].to, "linux/.config");
     assert!(c.env.is_some());
     assert_eq!(c.breadth, Some(false));
@@ -439,9 +440,9 @@ fn config_rejects() {
         "presets = [\"cobol\"]",
         "[preset.cobol]\nenabled = true",
         "[preset.cargo]\noutput_dir = []",
-        "output_dirs = [\"../up\"]",
-        "output_dirs = [\"/abs\"]",
-        "output_dirs = [{ dir = \"o\", var = \"A=B\" }]",
+        "pull_files = [\"!../up/\"]",
+        "pull_files = [\"!/abs/\"]",
+        "pull_files = [{ pattern = \"!o/\", var = \"A=B\" }]",
         "push = [{ from = \"/etc/passwd\", to = \"x\" }]",
         "push = [{ from = \"a\", to = \"../../x\" }]",
         "push = [{ from = \"a\", to = \"b\", mode = 1 }]",
@@ -450,15 +451,23 @@ fn config_rejects() {
         "pull_files = [{ pattern = \"!x\", kind = \"executable\" }]",
         "pull_files = [{ pattern = \"x\", kind = \"binary\" }]",
         "pull_files = [\"a[b\"]",
-        "output_dirs = [\".\"]",
+        "pull_files = [\"!./\"]",
+        "pull_files = [\"!./**\"]",
+        "pull_files = [{ pattern = \"!./\", marker = \"m\" }]",
+        "pull_files = [{ pattern = \"!build-*/\", var = \"B\" }]",
+        "pull_files = [{ pattern = \"!build-*/\", marker = \"m\" }]",
         "vars = { \"A=B\" = \"1\" }",
         "[preset.cargo]\nvars = { \"\" = \"1\" }",
-        "output_dirs = [\"*/build\"]",
-        "output_dirs = [{ marker = \"app/pom.xml\", dir = \"target\" }]",
+        "pull_files = [{ pattern = \"!*/build/\", var = \"B\" }]",
+        "pull_files = [{ pattern = \"!target/\", marker = \"app/pom.xml\" }]",
+        "pull_files = [{ pattern = \"!target\", marker = \"pom.xml\" }]",
+        "pull_files = [{ pattern = \"!t/\", marker = \"pom.xml\", var = \"T\" }]",
+        "pull_files = [{ pattern = \"t/\", var = \"T\" }]",
         "push = [{ from = \"./\" }]",
         "output_store = \"ramdisk\"",
         "output_store_fallback = \"encrypted\"",
         "same_path = \"yes\"",
+        "overlay = 1",
         "output_dirs = \"target\"",
     ] {
         assert!(Config::parse(bad).is_err(), "accepted: {bad}");
@@ -496,7 +505,7 @@ fn top_level_output_dirs_take_the_presets_pulls_too() {
     let t = tree(&["Cargo.toml"]);
     let p = plan_with(
         &t,
-        "# kept\noutput_dirs = [\"target/\", \"vendor/cache\"]\n",
+        "# kept\npull_files = [\"!target/\", \"!vendor/cache/**\"]\n",
     );
     assert_eq!(p.output_dirs, paths(&["target", "vendor/cache"]));
     assert!(back(&p, "target/release/app", true));
@@ -545,7 +554,7 @@ fn examples_detected() {
 #[test]
 fn preset_pulls_follow_overridden_output_dirs() {
     let t = tree(&["CMakeLists.txt"]);
-    let p = plan_with(&t, "[preset.cmake]\noutput_dirs = [\"out\"]");
+    let p = plan_with(&t, "[preset.cmake]\npull_files = [\"!out/\"]");
     assert_eq!(p.output_dirs, paths(&["out"]));
     assert!(back(&p, "out/hello", true));
     assert!(back(&p, "out/compile_commands.json", false));
@@ -590,7 +599,7 @@ fn own_output_dirs_for_the_agent() {
         "cmake-build-c",
     ]);
     let c = Config::parse(
-        r#"output_dirs = ["obj/", "obj/inner", "cmake-build-*", { dir = "o", var = "O" }]
+        r#"pull_files = ["!obj/", "!obj/inner/", "!cmake-build-*/", { pattern = "!o/", var = "O" }]
 [preset.go]
 enabled = true"#,
     )
@@ -605,7 +614,7 @@ enabled = true"#,
 #[test]
 fn nested_in_a_preset_output_dir() {
     let t = tree(&["Cargo.toml"]);
-    let p = plan_with(&t, "output_dirs = [\"target/release/private\"]");
+    let p = plan_with(&t, "pull_files = [\"!target/release/private/\"]");
     assert_eq!(p.output_dirs, paths(&["target"]));
     assert!(!back(&p, "target/release/private/tool", true));
     assert!(back(&p, "target/release/app", true));
@@ -1072,7 +1081,7 @@ fn old_keys_name_their_replacement() {
 
 fn rules(dirs: &[&str], toml: &str) -> PullRules {
     let c = Config::parse(toml).unwrap();
-    PullRules::new(&paths(dirs), &c.pull_files).unwrap()
+    PullRules::new(&paths(dirs), &c.pull_files.pulls).unwrap()
 }
 
 #[test]
@@ -1138,7 +1147,7 @@ fn pull_rules_say_what_the_scan_can_skip() {
 fn pull_rules_reach_files_kept_by_globs() {
     let r = rules(
         &["target"],
-        r#"pull_files = ["**/*.o", "!vendor/**", "target/x"]"#,
+        r#"pull_files = ["**/*.o", "!vendor/**/*", "target/x"]"#,
     );
     assert!(!r.pulls(Path::new("src/a.o"), false));
     let r = r.with_globs(&["**/*.o".into()]).unwrap();
@@ -1150,11 +1159,7 @@ fn pull_rules_reach_files_kept_by_globs() {
     assert!(r.pulls(Path::new("target/x"), false));
     assert!(r.reaches(Path::new("")) && r.reaches(Path::new("src/deep")));
     // An entry that only file globs can serve is not idle.
-    let c = Config::parse(
-        r#"outputs = ["**/*.o", "**/app"]
-pull_files = ["bin/app"]"#,
-    )
-    .unwrap();
+    let c = Config::parse(r#"pull_files = ["!**/*.o", "!**/app", "bin/app"]"#).unwrap();
     let t = tree(&[]);
     let p = Plan::without_presets(t.path(), &c).unwrap();
     assert!(p.pull_rules().idle().is_empty());
@@ -1179,7 +1184,7 @@ fn a_pattern_outside_the_output_dirs_is_idle() {
         r#"pull_files = ["target/release/app", "dist/app", "**/*.jar", "!dist/x", "target"]"#,
     )
     .unwrap();
-    let r = PullRules::new(&paths(&["target"]), &c.pull_files).unwrap();
+    let r = PullRules::new(&paths(&["target"]), &c.pull_files.pulls).unwrap();
     assert_eq!(r.idle(), ["dist/app"]);
 }
 
@@ -1207,32 +1212,86 @@ fn usage_examples_parse() {
     }
 }
 
-/// `outputs` adds to `output_dirs`, and its entries with `**` are file globs (overlay-mode V2).
+/// `!` entries of `pull_files`: directories, file globs and exclusions (change pull-list L1–L3).
 #[test]
-fn outputs_take_directories_and_file_globs() {
+fn kept_entries_are_directories_or_file_globs() {
     let t = tree(&["Makefile", "build-x/", "obj/"]);
     let p = plan_with(
         &t,
-        "overlay = true\noutput_dirs = [\"obj\"]\noutputs = [\"build-*\", \"**/*.o\", \"**/.deps\", \"obj\"]\n",
+        "pull_files = [\"!obj/\", \"!build-*/**\", \"!**/*.o\", \"!**/.deps\", \"!config.log\", \
+         \"!obj/tmp\", \"!obj/**/x/**\", \"!build-x/\", \"obj/bin/*\"]\n",
     );
     assert_eq!(p.output_dirs, paths(&["build-x", "obj"]));
-    assert_eq!(p.output_globs, ["**/*.o", "**/.deps"]);
-    let c = Config::parse("outputs = [\"target\"]").unwrap();
-    assert_eq!(c.overlay, None);
-    assert_eq!(c.all_output_dirs().count(), 1);
-    // The alias alone gives the same plan.
-    let a = plan_with(&tree(&[]), "output_dirs = [\"target\"]");
-    let b = plan_with(&tree(&[]), "outputs = [\"target\"]");
-    assert_eq!(a.output_dirs, b.output_dirs);
-    assert!(a.output_globs.is_empty());
-    // A glob above the last component without `**` stays an error, as do paths out of the tree.
+    // Globs inside output directories are pull rules only.
+    assert_eq!(p.output_globs, ["**/*.o", "**/.deps", "config.log"]);
+    assert!(back(&p, "obj/bin/app", false));
+    assert!(!back(&p, "obj/tmp", false));
+    assert!(!back(&p, "obj/lib.a", false));
+    assert!(back(&p, "src/a.c", false));
+    // A later entry takes a kept file back, below a kept directory too.
+    let p = plan_with(&tree(&[]), "pull_files = [\"!**/*.o\", \"keep.o\"]");
+    assert!(p.pull_rules().pulls(Path::new("keep.o"), false));
+    assert!(!p.pull_rules().pulls(Path::new("other.o"), false));
+    let p = plan_with(
+        &tree(&[]),
+        "pull_files = [\"!**/CMakeFiles/\", \"**/CMakeFiles/*.json\"]",
+    );
+    assert_eq!(p.output_globs, ["**/CMakeFiles"]);
+    assert!(
+        p.pull_rules()
+            .pulls(Path::new("a/CMakeFiles/x.json"), false)
+    );
+    assert!(!p.pull_rules().pulls(Path::new("a/CMakeFiles/x.o"), false));
+    // A `!` directory inside an earlier one excludes there; globs below a globbed directory
+    // stay pull rules.
+    let t = tree(&["build-x/"]);
+    let p = plan_with(
+        &t,
+        "pull_files = [\"!build/\", \"build/**\", \"!build/cache/\", \"!build-*/\", \"!build-*/b/*.tmp\"]",
+    );
+    assert!(back(&p, "build/out", false));
+    assert!(!back(&p, "build/cache/x", false));
+    assert!(p.output_globs.is_empty());
+    // A preset's `!` entries apply in its directories only.
+    let p = plan_with(
+        &tree(&["Cargo.toml"]),
+        "[preset.cargo]\npull_files = [\"!*.log\"]",
+    );
+    assert!(p.output_globs.is_empty());
+    // A glob above the last component of a directory, or a path out of the tree, is an error.
     for bad in [
-        "outputs = [\"a*/b\"]",
-        "outputs = [\"../**/*.o\"]",
-        "outputs = [\"/**/x\"]",
-        "outputs = [\"**/[\"]",
-        "overlay = 1",
+        "pull_files = [\"!../**/*.o\"]",
+        "pull_files = [\"!/**/x\"]",
+        "pull_files = [\"!**/[\"]",
+        "pull_files = [\"!/\"]",
     ] {
         assert!(Config::parse(bad).is_err(), "{bad}");
     }
+}
+
+/// `output_dirs` is refused with the `pull_files` that replaces it; `outputs` is unknown (L5).
+#[test]
+fn old_output_keys_are_refused() {
+    let e = Config::parse(
+        "output_dirs = [\"target\", { dir = \"obj\", var = \"O\" }, { marker = \"pom.xml\", dir = \"t\" }]",
+    )
+    .unwrap_err();
+    assert!(
+        e.0.ends_with(
+            r#": pull_files = ["!target/", { pattern = "!obj/", var = "O" }, { marker = "pom.xml", pattern = "!t/" }]"#
+        ),
+        "{e}"
+    );
+    let e = Config::parse(
+        "output_dirs = [\"a/\", \"**/*.o\"]\npull_files = [\"a/x\"]\n[preset.cargo]\noutput_dirs = [\"t\"]",
+    )
+    .unwrap_err();
+    assert!(
+        e.0.ends_with(
+            r#": pull_files = ["!a/", "!**/*.o", "a/x"]; in [preset.cargo]: pull_files = ["!t/"]"#
+        ),
+        "{e}"
+    );
+    let e = Config::parse("outputs = [\"target\"]").unwrap_err();
+    assert!(e.0.contains("unknown field `outputs`"), "{e}");
 }

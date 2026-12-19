@@ -1,4 +1,2 @@
-# cargo output stays on the build host
-output_dirs = ["target"]
-# the executable comes back to the tree
-pull_files = ["target/debug/smoke"]
+# cargo output stays on the build host; the executable comes back to the tree
+pull_files = ["!target/", "target/debug/smoke"]

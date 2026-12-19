@@ -24,24 +24,21 @@ when `.acola` sets `overlay = true`.
 #### Scenario: Taken by default where the host does not allow it
 - **WHEN** a tree whose `.acola` does not set `overlay` builds on such a host, or on a FreeBSD or
   macOS build host
-- **THEN** the build runs with staging, stderr says nothing of a refusal (the notice that `outputs` file
-  globs apply only in the mode remains), and the agent sends
-  PLAIN once the host has refused the mode (before the build starts on a FreeBSD or macOS host,
-  or on a Linux host that refused it before), so the client syncs none of the results after it
+- **THEN** the build runs with staging, stderr says nothing of a refusal (the notice that `!` file
+  globs apply only in the mode remains), and the agent sends PLAIN once the host has refused
+  the mode (before the build starts on a FreeBSD or macOS host, or on a Linux host that refused
+  it before), so the client syncs none of the results after it
 
 ### Requirement: Host outputs by pattern
-`outputs` in `.acola` SHALL list directories and file globs whose files stay on the build
-host between builds; `output_dirs` SHALL remain an alias. In the overlay mode matching files
-SHALL stay on the host without bind mounts, and only what `pull_files` names SHALL come back.
+`!` entries of `pull_files` in `.acola` (change pull-list) SHALL name directories and file globs
+whose files stay on the build host between builds. In the overlay mode matching files SHALL
+stay on the host without bind mounts, and only what a later entry without `!` names SHALL come
+back.
 
 #### Scenario: Objects next to sources
-- **WHEN** an in-tree make build with `outputs = ["**/*.o"]` runs twice in the overlay
+- **WHEN** an in-tree make build with `pull_files = ["!**/*.o"]` runs twice in the overlay
   mode with no local change
 - **THEN** no `.o` file appears in the local tree, and the second build compiles nothing
-
-#### Scenario: Alias
-- **WHEN** `.acola` lists `output_dirs = ["target"]` only
-- **THEN** `target` stays on the host as with `outputs = ["target"]`
 
 ### Requirement: Results leave the host
 In the overlay mode every file, directory and deletion the build makes outside host outputs

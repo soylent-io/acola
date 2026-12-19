@@ -62,7 +62,7 @@ though, so for builds with bulky intermediate output we recommend:
 
    ```toml
    # .acola
-   output_dirs = ["target", "node_modules", "build"]
+   pull_files = ["!target/", "!node_modules/", "!build/"]
    ```
 
 2. Have the build copy its final artifacts into a separate directory, such as `dist/`, outside
@@ -87,7 +87,7 @@ cargo acola --host buildhost build --release
 ```toml
 # .acola
 host = "buildhost"
-output_dirs = ["target"]
+pull_files = ["!target/"]
 ```
 
 With that `.acola`, `cargo acola build`, `cargo acola test` or `cargo acola clippy` need no

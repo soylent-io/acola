@@ -278,10 +278,11 @@ protocol! {
             /// In-tree output directories of `.acola`, resolved, relative to the tree root
             /// (overlay-mode V2); absent: none.
             4 => outputs: Vec<&'a [u8]>,
-            /// File globs of `.acola`'s `outputs` (overlay-mode V2); absent: none.
+            /// File globs of `.acola`'s `!` entries of `pull_files` outside output directories
+            /// (overlay-mode V2, pull-list L2); absent: none.
             5 => output_globs: Vec<&'a [u8]>,
-            /// `.acola`'s `pull_files`, in order (change pull-files): files of `outputs` that
-            /// come back after the build; absent: none.
+            /// `.acola`'s pull rules, in order (changes pull-files, pull-list): files of what
+            /// stays on the host that come back after the build; absent: none.
             6 => pull_files: Vec<PullFile<'a>>,
             /// The client's canonical tree root path, for the build to see the tree at (change
             /// same-path); absent: the host path.

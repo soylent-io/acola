@@ -6,7 +6,7 @@ each in-tree output directory of the run from the host's disk in its own file sy
 send nothing written under it to the client.
 
 #### Scenario: Cargo build on a macOS host
-- **WHEN** a client with `output_dirs = ["target"]` runs `acola mac -- cargo build` against a
+- **WHEN** a client with `pull_files = ["!target/"]` runs `acola mac -- cargo build` against a
   macOS build host
 - **THEN** `target/` holds the build's outputs on the host, the client's `target/` gets none of
   them, and a second build reuses them

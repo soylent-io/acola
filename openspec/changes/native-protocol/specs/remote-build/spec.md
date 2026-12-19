@@ -67,13 +67,13 @@ ends.
 - **THEN** it sees an empty directory
 
 ### Requirement: Output directories stay on the build host
-Directories listed in `output_dirs` in the tree's `.acola` SHALL be kept on the build host's
-disk per tree. Nothing under them SHALL be transferred to the build host, and only what the
-tree's `pull_files` name SHALL come back.
+Output directories of the tree's `.acola` (`!` directory entries of `pull_files`, change
+pull-list) SHALL be kept on the build host's disk per tree. Nothing under them SHALL be
+transferred to the build host, and only what the tree's `pull_files` name SHALL come back.
 
 #### Scenario: Cargo target directory
-- **WHEN** `output_dirs` lists `target`, there are no `pull_files`, and the build writes 500 MB
-  under `target`
+- **WHEN** `.acola` has `pull_files = ["!target/"]` only, and the build writes 500 MB under
+  `target`
 - **THEN** the session's statistics show no bytes for paths under `target`, and the local
   `target` stays empty
 
