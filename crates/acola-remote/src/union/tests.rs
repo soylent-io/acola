@@ -2,13 +2,20 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use super::*;
+use crate::exec::block_on;
 use crate::overlay::{Disk, Kind as UpKind, RealDisk};
+
+/// A held answer of the lower layer.
+type Answer = Box<dyn FnOnce() + Send>;
 
 /// A lower layer in memory that counts the lookups it gave out.
 #[derive(Default)]
 struct FakeLower {
     nodes: Mutex<HashMap<Ino, FakeNode>>,
     refs: Mutex<HashMap<Ino, i64>>,
+    dirs: Mutex<HashMap<u64, Arc<Vec<DirItem>>>>,
+    /// Lookups waiting for an answer, while held.
+    held: Mutex<Option<Vec<Answer>>>,
 }
 
 struct FakeNode {
@@ -102,14 +109,45 @@ impl FakeNode {
     }
 }
 
-impl Lower for FakeLower {
-    fn lookup(&self, parent: Ino, name: &[u8]) -> Result<Option<Attr>, Errno> {
+impl FakeLower {
+    fn answer_lookup(&self, parent: Ino, name: &[u8]) -> Result<Option<Attr>, Errno> {
         let nodes = self.nodes.lock().unwrap();
         let Some(&ino) = nodes.get(&parent).ok_or(libc::ESTALE)?.children.get(name) else {
             return Ok(None);
         };
         *self.refs.lock().unwrap().entry(ino).or_default() += 1;
         Ok(Some(FakeLower::attr_of(ino, &nodes[&ino])))
+    }
+
+    /// Lookups wait from now on until [`FakeLower::answer_held`].
+    fn hold(&self) {
+        *self.held.lock().unwrap() = Some(Vec::new());
+    }
+
+    /// Answers the lookups held, and holds no more.
+    fn answer_held(&self) -> usize {
+        let held = self.held.lock().unwrap().take().unwrap_or_default();
+        let n = held.len();
+        for f in held {
+            f();
+        }
+        n
+    }
+}
+
+impl Lower for Arc<FakeLower> {
+    fn lookup(&self, parent: Ino, name: &[u8], done: Done<Option<Attr>>) {
+        let mut held = self.held.lock().unwrap();
+        match held.as_mut() {
+            Some(h) => {
+                let (me, name) = (self.clone(), name.to_vec());
+                h.push(Box::new(move || done(me.answer_lookup(parent, &name))));
+            }
+            None => {
+                drop(held);
+                done(self.answer_lookup(parent, name))
+            }
+        }
     }
 
     fn forget(&self, ino: Ino, n: u64) {
@@ -128,32 +166,43 @@ impl Lower for FakeLower {
         Ok(self.nodes.lock().unwrap()[&ino].data.clone())
     }
 
-    fn list(&self, ino: Ino) -> Result<Arc<Vec<DirItem>>, Errno> {
+    fn opendir(&self, ino: Ino, done: Done<u64>) {
         let nodes = self.nodes.lock().unwrap();
-        Ok(Arc::new(
-            nodes[&ino]
-                .children
-                .iter()
-                .map(|(name, &c)| DirItem {
-                    name: name.clone().into(),
-                    attr: FakeLower::attr_of(c, &nodes[&c]),
-                })
-                .collect(),
-        ))
+        let items: Vec<DirItem> = nodes[&ino]
+            .children
+            .iter()
+            .map(|(name, &c)| DirItem {
+                name: name.clone().into(),
+                attr: FakeLower::attr_of(c, &nodes[&c]),
+            })
+            .collect();
+        let mut dirs = self.dirs.lock().unwrap();
+        let fh = dirs.len() as u64 + 1;
+        dirs.insert(fh, Arc::new(items));
+        drop((dirs, nodes));
+        done(Ok(fh))
     }
 
-    fn read(&self, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
+    fn readdir(&self, fh: u64) -> Option<Arc<Vec<DirItem>>> {
+        self.dirs.lock().unwrap().get(&fh).cloned()
+    }
+
+    fn releasedir(&self, _fh: u64) {}
+
+    fn read(&self, ino: Ino, offset: u64, size: u32, done: Done<Vec<u8>>) {
         let nodes = self.nodes.lock().unwrap();
         let d = &nodes[&ino].data;
         let at = (offset as usize).min(d.len());
-        Ok(d[at..(at + size as usize).min(d.len())].to_vec())
+        let b = d[at..(at + size as usize).min(d.len())].to_vec();
+        drop(nodes);
+        done(Ok(b))
     }
 }
 
 fn setup(paths: &[&str]) -> (tempfile::TempDir, Arc<FakeLower>, Union) {
     let t = tempfile::tempdir().unwrap();
     let lower = FakeLower::new(paths);
-    let u = Union::new(lower.clone(), &t.path().join("upper")).unwrap();
+    let u = Union::new(Arc::new(lower.clone()), &t.path().join("upper")).unwrap();
     (t, lower, u)
 }
 
@@ -161,13 +210,13 @@ fn setup(paths: &[&str]) -> (tempfile::TempDir, Arc<FakeLower>, Union) {
 fn walk(u: &Union, path: &str) -> Option<Attr> {
     let mut a = u.getattr(ROOT, None).unwrap();
     for part in path.split('/') {
-        a = u.lookup(a.ino, part.as_bytes()).unwrap()?;
+        a = block_on(u.lookup(a.ino, part.as_bytes())).unwrap()?;
     }
     Some(a)
 }
 
 fn names(u: &Union, ino: Ino) -> Vec<String> {
-    let fh = u.opendir(ino).unwrap();
+    let fh = block_on(u.opendir(ino)).unwrap();
     let items = u.readdir(fh).unwrap();
     u.releasedir(fh);
     let mut v: Vec<String> = items
@@ -180,8 +229,8 @@ fn names(u: &Union, ino: Ino) -> Vec<String> {
 }
 
 fn read_all(u: &Union, ino: Ino) -> Vec<u8> {
-    let fh = u.open(ino, libc::O_RDONLY).unwrap();
-    let b = u.read(fh, 0, 1 << 16).unwrap();
+    let fh = block_on(u.open(ino, libc::O_RDONLY)).unwrap();
+    let b = block_on(u.read(fh, 0, 1 << 16)).unwrap();
     u.release(fh);
     b
 }
@@ -202,7 +251,7 @@ fn reads_come_from_the_lower_layer_until_a_write_copies_up() {
     assert_eq!(u.readlink(walk(&u, "src/l").unwrap().ino).unwrap(), b"a.c");
     assert!(!t.path().join("upper/src").exists(), "reads write nothing");
 
-    let fh = u.open(f.ino, libc::O_WRONLY).unwrap();
+    let fh = block_on(u.open(f.ino, libc::O_WRONLY)).unwrap();
     let a = u.getattr(f.ino, Some(fh)).unwrap();
     assert_eq!((a.ino, a.mode, a.size), (f.ino, 0o640, 5));
     assert_eq!(
@@ -218,9 +267,9 @@ fn reads_come_from_the_lower_layer_until_a_write_copies_up() {
     assert_eq!(read_all(&u, f.ino), b"Jello");
     let src = walk(&u, "src").unwrap();
     assert_eq!(u.getattr(src.ino, None).unwrap().mode, 0o755);
-    let lower_file = lower.lookup(2, b"a.c").unwrap().unwrap().ino;
+    let lower_file = lower.answer_lookup(2, b"a.c").unwrap().unwrap().ino;
     assert_eq!(
-        lower.read(lower_file, 0, 10).unwrap(),
+        lower.nodes.lock().unwrap()[&lower_file].data,
         b"hello",
         "the client's file stays"
     );
@@ -231,33 +280,36 @@ fn reads_come_from_the_lower_layer_until_a_write_copies_up() {
 fn removals_leave_whiteouts_and_a_new_directory_over_one_is_opaque() {
     let (t, _lower, u) = setup(&["d/x=1", "d/y=2", "e/"]);
     let d = walk(&u, "d").unwrap();
-    assert_eq!(u.unlink(ROOT, b"d", true), Err(libc::ENOTEMPTY));
-    u.unlink(d.ino, b"x", false).unwrap();
+    assert_eq!(block_on(u.unlink(ROOT, b"d", true)), Err(libc::ENOTEMPTY));
+    block_on(u.unlink(d.ino, b"x", false)).unwrap();
     assert_eq!(up_kind(&t, "d/x"), Some(UpKind::Whiteout));
-    assert_eq!(u.lookup(d.ino, b"x").unwrap(), None);
+    assert_eq!(block_on(u.lookup(d.ino, b"x")).unwrap(), None);
     assert_eq!(names(&u, d.ino), ["y"]);
-    assert_eq!(u.unlink(d.ino, b"x", false), Err(libc::ENOENT));
-    assert_eq!(u.unlink(ROOT, b"d", true), Err(libc::ENOTEMPTY));
-    u.unlink(d.ino, b"y", false).unwrap();
-    u.unlink(ROOT, b"d", true).unwrap();
+    assert_eq!(block_on(u.unlink(d.ino, b"x", false)), Err(libc::ENOENT));
+    assert_eq!(block_on(u.unlink(ROOT, b"d", true)), Err(libc::ENOTEMPTY));
+    block_on(u.unlink(d.ino, b"y", false)).unwrap();
+    block_on(u.unlink(ROOT, b"d", true)).unwrap();
     assert_eq!(up_kind(&t, "d"), Some(UpKind::Whiteout));
     assert_eq!(names(&u, ROOT), ["e"]);
 
-    let d2 = u.mkdir(ROOT, b"d", 0o750).unwrap();
+    let d2 = block_on(u.mkdir(ROOT, b"d", 0o750)).unwrap();
     let m = RealDisk.meta(&t.path().join("upper/d")).unwrap().unwrap();
     assert!(m.opaque && m.kind == UpKind::Dir);
     assert!(
         names(&u, d2.ino).is_empty(),
         "the client's entries stay hidden"
     );
-    assert_eq!(u.lookup(d2.ino, b"y").unwrap(), None);
+    assert_eq!(block_on(u.lookup(d2.ino, b"y")).unwrap(), None);
 
     // A new file over a whiteout is a file.
     let e = walk(&u, "e").unwrap();
-    let (_, fh) = u.create(e.ino, b"n", 0o600).unwrap();
+    let (_, fh) = block_on(u.create(e.ino, b"n", 0o600)).unwrap();
     u.release(fh);
-    assert_eq!(u.create(e.ino, b"n", 0o600).map(|_| ()), Err(libc::EEXIST));
-    u.unlink(e.ino, b"n", false).unwrap();
+    assert_eq!(
+        block_on(u.create(e.ino, b"n", 0o600)).map(|_| ()),
+        Err(libc::EEXIST)
+    );
+    block_on(u.unlink(e.ino, b"n", false)).unwrap();
     assert_eq!(
         up_kind(&t, "e/n"),
         None,
@@ -271,24 +323,27 @@ fn renames_copy_up_and_refuse_lower_directories() {
     let d = walk(&u, "d").unwrap();
     walk(&u, "d/f").unwrap();
     let g = walk(&u, "g").unwrap();
-    assert_eq!(u.rename(ROOT, b"d", ROOT, b"d2", 0), Err(libc::EXDEV));
-    u.rename(d.ino, b"f", g.ino, b"f2", 0).unwrap();
+    assert_eq!(
+        block_on(u.rename(ROOT, b"d", ROOT, b"d2", 0)),
+        Err(libc::EXDEV)
+    );
+    block_on(u.rename(d.ino, b"f", g.ino, b"f2", 0)).unwrap();
     assert_eq!(up_kind(&t, "d/f"), Some(UpKind::Whiteout));
     assert_eq!(std::fs::read(t.path().join("upper/g/f2")).unwrap(), b"abc");
     assert_eq!(names(&u, d.ino), Vec::<String>::new());
     assert_eq!(names(&u, g.ino), ["f2"]);
 
     // An upper-only directory moves with its entries.
-    let n = u.mkdir(ROOT, b"n", 0o755).unwrap();
-    u.symlink(n.ino, b"s", b"t").unwrap();
-    u.rename(ROOT, b"n", g.ino, b"n", 0).unwrap();
+    let n = block_on(u.mkdir(ROOT, b"n", 0o755)).unwrap();
+    block_on(u.symlink(n.ino, b"s", b"t")).unwrap();
+    block_on(u.rename(ROOT, b"n", g.ino, b"n", 0)).unwrap();
     assert_eq!(names(&u, n.ino), ["s"]);
     assert_eq!(
-        u.rename(g.ino, b"n", ROOT, b"d", rename_flags::NOREPLACE),
+        block_on(u.rename(g.ino, b"n", ROOT, b"d", rename_flags::NOREPLACE)),
         Err(libc::EEXIST)
     );
     assert_eq!(
-        u.rename(g.ino, b"n", ROOT, b"x", rename_flags::EXCHANGE),
+        block_on(u.rename(g.ino, b"n", ROOT, b"x", rename_flags::EXCHANGE)),
         Err(libc::EINVAL)
     );
 }
@@ -300,7 +355,7 @@ fn listings_merge_both_layers() {
     std::fs::write(t.path().join("upper/c"), b"3").unwrap();
     std::fs::write(t.path().join("upper/.acola-union-0"), b"").unwrap();
     walk(&u, "b").unwrap();
-    u.unlink(ROOT, b"b", false).unwrap();
+    block_on(u.unlink(ROOT, b"b", false)).unwrap();
     assert_eq!(names(&u, ROOT), ["a", "c", "d"]);
     let c = walk(&u, "c").unwrap();
     assert_eq!(read_all(&u, c.ino), b"3");
@@ -310,7 +365,7 @@ fn listings_merge_both_layers() {
 fn lookups_of_the_lower_layer_are_given_back() {
     let (_t, lower, u) = setup(&["d/f=1"]);
     let d = walk(&u, "d").unwrap();
-    let f = u.lookup(d.ino, b"f").unwrap().unwrap();
+    let f = block_on(u.lookup(d.ino, b"f")).unwrap().unwrap();
     walk(&u, "d").unwrap();
     assert_eq!(lower.held(), 3);
     u.forget(f.ino, 1);
@@ -322,18 +377,13 @@ fn lookups_of_the_lower_layer_are_given_back() {
 fn setattr_copies_up() {
     let (t, _lower, u) = setup(&["f=hello"]);
     let f = walk(&u, "f").unwrap();
-    let a = u
-        .setattr(
-            f.ino,
-            None,
-            &SetAttrs {
-                mode: Some(0o600),
-                size: Some(2),
-                atime: None,
-                mtime: None,
-            },
-        )
-        .unwrap();
+    let set = SetAttrs {
+        mode: Some(0o600),
+        size: Some(2),
+        atime: None,
+        mtime: None,
+    };
+    let a = block_on(u.setattr(f.ino, None, &set)).unwrap();
     assert_eq!((a.mode, a.size), (0o600, 2));
     assert_eq!(std::fs::read(t.path().join("upper/f")).unwrap(), b"he");
 }
@@ -345,9 +395,65 @@ fn a_copy_up_finds_lower_directories_the_kernel_forgot() {
     let (a, b) = (walk(&u, "a").unwrap(), walk(&u, "a/b").unwrap());
     u.forget(a.ino, 3);
     u.forget(b.ino, 2);
-    let fh = u.open(f.ino, libc::O_WRONLY).unwrap();
+    let fh = block_on(u.open(f.ino, libc::O_WRONLY)).unwrap();
     u.release(fh);
     assert!(t.path().join("upper/a/b/f").exists());
     u.forget(f.ino, 1);
     assert_eq!(lower.held(), 0, "the copy-up's lookups are given back");
+}
+
+#[test]
+fn lookups_waiting_for_the_lower_layer_hold_up_no_upper_request() {
+    let (_t, lower, u) = setup(&["src/a=1", "src/b=2"]);
+    let u = Arc::new(u);
+    let exec = crate::exec::Exec::new(1, "test-union").unwrap();
+    block_on(u.create(ROOT, b"up", 0o644)).unwrap();
+    let src = walk(&u, "src").unwrap();
+    lower.hold();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for i in 0..100 {
+        let (u, tx) = (u.clone(), tx.clone());
+        let name = if i % 2 == 0 { b"a" } else { b"b" };
+        exec.spawn(async move {
+            tx.send(u.lookup(src.ino, name).await.unwrap().is_some())
+                .unwrap();
+        });
+    }
+    assert!(rx.try_recv().is_err(), "the lookups wait");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let v = u.clone();
+    exec.spawn(async move {
+        done_tx.send(v.lookup(ROOT, b"up").await.unwrap()).unwrap();
+    });
+    assert!(done_rx.try_recv().unwrap().is_some(), "answered at once");
+    assert_eq!(lower.answer_held(), 100);
+    for _ in 0..100 {
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+    }
+}
+
+#[test]
+fn forgotten_and_unlisted_nodes_go() {
+    let (_t, lower, u) = setup(&["a/b/f=x", "a/g=y"]);
+    let f = walk(&u, "a/b/f").unwrap();
+    let a = walk(&u, "a").unwrap();
+    let b = walk(&u, "a/b").unwrap();
+    assert_eq!(names(&u, a.ino), ["b", "g"]);
+    assert_eq!(
+        u.nodes(),
+        4,
+        "root, a, a/b, a/b/f; a/g went with the listing"
+    );
+    u.forget(a.ino, 1);
+    assert_eq!(u.nodes(), 4, "a stays while a/b is known");
+    u.forget(f.ino, 1);
+    u.forget(b.ino, 1);
+    assert_eq!(u.nodes(), 3, "a/b/f went, a/b stays with a lookup left");
+    u.forget(b.ino, 1);
+    assert_eq!(u.nodes(), 2, "a/b went");
+    u.forget(a.ino, 2);
+    assert_eq!(u.nodes(), 1, "only the root");
+    assert_eq!(lower.held(), 0, "every lower lookup given back");
+    let f2 = walk(&u, "a/b/f").unwrap();
+    assert_eq!(read_all(&u, f2.ino), b"x");
 }

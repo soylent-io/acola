@@ -30,7 +30,11 @@ impl UnionFuse {
     }
 
     /// Runs the request `f` with the union, timed as `op`.
-    fn run<F: Future<Output = ()> + Send + 'static>(&self, op: Op, f: impl FnOnce(Arc<Union>) -> F) {
+    fn run<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        op: Op,
+        f: impl FnOnce(Arc<Union>) -> F,
+    ) {
         let (fut, t) = (f(self.u.clone()), self.meter.start(op));
         self.exec.spawn(async move {
             fut.await;
