@@ -207,6 +207,7 @@ skip_darwin = "Linux builds only on a Linux host"
 # checkout. The userland builds in its own objdir; the kernel's toolchain and the kernel share
 # another, so the kernel does not need the userland. buildworld and kernel-toolchain start with an
 # empty objdir (the previous one is moved aside); buildkernel's WITH_CLEAN empties its kernel's.
+# On a FreeBSD build host they build natively, with make and the base system's LLVM.
 [freebsd-world]
 push_files = "**/Makefile* **/*.mk contrib/bmake/** sys/sys/** contrib/llvm-project/llvm/include/**"
 repo = "https://github.com/freebsd/freebsd-src"
@@ -215,7 +216,7 @@ commit = "b82b4c2fab4706848e07557550f89b90970274cd"
 shallow = "true"
 clean = "git clean -fdxq && { [ ! -e $obj-world ] || mv $obj-world $obj-world.old.$(date +%s); }"
 build = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
-build_freebsd = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world tools/build/make.py TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
+build_freebsd = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world make TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
 skip_darwin = "make.py needs LLVM with lld, which has no x86_64 macOS release build"
 
 [freebsd-kernel-toolchain]
@@ -226,7 +227,7 @@ commit = "b82b4c2fab4706848e07557550f89b90970274cd"
 shallow = "true"
 clean = "git clean -fdxq && { [ ! -e $obj-GENERIC ] || mv $obj-GENERIC $obj-GENERIC.old.$(date +%s); }"
 build = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
-build_freebsd = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
+build_freebsd = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC make TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
 skip_darwin = "make.py needs LLVM with lld, which has no x86_64 macOS release build"
 
 [freebsd-kernel]
@@ -237,5 +238,5 @@ commit = "b82b4c2fab4706848e07557550f89b90970274cd"
 shallow = "true"
 clean = "git clean -fdxq"
 build = "MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildkernel KERNCONF=GENERIC"
-build_freebsd = "MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildkernel KERNCONF=GENERIC"
+build_freebsd = "MAKEOBJDIRPREFIX=$obj-GENERIC make TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildkernel KERNCONF=GENERIC"
 skip_darwin = "make.py needs LLVM with lld, which has no x86_64 macOS release build"
