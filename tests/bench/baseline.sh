@@ -81,7 +81,7 @@ src=$dir obj=$dir os=$(uname -s)
 if [ -z "$fetch" ]; then
 	# Memory: hw.memsize on macOS, hw.physmem on FreeBSD, /proc/meminfo on Linux.
 	# shellcheck disable=SC2016
-	host=$(run 'echo "$(uname -s) $(getconf _NPROCESSORS_ONLN) CPUs, $(($({ sysctl -n hw.memsize || sysctl -n hw.physmem || awk "/^MemTotal/ {print \$2 * 1024}" /proc/meminfo; } 2>/dev/null | head -1) >> 30)) GiB"' 2>&1 | tail -1)
+	host=$(run 'echo "host: $(uname -s) $(getconf _NPROCESSORS_ONLN) CPUs, $(($({ sysctl -n hw.memsize || sysctl -n hw.physmem || awk "/^MemTotal/ {print \$2 * 1024}" /proc/meminfo; } 2>/dev/null | head -1) >> 30)) GiB"' 2>&1 | sed -n 's/^host: //p')
 	os=${host%% *} host=${host#* }
 	echo "# $(date -u +%FT%TZ) $host"
 fi

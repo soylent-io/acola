@@ -11,6 +11,8 @@
 # `warm` fills the download caches once (registries, modules, ~/.m2, npm, NuGet); `clean` empties
 # the build caches (Go's build cache, Gradle's compiled caches) and Bun's cache. Every build
 # uses all CPUs: `$jobs` is their count, and Maven (-T 1C) and Gradle (--parallel) are told to.
+# `KEY_freebsd` and `KEY_darwin` replace KEY on a FreeBSD or macOS build host; `skip_OS` says why
+# a row does not build there.
 
 [curl]
 repo = "https://github.com/curl/curl"
@@ -97,6 +99,7 @@ commit = "050880ce59e30b356b686bd3144efe24f875ebc8"
 clean = "git clean -fdxq -e /node_modules -e /built && for d in node_modules built; do [ ! -d $d ] || find $d -mindepth 1 -delete; done && bun pm cache rm"
 output_dirs = "node_modules built"
 build = "bun install && bun run hereby local"
+skip_freebsd = "Bun has no FreeBSD build"
 
 [jellyfin]
 repo = "https://github.com/jellyfin/jellyfin"
@@ -110,6 +113,7 @@ warm = "sed -i 's/latestMinor/latestMajor/' global.json && dotnet restore"
 clean = "dotnet build-server shutdown >/dev/null && git clean -fdxq -e bin -e obj && for f in $(git ls-files '*.csproj'); do for d in bin obj; do p=$(dirname $f)/$d; [ ! -d $p ] || find $p -mindepth 1 -delete; done; done && git checkout -q . && sed -i 's/latestMinor/latestMajor/' global.json && sed -i 's/^dotnet_diagnostic.CA1860.severity = error/dotnet_diagnostic.CA1860.severity = suggestion/' .editorconfig"
 output_rules = "{ pattern = '!bin/', marker = '*.csproj' }, { pattern = '!obj/', marker = '*.csproj' }"
 build = "dotnet build -c Release"
+skip_freebsd = "FreeBSD's .NET port is SDK 9; the row needs SDK 11"
 
 [pydantic-core]
 repo = "https://github.com/pydantic/pydantic-core"
@@ -131,6 +135,7 @@ warm = "swiftly run swift package resolve +6.3.3"
 clean = "git clean -fdxq -e /.build && { [ ! -d .build ] || find .build -mindepth 1 -maxdepth 1 ! -name checkouts ! -name repositories ! -name artifacts ! -name workspace-state.json -exec rm -rf {} +; }"
 output_dirs = ".build"
 build = "swiftly run swift build -c release --swift-sdk x86_64-apple-macosx --disable-get-task-allow-entitlement -j $jobs +6.3.3"
+skip_freebsd = "no Swift toolchain with the Swift SDK `macosx` for FreeBSD"
 
 # acola's own Rust workspace. The commit is not public yet: its tree is cloned into place
 # from a bundle of this repository. The target directory is on the build host. At that commit the
@@ -173,6 +178,7 @@ push_files = "**/Kconfig* include/** **/Makefile* arch/**/include/**"
 tarball = "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.7.tar.xz"
 sha256 = "c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d"
 build = "make O=$obj defconfig && make O=$obj -j$jobs"
+skip_freebsd = "Linux builds only on a Linux host"
 
 # The same tarball, every module: its own tree.
 [linux-modules]
@@ -180,6 +186,7 @@ push_files = "**/Kconfig* include/** **/Makefile* arch/**/include/**"
 tarball = "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.7.tar.xz"
 sha256 = "c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d"
 build = "make O=$obj allmodconfig && make O=$obj -j$jobs"
+skip_freebsd = "Linux builds only on a Linux host"
 
 # FreeBSD main, cross-built from Linux with tools/build/make.py and the host's LLVM, in one
 # checkout. The userland builds in its own objdir; the kernel's toolchain and the kernel share
@@ -193,6 +200,7 @@ commit = "b82b4c2fab4706848e07557550f89b90970274cd"
 shallow = "true"
 clean = "git clean -fdxq && { [ ! -e $obj-world ] || mv $obj-world $obj-world.old.$(date +%s); }"
 build = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
+build_freebsd = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world tools/build/make.py TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
 
 [freebsd-kernel-toolchain]
 push_files = "**/Makefile* **/*.mk contrib/bmake/** sys/sys/** contrib/llvm-project/llvm/include/**"
@@ -202,6 +210,7 @@ commit = "b82b4c2fab4706848e07557550f89b90970274cd"
 shallow = "true"
 clean = "git clean -fdxq && { [ ! -e $obj-GENERIC ] || mv $obj-GENERIC $obj-GENERIC.old.$(date +%s); }"
 build = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
+build_freebsd = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
 
 [freebsd-kernel]
 push_files = "**/Makefile* **/*.mk contrib/bmake/** sys/sys/** contrib/llvm-project/llvm/include/**"
@@ -211,3 +220,4 @@ commit = "b82b4c2fab4706848e07557550f89b90970274cd"
 shallow = "true"
 clean = "git clean -fdxq"
 build = "MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildkernel KERNCONF=GENERIC"
+build_freebsd = "MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildkernel KERNCONF=GENERIC"
