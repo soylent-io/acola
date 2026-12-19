@@ -394,6 +394,20 @@ Where the first implementation differs from V1–V12; the decisions above stand 
 - [Upper layer content at rest] → as staging and output directories today: results until they
   come back, and host outputs; remote-tree-view's rule names the upper layer in the mode.
 
+## Later work
+
+Performance options beyond this change, each a new change if a measurement asks for it:
+
+- `metacopy`: a copy-up of metadata only (`chmod`, `touch`, `chown`), the data staying in the
+  lower layer until the build writes it. On macOS, acola's union (fuse-union) can do it itself:
+  a no-op git build in the mode is about 40% slower than plain, nearly all of it 275 `setattr`
+  copy-ups of whole files (macos-overlay, union-async measurements). On Linux the kernel turns
+  it off under `userxattr` (V1 context), so it needs a privileged mount or a kernel that allows
+  it unprivileged [?].
+- `redirect_dir`: a renamed lower directory recorded as a redirect instead of `EXDEV`, so `mv`
+  no longer copies the directory. The same split: acola's union can do it on macOS; Linux turns
+  it to `nofollow` under `userxattr`; FreeBSD's `unionfs` with the rename fix returns `EXDEV`.
+
 ## Verification
 
 - Unit tests with fakes (a filesystem that can drop unsynced writes, a clock, a boot id): the
