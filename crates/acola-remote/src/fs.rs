@@ -962,20 +962,13 @@ impl Fs {
     pub fn base_of(&self, rel: &[u8]) -> crate::overlay::Base {
         use crate::overlay::Base;
         let s = self.lock();
-        let mut ino = ROOT;
-        for name in rel.split(|&b| b == b'/') {
-            let Some(l) = s.nodes.get(&ino).and_then(|n| n.listing.as_ref()) else {
-                return Base::Unknown;
-            };
-            match l.entries.get(name) {
-                Some(&child) => ino = child,
-                None if l.is_complete() => return Base::Absent,
-                None => return Base::Unknown,
-            }
-        }
-        match s.nodes.get(&ino).and_then(|n| n.first) {
-            Some(seen) => Base::Present(seen),
-            None => Base::Absent,
+        match s
+            .ino_at(rel)
+            .map(|ino| s.nodes.get(&ino).and_then(|n| n.first))
+        {
+            Ok(Some(seen)) => Base::Present(seen),
+            Ok(None) => Base::Absent,
+            Err(base) => base,
         }
     }
 
@@ -983,18 +976,8 @@ impl Fs {
     /// listing does, and every `rmdir` through unionfs (change freebsd-overlay G5).
     pub fn opened_dir(&self, rel: &[u8]) -> bool {
         let s = self.lock();
-        let mut ino = ROOT;
-        for name in rel.split(|&b| b == b'/') {
-            let child = s
-                .nodes
-                .get(&ino)
-                .and_then(|n| n.listing.as_ref()?.entries.get(name));
-            match child {
-                Some(&c) => ino = c,
-                None => return false,
-            }
-        }
-        s.nodes.get(&ino).is_some_and(|n| n.opened)
+        s.ino_at(rel)
+            .is_ok_and(|ino| s.nodes.get(&ino).is_some_and(|n| n.opened))
     }
 
     /// Files whose last close is `UPLOAD_DELAY` old, or all written files with `all`, frozen
@@ -1128,6 +1111,24 @@ pub struct SetAttrs {
 }
 
 impl State {
+    /// The node at `rel` (`/`-separated, below the root) through the listings held; else
+    /// absent where a complete listing lacks a name, unknown where no listing tells.
+    fn ino_at(&self, rel: &[u8]) -> Result<Ino, crate::overlay::Base> {
+        use crate::overlay::Base;
+        let mut ino = ROOT;
+        for name in rel.split(|&b| b == b'/') {
+            let Some(l) = self.nodes.get(&ino).and_then(|n| n.listing.as_ref()) else {
+                return Err(Base::Unknown);
+            };
+            match l.entries.get(name) {
+                Some(&child) => ino = child,
+                None if l.is_complete() => return Err(Base::Absent),
+                None => return Err(Base::Unknown),
+            }
+        }
+        Ok(ino)
+    }
+
     /// Logs a wait of `ns` on the link for `ino`'s listing or content, which began at `start`.
     fn log_wait(&mut self, ino: Ino, kind: ItemKind, start: Instant, ns: u64) {
         let Some(n) = self.nodes.get(&ino).filter(|_| self.wait_cap > 0) else {

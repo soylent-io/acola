@@ -23,12 +23,8 @@ pub fn owner() -> (u32, u32) {
 /// V8).
 pub const PRIVATE_MOUNTS: bool = true;
 
-/// overlayfs refuses to rename a directory of the lower layer (EXDEV), so a whiteout over a
-/// client directory is always a removal (freebsd-overlay G5).
-pub const RENAME_LOSES_DIRS: bool = false;
-
-/// No unionfs here (freebsd-overlay G7 is FreeBSD's).
-pub const UNIONFS_RMDIR_PANICS: bool = false;
+/// The overlay mode does not run on unionfs here (freebsd-overlay G5, G7).
+pub const UNIONFS: bool = false;
 
 pub mod samepath;
 

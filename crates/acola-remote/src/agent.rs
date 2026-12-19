@@ -463,7 +463,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let disk = RealDisk;
     let opened = |rel: &[u8]| fs.opened_dir(rel);
     let mut host = Host::new(&disk, paths.clone(), keep);
-    if platform::RENAME_LOSES_DIRS {
+    if platform::UNIONFS {
         host.guard_dirs(&opened);
     }
     let stopped = || h.stopped();
@@ -487,11 +487,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     // Before `launch` makes `src`: a tree with `src` was built before.
     samepath::begin(&work)?;
 
-    let refusal = unionfs_refusal(
-        want_overlay,
-        run.host_overlay,
-        platform::UNIONFS_RMDIR_PANICS,
-    );
+    let refusal = unionfs_refusal(want_overlay, run.host_overlay, platform::UNIONFS);
     if let Some(line) = refusal {
         say(h, line);
     }
@@ -784,8 +780,8 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
 /// A line on the user's stderr, before the build's output.
 /// The line refusing the overlay mode where unionfs can panic on `rmdir` and the host's entry
 /// in the client's `config.toml` does not turn the mode on (freebsd-overlay G7).
-fn unionfs_refusal(want: bool, host_on: bool, panics: bool) -> Option<&'static str> {
-    (want && panics && !host_on).then_some(
+fn unionfs_refusal(want: bool, host_on: bool, unionfs: bool) -> Option<&'static str> {
+    (want && unionfs && !host_on).then_some(
         "acola: the overlay mode is off on this host: its unionfs can panic on rmdir; \
          overlay = true in its entry of ~/.config/acola/config.toml turns it on once the \
          host has the fix",

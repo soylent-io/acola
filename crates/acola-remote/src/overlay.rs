@@ -369,6 +369,11 @@ fn show(rel: &[u8]) -> std::borrow::Cow<'_, str> {
 }
 
 impl Report {
+    /// Conflicts and client directories kept: what the build changed that did not come back.
+    fn conflict_count(&self) -> usize {
+        self.conflicts.len() + self.dirs_kept.len()
+    }
+
     /// What the user is told on stderr.
     pub fn lines(&self) -> Vec<String> {
         let conflicts = self.conflicts.iter().map(|rel| {
@@ -412,7 +417,7 @@ impl Started {
             out.push("acola: host outputs written by that build may be empty or torn".into());
         }
         let r = &self.reconciled;
-        if r.sent + r.dropped + r.conflicts.len() + r.dirs_kept.len() > 0 {
+        if r.sent + r.dropped + r.conflict_count() > 0 {
             out.push(format!(
                 "acola: results of an interrupted build: {} copied back, {} already here",
                 r.sent, r.dropped
@@ -433,13 +438,12 @@ impl Started {
 pub fn stats(mounted: bool, st: &Started, back: Option<&Report>) -> [(&'static str, u64); 7] {
     let r = &st.reconciled;
     let n = |v: usize| v as u64;
-    let conflicts = |r: &Report| r.conflicts.len() + r.dirs_kept.len();
     [
         ("overlay", mounted as u64),
         ("overlay_sent", n(back.map_or(0, |b| b.sent))),
         (
             "overlay_conflicts",
-            n(conflicts(r) + back.map_or(0, conflicts)),
+            n(r.conflict_count() + back.map_or(0, Report::conflict_count)),
         ),
         ("overlay_reconciled", n(r.sent + r.dropped)),
         ("overlay_lost", n(st.lost.len())),
@@ -515,10 +519,11 @@ impl<'a, D: Disk> Host<'a, D> {
         self.listed = Some(listed);
     }
 
-    /// Whether `rel`, a client directory, may lose entries to the build: always on overlayfs,
-    /// only where the build listed it on unionfs.
-    fn dir_settles(&self, rel: &[u8]) -> bool {
-        self.listed.is_none_or(|listed| listed(rel))
+    /// Whether a whiteout or an opaque directory at `rel` must leave the client's directory
+    /// there as it is: unionfs renamed it, unlisted, without its entries (G5).
+    fn keeps_dir(&self, rel: &[u8], now: Option<&Seen>) -> bool {
+        now.is_some_and(|s| s.kind == acola_proto::Kind::Dir)
+            && self.listed.is_some_and(|listed| !listed(rel))
     }
 
     /// G3: whiteouts in directory host outputs hide nothing.
@@ -710,21 +715,22 @@ impl<'a, D: Disk> Host<'a, D> {
             }
             let res = match p.meta.kind {
                 Kind::Dir => {
-                    let mut only = (live && p.meta.opaque)
-                        .then(|| d.list(&upper))
-                        .transpose()?;
-                    if only.is_some() && !self.dir_settles(&p.rel) && client_dir(client, &p.rel)? {
-                        r.dirs_kept.push(p.rel.clone());
-                        only = None;
+                    let mut only = None;
+                    if live && p.meta.opaque {
+                        if self.keeps_dir(&p.rel, client.stat(&p.rel)?.as_ref()) {
+                            r.dirs_kept.push(p.rel.clone());
+                        } else {
+                            only = Some(d.list(&upper)?);
+                        }
                     }
                     client.dir(&p.rel, p.meta.mode, only.as_deref())
                 }
-                Kind::Whiteout if !self.dir_settles(&p.rel) && client_dir(client, &p.rel)? => {
-                    r.dirs_kept.push(p.rel.clone());
-                    d.remove(&upper)
-                }
                 Kind::Other => {
                     r.unsupported.push(p.rel.clone());
+                    d.remove(&upper)
+                }
+                Kind::Whiteout if self.keeps_dir(&p.rel, client.stat(&p.rel)?.as_ref()) => {
+                    r.dirs_kept.push(p.rel.clone());
                     d.remove(&upper)
                 }
                 Kind::File | Kind::Symlink | Kind::Whiteout => {
@@ -854,10 +860,7 @@ impl<'a, D: Disk> Host<'a, D> {
                 Some(Kind::Dir) => {
                     // A parent of an output directory may exist only here: the mode does not
                     // make output directories in the client's tree.
-                    let here = self.keep.above_kept_dir(&rel)
-                        || client
-                            .stat(&rel)?
-                            .is_some_and(|s| s.kind == acola_proto::Kind::Dir);
+                    let here = self.keep.above_kept_dir(&rel) || client_dir(client, &rel)?;
                     if !here {
                         c.drop.push(rel);
                     } else if !self.check_dir(client, &rel, c)? {
@@ -947,12 +950,6 @@ fn not_found_ok<T: Default>(r: io::Result<T>) -> io::Result<T> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-fn c_path(p: &Path) -> io::Result<std::ffi::CString> {
-    std::ffi::CString::new(p.as_os_str().as_bytes())
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
-}
-
 #[cfg(target_os = "linux")]
 const OPAQUE: &std::ffi::CStr = c"user.overlay.opaque";
 
@@ -961,7 +958,9 @@ fn is_opaque(p: &Path, m: &std::fs::Metadata) -> bool {
     #[cfg(target_os = "linux")]
     {
         let _ = m;
-        let Ok(c) = c_path(p) else { return false };
+        let Ok(c) = crate::platform::c(p) else {
+            return false;
+        };
         let mut v = [0u8; 4];
         // SAFETY: valid C strings and a buffer of the length given.
         let n =
@@ -1056,12 +1055,9 @@ mod unionfs {
 
     /// Removes the whiteout `p`.
     pub fn remove(p: &Path) -> io::Result<()> {
-        let c = super::c_path(p)?;
+        let c = crate::platform::c(p)?;
         // SAFETY: a valid C string.
-        if unsafe { undelete(c.as_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        crate::platform::cvt(unsafe { undelete(c.as_ptr()) }).map(drop)
     }
 
     /// Removes every whiteout below `dir`.
@@ -1212,7 +1208,7 @@ impl Disk for RealDisk {
     fn set_opaque(&self, dir: &Path, on: bool) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
-            let c = c_path(dir)?;
+            let c = crate::platform::c(dir)?;
             // SAFETY: valid C strings and a buffer of the length given.
             let r = unsafe {
                 if on {
@@ -1238,12 +1234,9 @@ impl Disk for RealDisk {
             } else {
                 flags & !unionfs::OPAQUE
             };
-            let c = c_path(dir)?;
+            let c = crate::platform::c(dir)?;
             // SAFETY: a valid C string.
-            if unsafe { libc::lchflags(c.as_ptr(), flags.into()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+            crate::platform::cvt(unsafe { libc::lchflags(c.as_ptr(), flags.into()) }).map(drop)
         }
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         {

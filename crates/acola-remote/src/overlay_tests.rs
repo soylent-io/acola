@@ -1307,17 +1307,17 @@ fn the_real_disk_reads_a_unionfs_upper_layer() {
     }
     let disk = RealDisk;
     disk.set_opaque(&upper.join("out"), true).unwrap();
-    let run = |args: &[&std::ffi::OsStr]| {
-        let st = Command::new(args[0]).args(&args[1..]).status().unwrap();
-        assert!(st.success(), "{args:?}: {st}");
+    let run = |cmd: &mut Command| {
+        let st = cmd.status().unwrap();
+        assert!(st.success(), "{cmd:?}: {st}");
     };
-    run(&[
-        "mount".as_ref(),
-        "-t".as_ref(),
-        "unionfs".as_ref(),
-        upper.as_ref(),
-        lower.as_ref(),
-    ]);
+    let mount = || {
+        run(Command::new("mount")
+            .args(["-t", "unionfs"])
+            .args([&upper, &lower]))
+    };
+    let umount = || run(Command::new("umount").arg(&lower));
+    mount();
     let removed = (|| {
         std::fs::remove_file(lower.join("a"))?;
         std::fs::remove_dir_all(lower.join("d"))?;
@@ -1326,7 +1326,7 @@ fn the_real_disk_reads_a_unionfs_upper_layer() {
         std::fs::remove_dir_all(lower.join("keep"))?;
         std::fs::create_dir(lower.join("keep"))
     })();
-    run(&["umount".as_ref(), lower.as_ref()]);
+    umount();
     removed.unwrap();
 
     let mut names = disk.list(&upper).unwrap();
@@ -1356,15 +1356,9 @@ fn the_real_disk_reads_a_unionfs_upper_layer() {
     disk.remove(&upper.join("a")).unwrap();
     // A directory with a whiteout: a plain removal fails on it.
     std::fs::create_dir(upper.join("out/x")).unwrap();
-    run(&[
-        "mount".as_ref(),
-        "-t".as_ref(),
-        "unionfs".as_ref(),
-        upper.as_ref(),
-        lower.as_ref(),
-    ]);
+    mount();
     let r = std::fs::remove_dir(lower.join("out/x"));
-    run(&["umount".as_ref(), lower.as_ref()]);
+    umount();
     r.unwrap();
     assert!(std::fs::remove_dir(upper.join("out")).is_err());
     disk.remove_all(&t).unwrap();
