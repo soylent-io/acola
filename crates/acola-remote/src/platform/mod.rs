@@ -55,6 +55,50 @@ pub fn clear_mounts(_work: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Raises the soft limit of open files to the most the host allows, and returns it: the agent
+/// holds descriptors for the build's open files and, in the overlay mode, its union's, and an ssh
+/// session on macOS starts at 256. The build inherits the limit. Elsewhere the session's limit
+/// stays.
+#[cfg(target_os = "macos")]
+pub fn raise_nofile() -> io::Result<u64> {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a valid rlimit.
+    cvt(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) })?;
+    let mut per_proc: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: a NUL-terminated name and an int-sized buffer.
+    cvt(unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&raw mut per_proc).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    })?;
+    let want = l.rlim_max.min(per_proc.max(0) as libc::rlim_t);
+    if want > l.rlim_cur {
+        l.rlim_cur = want;
+        // SAFETY: a valid rlimit.
+        cvt(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) })?;
+    }
+    Ok(l.rlim_cur)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn raise_nofile() -> io::Result<u64> {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a valid rlimit.
+    cvt(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) })?;
+    Ok(l.rlim_cur as u64)
+}
+
 pub(crate) fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
     if r < 0 {
         Err(io::Error::last_os_error())
@@ -340,6 +384,14 @@ pub fn with_profile(argv: Vec<OsString>, home: &Path) -> Vec<OsString> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_open_files_limit_only_rises() {
+        let before = super::raise_nofile().unwrap();
+        assert!(super::raise_nofile().unwrap() >= before);
+        #[cfg(target_os = "macos")]
+        assert!(before > 256, "raised past an ssh session's 256: {before}");
+    }
+
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;

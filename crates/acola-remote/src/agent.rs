@@ -229,6 +229,9 @@ pub fn run(
     input: impl Read + Send + 'static,
     output: impl io::Write + Send + 'static,
 ) -> Result<()> {
+    if let Err(e) = platform::raise_nofile() {
+        warn(format!("open files limit: {e}"));
+    }
     let shared = Arc::new(Shared::default());
     let s = shared.clone();
     let opts = Arc::new(opts);
