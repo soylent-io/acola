@@ -10,7 +10,7 @@
 //! output_dirs = ["out", { dir = "obj", var = "OBJDIR" }]
 //! pull_files = ["out/*.bin", { pattern = "out/bin/*", kind = "executable" }, "!out/tmp"]
 //! outputs = ["target", "**/*.o"]     # output_dirs, plus file globs with `**` (overlay-mode V2)
-//! overlay = true                      # the build on an overlay where the host allows it
+//! overlay = false                     # no overlay; on Linux hosts the overlay is the default
 //! push = [{ from = "kernel.config", to = "linux/.config" }]
 //! vars = { CFLAGS = "-O2" }
 //! breadth = false                     # no listings pushed ahead (native-protocol D12)
@@ -62,7 +62,8 @@ pub struct Config {
     /// (change overlay-mode V2).
     #[serde(default)]
     pub outputs: Vec<OutputDir>,
-    /// `true`: the build runs on an overlay where the build host allows it (overlay-mode V1).
+    /// `false`: no overlay. `true`: the build runs on an overlay where the build host allows it;
+    /// absent: so on a Linux build host, which takes the mode by default (overlay-mode V1).
     pub overlay: Option<bool>,
     /// Files of output directories that come back, relative to the tree root; they apply to
     /// every output directory, the presets' too (change pull-files P2).

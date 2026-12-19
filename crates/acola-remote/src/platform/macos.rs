@@ -56,6 +56,9 @@ pub const PRIVATE_MOUNTS: bool = false;
 /// The overlay mode does not run on unionfs here (freebsd-overlay G5, G7).
 pub const UNIONFS: bool = false;
 
+/// The overlay mode runs only where `.acola` asks for it (change macos-overlay).
+pub const OVERLAY_BY_DEFAULT: bool = false;
+
 /// Whether the kernel keeps output directories on the host's disk: macOS has no mount for an
 /// unprivileged user (macos-host M4), so the agent's file system serves them (fuse-outputs O1).
 pub const KERNEL_OUTPUTS: bool = false;
@@ -528,6 +531,7 @@ mod tests {
             env: vec![],
             umask: None,
             overlay: mode == "overlay",
+            quiet: false,
             same_path: crate::samepath::Request::new(None, false),
         };
         start(&l).unwrap()

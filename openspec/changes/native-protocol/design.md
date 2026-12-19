@@ -780,7 +780,7 @@ Scheduling:
 - The remote completes writes locally. Data goes to a per-session staging directory on the build
   host's disk (`~/.acola/work/<id>/staging`, treated like output directories), so write and
   close never wait on the network.
-- The opt-in overlay mode on Linux (change overlay-mode) replaces staging, the journal and uploads
+- The overlay mode, on by default on Linux (change overlay-mode V1), replaces staging, the journal and uploads
   during the build: the FUSE mount is read-only under an overlay whose upper layer is on the
   host's disk, and the upper layer's entries come back after the build ends (its V3, V5, V13).
   The client applies them durably and confirms them with BYE; results a build could not send
@@ -1527,7 +1527,8 @@ has is a fast path behind this layer, never something the protocol depends on.
   (task 9.2) gives disk-speed writes without these. Task 9.5 measures both on a write-heavy build;
   overlayfs becomes an opt-in fast path only if it wins there.
   Change overlay-mode plans that opt-in mode (host outputs by pattern, copy-back, recovery after
-  interrupts and power loss); its task 6.2 is task 9.5.
+  interrupts and power loss); its task 6.2 is task 9.5. Since 2026-12-19 the mode is on by
+  default on a Linux build host (overlay-mode V1, task 6.5).
   Measured 2026-12-15 over a LAN link, builder with 32 jobs, no failures in 12 runs, no fallback:
   | build, in-tree | staging | overlay mode |
   |---|---|---|
@@ -1977,7 +1978,7 @@ Remote → local:
 | CLOSE_WRITE | U3 | journal sequence, object, content id, size, BLAKE3 for ≥ 1 MiB |
 | WDATA | U4 | content id, offset, bytes |
 | EXIT | U0 | exit code or signal, statistics, new cache token; sent after the last IO frame |
-| PLAIN | U0 | the build runs without the overlay it asked for: results after the given journal operation need no sync (change overlay-mode V5); optional |
+| PLAIN | U0 | the build runs without the overlay: results after the given journal operation need no sync (change overlay-mode V5); optional |
 | ACK, PING, PONG, BYE | U0 | as above |
 
 ## Expected costs on a WAN link (121 ms, ~6 MB/s)

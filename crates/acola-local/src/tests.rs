@@ -1394,7 +1394,8 @@ fn names(dir: &Path) -> Vec<String> {
 /// After PLAIN (overlay-mode V5), a refused overlay's results are applied without a sync.
 #[test]
 fn results_after_plain_are_not_synced() {
-    for (plain_after, synced) in [(u64::MAX, true), (2, true), (0, false)] {
+    // The file is pending from its CREATE (1); with PLAIN after 1 it is synced.
+    for (plain_after, synced) in [(u64::MAX, true), (2, true), (1, true), (0, false)] {
         let t = TempDir::new();
         let data = TempDir::new();
         let (log, _) =
@@ -1410,6 +1411,9 @@ fn results_after_plain_are_not_synced() {
         a.data(9, 0, b"hi");
         assert_eq!(fs::read(t.path().join("out")).unwrap(), b"hi");
         assert_eq!(a.synced(), synced, "plain after {plain_after}");
+        // Nor are their temporary files recorded.
+        let noted = fs::metadata(data.path().join("pending")).unwrap().len() > 0;
+        assert_eq!(noted, synced, "plain after {plain_after}");
         assert!(a.finish().is_empty());
     }
 }

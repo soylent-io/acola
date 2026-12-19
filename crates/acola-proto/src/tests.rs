@@ -215,6 +215,7 @@ fn run_carries_the_umask_when_set() {
             same_path: None,
             same_path_explicit: None,
             host_overlay: None,
+            overlay_explicit: None,
             outputs: None,
             pull_files: None,
             overlay: None,
@@ -246,6 +247,7 @@ fn run_carries_the_client_path_and_an_older_agent_skips_it() {
         same_path: Some(b"/Users/a/proj"),
         same_path_explicit: Some(true),
         host_overlay: Some(true),
+        overlay_explicit: Some(true),
         overlay: None,
         outputs: None,
         output_globs: None,
@@ -270,6 +272,7 @@ fn run_carries_the_pull_rules() {
         same_path: None,
         same_path_explicit: None,
         host_overlay: None,
+        overlay_explicit: None,
         overlay: None,
         outputs: Some(vec![b"target", b"bin"]),
         output_globs: None,
@@ -305,6 +308,7 @@ fn run_carries_the_overlay_fields_after_protocol_1s_body() {
             same_path: None,
             same_path_explicit: None,
             host_overlay: None,
+            overlay_explicit: None,
         })
     };
     let body = |m: &LocalMsg| {

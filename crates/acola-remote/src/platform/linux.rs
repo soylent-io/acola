@@ -26,6 +26,9 @@ pub const PRIVATE_MOUNTS: bool = true;
 /// The overlay mode does not run on unionfs here (freebsd-overlay G5, G7).
 pub const UNIONFS: bool = false;
 
+/// Linux runs the overlay mode unless `.acola` turns it off (overlay-mode V1).
+pub const OVERLAY_BY_DEFAULT: bool = true;
+
 /// Whether the kernel keeps output directories on the host's disk (fuse-outputs O1): bind mounts in
 /// the namespace.
 pub const KERNEL_OUTPUTS: bool = true;

@@ -494,11 +494,12 @@ impl Applier {
         let owner = self.owners.get(&content).copied();
         if !self.uploads.contains_key(&content) {
             // In the target directory, or the root while the CLOSE_WRITE has not arrived.
-            let dir = owner
-                .and_then(|o| self.pending[&o].names.first())
+            let pending = owner.map(|o| &self.pending[&o]);
+            let dir = pending
+                .and_then(|p| p.names.first())
                 .map_or(self.tree.root(), |n| n.0);
             let up = self
-                .temp(dir, content)
+                .temp(dir, content, pending.map(|p| p.seq))
                 .at(|| "temporary file for an upload".into());
             match up {
                 Ok(up) => {
@@ -713,10 +714,13 @@ impl Applier {
         self.kept_here(parent, name, Some(then))
     }
 
-    /// A temporary file in directory `parent`.
-    fn temp(&self, parent: NodeRef, content: u64) -> io::Result<Upload> {
+    /// A temporary file in directory `parent` for the pending file made by operation `seq`
+    /// (`None`: not known yet). One after PLAIN's is not synced, so it needs no record either.
+    fn temp(&self, parent: NodeRef, content: u64, seq: Option<u64>) -> io::Result<Upload> {
         let dir = self.tree.dir_fd(parent)?;
-        if let Some(d) = &self.durable {
+        if let Some(d) = (self.durable.as_ref())
+            .filter(|d| seq.is_none_or(|s| s <= d.plain_after.load(Ordering::Relaxed)))
+        {
             let mut g = d.log.lock().unwrap_or_else(|e| e.into_inner());
             let (log, noted) = &mut *g;
             if !noted.contains(&parent) {
@@ -1476,7 +1480,7 @@ impl Applier {
         let up = match self.uploads.remove(&c.id) {
             Some(up) => up,
             None => self
-                .temp(parent, c.id)
+                .temp(parent, c.id, Some(p.seq))
                 .at(|| self.tree.display_in(parent, &name))?,
         };
         let (dir, stat) = self

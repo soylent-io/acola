@@ -14,7 +14,8 @@ ones, and a local edit must never stay hidden behind the host's copy.
 
 ## What Changes
 
-- An opt-in mode (`overlay = true` in `.acola`): where the build host's kernel allows an
+- A mode, on by default on Linux build hosts and turned off by `overlay = false` in `.acola`
+  (opt-in with `overlay = true` elsewhere): where the build host's kernel allows an
   unprivileged overlay in the agent's user namespace (`userxattr`, Linux 5.11+), the build sees
   an overlay with acola's FUSE mount, read-only, as its lower layer and the upper layer on the
   host's disk under `~/.acola/work/<tree id>/`. Elsewhere today's FUSE and staging, with a

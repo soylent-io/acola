@@ -37,7 +37,8 @@ A process waiting for data SHALL NOT delay requests or answers for other process
 - **THEN** the lookup completes within the idle round-trip time plus 20 ms
 
 ### Requirement: Local edits during a build
-Changes made to the local tree during a session SHALL become visible on the build host. Content or
+Changes made to the local tree during a session SHALL become visible on the build host, except
+in the overlay mode (change overlay-mode V9), the default on a Linux build host. Content or
 attributes the build host held before the change SHALL NOT be served after it.
 
 #### Scenario: Edit during a build

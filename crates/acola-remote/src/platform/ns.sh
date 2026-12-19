@@ -2,9 +2,10 @@
 #   unshare --user --map-root-user --mount --propagation private --pid --fork --kill-child
 #     --mount-proc sh -c SCRIPT acola-ns AGENT WORK MODE SAME_PATH CWD CMD...
 # Inside: PID 1 and uid 0, mapped to the ssh user outside. Only CMD's private mount namespace
-# sees the tree. fd 3 hands the FUSE descriptor back to the agent, then says which MODE the
-# build got; MODE is `overlay` or `plain` (change overlay-mode V1), also left in
-# `$work/overlay/mounted`. SAME_PATH is the agent's request for the client's path (change
+# sees the tree. fd 3 hands the FUSE descriptor back to the agent, then says which mode the
+# build got, `overlay` or `plain` (change overlay-mode V1), also left in
+# `$work/overlay/mounted`; MODE asks for `overlay`, `auto` (the same, taken by default) or
+# `plain`. SAME_PATH is the agent's request for the client's path (change
 # same-path).
 set -eu
 agent=$1 work=$2 mode=$3 same_path=$4 cwd=$5
@@ -26,13 +27,14 @@ done
 
 prev=$(cat "$work/overlay/mounted" 2>/dev/null) || prev=
 # The overlay over acola's mount, with the upper layer on this host's disk; host outputs stay
-# there. Where the kernel refuses it, the build runs as in plain mode.
+# there. Where the kernel refuses it, the build runs as in plain mode; MODE `auto` (the mode
+# taken by default) says nothing then.
 got=plain
-if [ "$mode" = overlay ]; then
+if [ "$mode" = overlay ] || [ "$mode" = auto ]; then
 	if err=$(mount -t overlay acola-overlay \
 		-o "lowerdir=$src,upperdir=$work/upper,workdir=$work/ovl-work,userxattr" "$src" 2>&1); then
 		got=overlay
-	else
+	elif [ "$mode" = overlay ]; then
 		echo "acola: the overlay mode is off on this host: ${err:-mount failed}" >&2
 	fi
 fi

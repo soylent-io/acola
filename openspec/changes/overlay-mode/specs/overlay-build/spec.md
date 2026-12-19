@@ -1,20 +1,33 @@
 ## ADDED Requirements
 
-### Requirement: Opt-in overlay mode
-With `overlay = true` in the tree's `.acola`, acola SHALL run the build on an overlay whose
-lower layer is acola's file system and whose upper layer is on the build host's disk, where the
-build host allows it without privileges; elsewhere it SHALL run the build as without the
-setting and say so once.
+### Requirement: Overlay mode, by default on Linux
+acola SHALL run the build on an overlay whose lower layer is acola's file system and whose upper
+layer is on the build host's disk, where the build host allows it without privileges: on a Linux
+build host unless the tree's `.acola` sets `overlay = false`, on other build hosts only with
+`overlay = true`. Elsewhere it SHALL run the build as without the mode, and SHALL say so once
+when `.acola` sets `overlay = true`.
 
 #### Scenario: Linux build host that allows it
-- **WHEN** a tree with `overlay = true` builds on a Linux build host that mounts an
-  unprivileged overlay in the agent's user namespace
+- **WHEN** a tree whose `.acola` does not set `overlay` builds on a Linux build host that mounts
+  an unprivileged overlay in the agent's user namespace
 - **THEN** `--stats` shows the mode on, and the build's writes reach no FUSE request
 
+#### Scenario: Turned off
+- **WHEN** the same tree's `.acola` sets `overlay = false`
+- **THEN** the build runs with staging, and `--stats` has no `overlay:` line
+
 #### Scenario: Build host that does not
-- **WHEN** the same tree builds on a host where the overlay cannot be mounted
+- **WHEN** a tree with `overlay = true` builds on a host where the overlay cannot be mounted
 - **THEN** the build runs with staging, gives the same results, and stderr has one line saying
   why the mode is off
+
+#### Scenario: Taken by default where the host does not allow it
+- **WHEN** a tree whose `.acola` does not set `overlay` builds on such a host, or on a FreeBSD or
+  macOS build host
+- **THEN** the build runs with staging, stderr says nothing of a refusal (the notice that `outputs` file
+  globs apply only in the mode remains), and the agent sends
+  PLAIN once the host has refused the mode (before the build starts on a FreeBSD or macOS host,
+  or on a Linux host that refused it before), so the client syncs none of the results after it
 
 ### Requirement: Host outputs by pattern
 `outputs` in `.acola` SHALL list directories and file globs whose files stay on the build
@@ -91,13 +104,14 @@ written in that session may be torn.
   host outputs
 
 ### Requirement: Client power loss
-In the overlay mode the client SHALL make each result durable before confirming it, so a file
+The client SHALL make each result of the overlay mode durable before confirming it, the
+copy-back of an interrupted session at a plain build's start included, so a file
 in the local tree is the build's whole file or the file it had before, and SHALL remove its own
 leftover temporary files at the next session's start.
 
 #### Scenario: Power cut while applying
-- **WHEN** the client loses power while results are being applied, and builds again after the
-  reboot
+- **WHEN** the client loses power while results of the overlay mode are being applied, and
+  builds again after the reboot
 - **THEN** no temporary file of acola is left in the tree, every result is whole or absent,
   and the second build reconciles the rest
 
@@ -125,8 +139,8 @@ that mode's recovery before the new mode mounts.
 #### Scenario: Switch after an interrupt
 - **WHEN** a build in the overlay mode is interrupted during copy-back and the next build runs
   in plain mode
-- **THEN** the pending results are reconciled before the plain build starts, and it sees them
-  in the local tree
+- **THEN** the pending results are reconciled before the plain build starts, durably as in
+  the mode, and it sees them in the local tree
 
 #### Scenario: Switch after a host power loss
 - **WHEN** the build host loses power during a build in one mode and the next build runs in the

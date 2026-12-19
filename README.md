@@ -124,8 +124,9 @@ acola costs little more than a local disk.
   lookups of missing names itself.
 - ✅ **Parallel requests** (D9): a parallel build's requests are in flight together.
 - ✅ **Results in the background** (D13): writes complete on the host's disk, are sent back
-  while the build runs and applied as they arrive, each new or replaced file whole or absent (a
-  file with other hard links is rewritten in place). See [exit status](docs/usage.md#use) for
+  while the build runs (outside the overlay mode, the default on Linux build hosts, where they
+  come back at the build's end) and applied as they arrive, each new or replaced file whole or
+  absent (a file with other hard links is rewritten in place). See [exit status](docs/usage.md#use) for
   what acola returns.
 - ⏳ **Requests stay in the kernel** (D10, D28): long kernel cache timeouts for entries,
   attributes and negative lookups (done), invalidated on local change (M2), so a known file's
@@ -136,7 +137,8 @@ acola costs little more than a local disk.
 - 🗓️ **Kept outputs** (D25, M2): an incremental build reads last build's outputs from the host,
   not back over the link.
 - 🗓️ **Scale-out and kernel paths** (M6): more lanes and threads where measurements show a
-  gain; overlayfs, `LD_PRELOAD` and QUIC are measured before they are ruled out.
+  gain; `LD_PRELOAD` and QUIC are measured before they are ruled out. overlayfs was measured
+  and is the default write path on Linux build hosts (overlay mode).
 
 ⏳ **Native protocol** ([native-protocol](openspec/changes/native-protocol/proposal.md), M1–M6): a
 build over a WAN link waits on the network as little as possible.

@@ -96,7 +96,9 @@ pub struct Outputs {
     /// `.acola` loaded: what it keeps on the host is known. Otherwise RUN names no outputs and
     /// the agent leaves the host state alone, as for a client before the mode.
     pub known: bool,
+    /// The overlay mode is asked for, and whether `.acola` set it (overlay-mode V1).
     pub overlay: bool,
+    pub overlay_explicit: bool,
     /// In-tree output directories, resolved, relative to the tree root.
     pub dirs: Vec<PathBuf>,
     /// File globs with `**`.
@@ -658,6 +660,7 @@ fn run_with(
         host_overlay: p.host_overlay.then_some(true),
         // Sent whenever `.acola` loaded: it tells the agent this client sends its outputs.
         overlay: p.outputs.known.then_some(p.outputs.overlay),
+        overlay_explicit: p.outputs.overlay_explicit.then_some(true),
         outputs: (!p.outputs.dirs.is_empty()).then(|| {
             p.outputs
                 .dirs
@@ -798,7 +801,11 @@ fn run_with(
         if let Some(a) = &mut applier {
             let _ = a.report().send(&out);
         }
-        if confirms(durable, &failures) {
+        if confirms(
+            durable,
+            shared.plain_after.load(Ordering::Relaxed),
+            &failures,
+        ) {
             out.send(&LocalMsg::Bye(Bye {}));
         }
     }
@@ -927,6 +934,11 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
     match msg {
         RemoteMsg::Hello(hello) => {
             let agreed = acola_proto::hello::settle::<LocalMsg>(&hello.head, hello.decodes)?;
+            // An agent without the mode runs every build plain and never says so: no result
+            // needs a sync (journal operations start at 1).
+            if !agreed.has(acola_proto::hello::caps::OVERLAY) {
+                s.plain_after.store(0, Ordering::Relaxed);
+            }
             // A socket path that is not UTF-8 could not be named to ssh: no extra lanes.
             if let (true, Some(Ok(socket)), Some(token)) = (
                 agreed.has(acola_proto::hello::caps::LANES),
@@ -961,9 +973,10 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
 
 /// Whether BYE goes: it confirms that every result is on disk here (overlay-mode V5). After a
 /// result that could not be applied the agent keeps them for the next session's reconcile; a
-/// file changed here and kept is decided, so it does not hold them back.
-fn confirms(durable: bool, failures: &[Failure]) -> bool {
-    !durable || failures.iter().all(|f| f.kept)
+/// file changed here and kept is decided, so it does not hold them back, nor does one after
+/// `plain_after` (PLAIN): the build ran without the overlay, and its results are not kept.
+fn confirms(durable: bool, plain_after: u64, failures: &[Failure]) -> bool {
+    !durable || failures.iter().all(|f| f.kept || f.seq > plain_after)
 }
 
 #[cfg(test)]
@@ -1370,6 +1383,12 @@ mod tests {
                 same_path: Some("/Users/u/proj".into()),
                 same_path_explicit: true,
                 host_overlay: true,
+                outputs: Outputs {
+                    known: true,
+                    overlay: true,
+                    overlay_explicit: true,
+                    ..Default::default()
+                },
                 ..params(t.path(), false)
             },
             Box::new(stdout.clone()),
@@ -1394,6 +1413,7 @@ mod tests {
             (r.same_path, r.same_path_explicit, r.host_overlay),
             (Some(&b"/Users/u/proj"[..]), Some(true), Some(true))
         );
+        assert_eq!((r.overlay, r.overlay_explicit), (Some(true), Some(true)));
 
         // A read of sub/f, output, and a new file sub/new.
         let f = dirs[1].1[0];
@@ -2240,10 +2260,14 @@ mod tests {
             detail: "x".into(),
             kept,
         };
-        assert!(confirms(false, &[f(false)]));
-        assert!(confirms(true, &[]));
-        assert!(confirms(true, &[f(true)]));
-        assert!(!confirms(true, &[f(true), f(false)]));
+        let all = u64::MAX;
+        assert!(confirms(false, all, &[f(false)]));
+        assert!(confirms(true, all, &[]));
+        assert!(confirms(true, all, &[f(true)]));
+        assert!(!confirms(true, all, &[f(true), f(false)]));
+        // After PLAIN only the start's results need the confirmation.
+        assert!(confirms(true, 0, &[f(false)]));
+        assert!(!confirms(true, 1, &[f(false)]));
     }
 
     #[test]

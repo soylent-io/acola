@@ -90,9 +90,10 @@ A FreeBSD build host (amd64, FreeBSD 15 or later) needs instead, set once by its
 - For the overlay mode: `unionfs` loaded (`unionfs_load="YES"`), the home directory on UFS, and
   a `unionfs` with the fix for a panic on `rmdir` (no FreeBSD release has it yet): on a stock
   kernel a build that removes an empty directory can crash the host. `overlay = true` in the
-  host's entry of `~/.config/acola/config.toml` says the host has it; without it, or
-  elsewhere, the mode is off, with the reason. A `unionfs` with the rename fix as well moves a
-  renamed directory with its entries (see Overlay mode).
+  host's entry of `~/.config/acola/config.toml` says the host has it, and `overlay = true` in
+  `.acola` asks for the mode (it is not the default on FreeBSD). Unless both are set the mode
+  is off; with `overlay = true` in `.acola` alone the build says why. A `unionfs` with the
+  rename fix as well moves a renamed directory with its entries (see Overlay mode).
 - What FreeBSD hosts lack: the tree's mounts are visible to your user's other processes during a
   build; builds of one tree on one host run one at a time; the client's path is off (the build
   runs at `~/.acola/work/<tree id>/src`, with the reason in `--stats`, and on stderr when the
@@ -161,7 +162,8 @@ acola [--stats] [--trace-out FILE] [-R] [--keep-setid] [--ssh CMD | --connect CM
   it is off. When the path changes between runs (the setting changed, or the tree moved here),
   stderr names both paths: tools that cache absolute paths in output directories may rebuild or
   fail, and `acola --forget HOST` drops the tree's state on the host.
-- Files the build writes are kept on the host's disk and sent 100 ms after their last close; a
+- Outside the overlay mode (the default on a Linux build host, see Overlay mode), files the
+  build writes are kept on the host's disk and sent 100 ms after their last close; a
   file removed or replaced before then is never sent, and an output of 1 MiB or more that is
   unchanged locally is not sent again. acola exits after the last of them, unless a result
   cannot be applied (70) or the connection is lost (255).
@@ -257,25 +259,28 @@ pull_files = [
 
 ### Overlay mode
 
-On a Linux, FreeBSD or macOS build host, `overlay = true` in `.acola` runs the build on an overlay
-over the tree instead (off by default). The build's writes stay on the host until it ends, then come back.
-Host outputs can be file globs as well as directories:
+On a Linux build host the build runs on an overlay over the tree by default; on a FreeBSD or
+macOS build host, `overlay = true` in `.acola` asks for it. `overlay = false` in `.acola` turns
+it off. The build's writes stay on the host until it ends, then come back. Host outputs can be
+file globs as well as directories:
 
 ```toml
-overlay = true
 outputs = ["target", "**/*.o"]
 ```
 
 File globs apply only in this mode; without it their files come back. `overlay = false` in a
 host's entry of `~/.config/acola/config.toml` turns the mode off for that host; on FreeBSD it is
-off unless the entry has `overlay = true` (below). Where the host refuses the
-overlay, the build runs without it and says why. On Linux and macOS a directory of the tree that
-the build renames fails with `EXDEV`, and `mv` copies it instead; so it does on FreeBSD with the
-`unionfs` rename fix. (On macOS the agent's
-file system is the overlay, and its results come back only at the build's end.) Without that
+off unless the entry has `overlay = true` (above). Where the host refuses the overlay, the build
+runs without it, and says why when `.acola` asked for it. A Linux host whose kernel refused the
+mode is not asked again by default for a day, or until its kernel changes; one build with
+`overlay = true` asks at once. On Linux and macOS a directory of the tree that the build renames
+fails with `EXDEV`, and `mv` copies it instead; so it does on FreeBSD with the `unionfs` rename
+fix. (On macOS the agent's file system is the overlay, and its results come back only at the
+build's end.) Without that
 fix the rename succeeds, but the build sees the directory empty under its new name; the local
 directory stays, with a line on stderr, unless the build listed it first: then it is removed
-here, as after `rm -r`.
+here, as after `rm -r`. A build that cannot live with this, or that needs results before it
+ends, takes `overlay = false`. Builds of one tree in the mode run one at a time on a host.
 
 The results of a build that was interrupted (Ctrl-C, a lost connection) are copied back at the
 next build's start. A file you changed meanwhile stays; the build's version goes beside it as
@@ -344,7 +349,7 @@ one per hint (`0 H SAVED_S BYTES FILES WAITS FILES_READ PATTERN`).
 
 ## Performance hints
 
-acola suggests `push_files` patterns; `pull_files` you choose yourself.
+acola suggests `push_files` patterns; `pull_files` and `outputs` you choose yourself.
 
 - `push_files`: run the build once with `--stats` over the link you build on. Its last line,
   `push_files hints`, names up to three patterns for `.acola` with the seconds each would save
@@ -357,6 +362,11 @@ acola suggests `push_files` patterns; `pull_files` you choose yourself.
 - `pull_files`: no suggestions. The build host does not know which outputs you use on this
   machine. Start from the ecosystem table in Output directories; `--stats` reports what the
   pull sent (with its MB), found unchanged, removed, left (changed locally) and failed.
+- Overlay mode: on by default on a Linux build host (Overlay mode); `--stats` has an
+  `overlay: on` line when the build ran in it. For an in-tree build, file globs in `outputs`
+  (`**/*.o`) keep objects on the host, which output directories cannot: on a Linux kernel build
+  that sent 59 % fewer bytes back. `overlay = false` when results must arrive before the build
+  ends, or the build renames directories of the tree.
 
 ## Limits
 

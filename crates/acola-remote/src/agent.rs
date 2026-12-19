@@ -82,8 +82,9 @@ struct RunCmd {
     same_path_explicit: bool,
     /// What comes back from the output directories after the build (change pull-files).
     pull: Option<PullRules>,
-    /// `.acola` asks for the overlay mode (overlay-mode V1).
+    /// The client asks for the overlay mode, and whether `.acola` set it (overlay-mode V1).
     overlay: bool,
+    overlay_explicit: bool,
     /// The host's entry in the client's `config.toml` has `overlay = true` (freebsd-overlay G7).
     host_overlay: bool,
     /// The client sends its outputs (it sent `overlay`): the host state is kept (V12).
@@ -361,6 +362,7 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
                 pull,
                 overlay: r.overlay == Some(true),
                 host_overlay: r.host_overlay == Some(true),
+                overlay_explicit: r.overlay_explicit == Some(true),
                 host_state: r.overlay.is_some(),
                 outputs: r.outputs.iter().flatten().map(|d| d.to_vec()).collect(),
                 output_globs: r
@@ -426,7 +428,13 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         say(h, &format!("acola: outputs: {e}"));
         Keep::none()
     });
-    let want_overlay = run.overlay && !opts.read_only;
+    let by_default = platform::OVERLAY_BY_DEFAULT && !refused_before(&opts.home);
+    let want_overlay = wants_overlay(
+        run.overlay,
+        run.overlay_explicit,
+        opts.read_only,
+        by_default,
+    );
     // One build of the tree in the mode at a time; plain ones share it after their start (V8).
     let (tree_lock, settle) = overlay::lock_tree(&paths, want_overlay, || {
         say(
@@ -503,6 +511,13 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     if let Some(line) = refusal {
         say(h, line);
     }
+    // Plain from the start: only the start's results, an overlay session's copy-back, need a
+    // sync (V1, V5).
+    if !want_overlay && s.client_plain.load(Ordering::Relaxed) {
+        h.send(Job::message(&RemoteMsg::Plain(Plain {
+            after: plain_after,
+        })));
+    }
     let launch = Launch {
         agent: opts.agent.clone(),
         work: work.clone(),
@@ -512,6 +527,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         umask: run.umask,
         // Refused here, the build runs plain, as when the script refuses the mode.
         overlay: want_overlay && refusal.is_none(),
+        quiet: !run.overlay_explicit,
         same_path: samepath::Request::new(run.same_path, run.same_path_explicit),
     };
     let mut build = platform::launch(&launch)?;
@@ -566,6 +582,9 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let mode_thread = {
         let mode = build.mode;
         let got = got.clone();
+        // Only the kernel's own answer, where the mode is taken by default.
+        let marker =
+            (platform::OVERLAY_BY_DEFAULT && launch.overlay).then(|| refusal_marker(&opts.home));
         let refused = match want_overlay {
             true => Some((
                 tree_lock.try_clone()?,
@@ -582,6 +601,13 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
                     return;
                 };
                 let _ = got.set(mounted);
+                // The kernel's answer, for the next builds that take the mode by default.
+                if let Some(marker) = &marker {
+                    let _ = match mounted {
+                        false => std::fs::write(marker, kernel_release()),
+                        true => std::fs::remove_file(marker),
+                    };
+                }
                 if let Some((lock, paths, h, send)) = refused.filter(|_| !mounted) {
                     if platform::PRIVATE_MOUNTS {
                         let _ = overlay::share_tree(&paths, &lock);
@@ -798,8 +824,10 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     list.push(("fuse_no_open", fs.no_open() as u64));
     list.extend(pulled.iter().flat_map(|c| c.list()));
     list.extend(overlay::stats(mounted, &started, back.as_ref()));
-    // Asked for, but the host refused the mount; ns.sh said why on stderr.
-    list.push(("overlay_refused", (want_overlay && !mounted) as u64));
+    // Asked for in `.acola`, but the host refused the mount; ns.sh said why on stderr. A refusal
+    // of the mode taken by default says nothing, here too.
+    let refused = want_overlay && run.overlay_explicit && !mounted;
+    list.push(("overlay_refused", refused as u64));
     // One entry per FUSE option the kernel did not grant; an older client ignores them.
     let skipped: Vec<String> = fuse_skipped
         .lock()
@@ -843,7 +871,49 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     Ok(())
 }
 
-/// A line on the user's stderr, before the build's output.
+/// Whether the build asks the host for the overlay mode: by default only where the host runs it
+/// by default (overlay-mode V1), never read-only.
+fn wants_overlay(asked: bool, explicit: bool, read_only: bool, by_default: bool) -> bool {
+    asked && !read_only && (explicit || by_default)
+}
+
+/// The host's kernel release where it refused the mode: builds that take the mode by default
+/// skip it there until the kernel changes, and do not wait for each other's lock (V1, V8).
+fn refusal_marker(home: &Path) -> PathBuf {
+    home.join(".acola/overlay-refused")
+}
+
+fn refused_before(home: &Path) -> bool {
+    let path = refusal_marker(home);
+    let age = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok());
+    let (Some(age), Ok(marker)) = (age, std::fs::read_to_string(&path)) else {
+        return false;
+    };
+    refused_on(&marker, &kernel_release(), age)
+}
+
+/// How long a refusal holds: a module loaded later is tried again a day on.
+const REFUSAL_HOLDS: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The marker names this kernel and is younger than a day.
+fn refused_on(marker: &str, release: &str, age: Duration) -> bool {
+    !release.is_empty() && marker.trim() == release && age < REFUSAL_HOLDS
+}
+
+fn kernel_release() -> String {
+    // SAFETY: utsname is plain data, which uname fills with NUL-terminated strings.
+    let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+    if unsafe { libc::uname(&mut u) } != 0 {
+        return String::new();
+    }
+    // SAFETY: as above.
+    let release = unsafe { std::ffi::CStr::from_ptr(u.release.as_ptr()) };
+    release.to_string_lossy().into_owned()
+}
+
 /// The line refusing the overlay mode where unionfs can panic on `rmdir` and the host's entry
 /// in the client's `config.toml` does not turn the mode on (freebsd-overlay G7).
 fn unionfs_refusal(want: bool, host_on: bool, unionfs: bool) -> Option<&'static str> {
@@ -854,6 +924,7 @@ fn unionfs_refusal(want: bool, host_on: bool, unionfs: bool) -> Option<&'static 
     )
 }
 
+/// A line on the user's stderr, before the build's output.
 fn say(h: &Handle, line: &str) {
     send_io(h, Stream::Stderr, format!("{line}\n").as_bytes());
 }
@@ -1123,6 +1194,26 @@ mod tests {
         assert_eq!(unionfs_refusal(true, true, true), None);
         assert_eq!(unionfs_refusal(true, false, false), None);
         assert_eq!(unionfs_refusal(false, false, true), None);
+    }
+
+    #[test]
+    fn the_overlay_by_default_only_where_the_host_runs_it_so() {
+        // (asked, explicit, read_only, by_default)
+        assert!(wants_overlay(true, false, false, true));
+        assert!(wants_overlay(true, true, false, false));
+        assert!(!wants_overlay(true, false, false, false));
+        assert!(!wants_overlay(false, false, false, true));
+        assert!(!wants_overlay(true, true, true, true));
+    }
+
+    #[test]
+    fn a_refusal_holds_for_the_kernel_that_gave_it() {
+        let hour = Duration::from_secs(3600);
+        assert!(refused_on("6.8.0\n", "6.8.0", hour));
+        assert!(!refused_on("6.8.0\n", "6.9.1", hour));
+        assert!(!refused_on("", "", hour));
+        assert!(!refused_on("6.8.0\n", "6.8.0", REFUSAL_HOLDS));
+        assert!(!kernel_release().is_empty());
     }
 
     #[test]

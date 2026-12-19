@@ -287,7 +287,7 @@ overlay_checks() {
 	run overlay-c "$host" "$mk" >"$tmp/overlay2.log" 2>&1
 	check "overlay: incremental rebuild" grep -q "is up to date" "$tmp/overlay2.log"
 	# unionfs's whiteouts in obj/t would keep a plain build from removing it.
-	printf '%s\n' 'outputs = ["obj"]' >"$o/.acola"
+	printf '%s\n' 'overlay = false' 'outputs = ["obj"]' >"$o/.acola"
 	run overlay-c "$host" rmdir obj/t 2>"$tmp/overlay3.log"
 	check "overlay: a plain build removes a directory the mode emptied" test "$?" -eq 0
 }

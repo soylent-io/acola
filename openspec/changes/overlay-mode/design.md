@@ -56,8 +56,20 @@
 ### V1. Turning the mode on, and the mount stack
 
 - `overlay = true` in `.acola` turns the mode on; it is a project setting, read by the agent
-  through the mount as `output_dirs` is today. Off by default; task 6.2 decides whether
-  presets turn it on.
+  through the mount as `output_dirs` is today. (Superseded 2026-12-19, task 6.2: on a Linux
+  build host the mode is on unless `.acola` sets `overlay = false`; on FreeBSD and macOS build
+  hosts it stays opt-in. The client asks for it unless `.acola` turns it off and says whether
+  `.acola` set it (RUN `overlay_explicit`); the agent takes a request by default only where its
+  platform runs the mode by default. A host that refuses a mode taken by default says nothing,
+  and the agent sends PLAIN so the client syncs none of the build's results. D23's measurement found the mode no
+  slower and, on an in-tree build, sending 59 % fewer bytes back. Accepted with the default, for
+  trees D23 did not measure: results come back at the build's end, a renamed directory of the
+  tree fails with `EXDEV`, and builds of one tree in the mode take turns (V8); `overlay = false`
+  is the remedy. A kernel that refused the mode is recorded in
+  `~/.acola/overlay-refused` with its release, so later default builds skip the attempt and its
+  exclusive lock for a day, or until the kernel changes; a mount that works removes it. The
+  client syncs results only from an agent that offers the `OVERLAY` capability: an older agent
+  runs every build plain and sends no PLAIN.)
 - In the build's namespace the agent mounts acola's FUSE file system read-only at
   `~/.acola/work/<tree id>/lower` and the overlay at the mount path `src` (D24), with
   `lowerdir=lower`, `upperdir=upper`, `workdir=ovl-work` (both under the tree's directory) and
@@ -169,7 +181,8 @@ Each pending entry is in one phase, recorded in the journal:
 - Before it creates a temporary file, the client records its path in
   `<data directory>/pending-<tree id>` (fsynced); at the start of every session of the tree it
   removes the temporary files listed there, then clears the list. This closes D13's open point
-  of temporary files left by a killed acola, for this mode.
+  of temporary files left by a killed acola for the mode, and for a plain build's copy-back at
+  its start (results up to PLAIN); a plain build's own results are not recorded.
 - Every step is repeatable: sending an applied file again meets "client equals upper" (V6);
   removing a removed entry finds nothing.
 
@@ -360,11 +373,12 @@ Where the first implementation differs from V1–V12; the decisions above stand 
   mode (the smoke suite's "target/ stays remote" holds either way).
 - The agent asks for the mode before it knows whether the kernel grants it; the namespace
   script says which mode it mounted on the socket that handed over the FUSE descriptor.
-  Invalidations go out until then, and after that only in plain mode. The client decides
-  durability from `.acola` before the session starts; a build refused the mode shares the
-  tree's lock from then on, and the agent sends the optional PLAIN with the last journal
-  operation of the start: later results need no sync (the reconciled ones before it still
-  do).
+  Invalidations go out until then, and after that only in plain mode. The client applies
+  durably in every session; a build refused the mode shares the tree's lock from then on, and
+  the agent sends the optional PLAIN with the last journal operation of the start: later
+  results need no sync (the reconciled ones before it still do). An agent sends PLAIN for
+  every plain build, `overlay = false` included, so a copy-back at its start is synced too
+  (2026-12-19, after a review found it applied without syncs).
 - A plain session joins running plain sessions without waiting, unless a session waits for the
   tree's lock exclusively: every such waiter holds `overlay/turn` meanwhile, and plain sessions
   pass through `turn` shared first, so they queue behind it. A session turns its exclusive

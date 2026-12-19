@@ -271,8 +271,9 @@ protocol! {
             /// Log the build's waits on the link and send them in EXIT (push hints); absent:
             /// none.
             2 => log_waits: bool,
-            /// `.acola` asks for the overlay mode (overlay-mode V1). Absent: a client before the
-            /// mode, which sends no outputs either.
+            /// The client asks for the overlay mode: neither `.acola` nor the host's entry in
+            /// `config.toml` sets `overlay = false`, and the session is not read-only
+            /// (overlay-mode V1). Absent: a client before the mode, which sends no outputs either.
             3 => overlay: bool,
             /// In-tree output directories of `.acola`, resolved, relative to the tree root
             /// (overlay-mode V2); absent: none.
@@ -291,6 +292,9 @@ protocol! {
             /// where the agent needs the host's word for it (change freebsd-overlay G7); absent:
             /// not given.
             10 => host_overlay: bool,
+            /// `overlay = true` set in `.acola`, not taken by default (overlay-mode V1); absent:
+            /// not set.
+            11 => overlay_explicit: bool,
         }
         Signal {
             signal: SigNum,
@@ -498,7 +502,7 @@ protocol! {
             offset: u64,
             bytes: &'a [u8],
         }
-        /// The build runs without the overlay it asked for (overlay-mode V1, V5): results after
+        /// The build runs without the overlay (overlay-mode V1, V5): results after
         /// journal operation `after` need not be synced before they are confirmed.
         Plain {
             after: u64,

@@ -92,6 +92,7 @@ This build: protocol 1, accepting peers from 1.
 | `0x4` | LANES | bulk lanes (D4) |
 | `0x8` | METADATA_CACHE | remote metadata cache (D11) |
 | `0x10` | KEPT_OUTPUTS | kept outputs (D25) |
+| `0x20` | OVERLAY | the overlay mode, and PLAIN when the build runs without it (overlay-mode V1, V5) |
 
 | CPU bit | Name | Meaning |
 |---|---|---|
@@ -240,13 +241,14 @@ Tagged fields:
 |---|---|---|---|
 | 1 | `umask` | u32 | The client's umask, which the build runs under; absent: the agent's own. |
 | 2 | `log_waits` | bool | Log the build's waits on the link and send them in EXIT (push hints); absent: none. |
-| 3 | `overlay` | bool | `.acola` asks for the overlay mode (overlay-mode V1). Absent: a client before the mode, which sends no outputs either. |
+| 3 | `overlay` | bool | The client asks for the overlay mode: neither `.acola` nor the host's entry in `config.toml` sets `overlay = false`, and the session is not read-only (overlay-mode V1). Absent: a client before the mode, which sends no outputs either. |
 | 4 | `outputs` | list of bytes | In-tree output directories of `.acola`, resolved, relative to the tree root (overlay-mode V2); absent: none. |
 | 5 | `output_globs` | list of bytes | File globs of `.acola`'s `outputs` (overlay-mode V2); absent: none. |
 | 6 | `pull_files` | list of [`PullFile`](#pullfile) | `.acola`'s `pull_files`, in order (change pull-files): files of `outputs` that come back after the build; absent: none. |
 | 8 | `same_path` | bytes | The client's canonical tree root path, for the build to see the tree at (change same-path); absent: the host path. |
 | 9 | `same_path_explicit` | bool | `same_path` was set in `.acola` or `config.toml`, not taken by default. |
 | 10 | `host_overlay` | bool | `overlay = true` in the host's entry of `config.toml`: the overlay mode may run where the agent needs the host's word for it (change freebsd-overlay G7); absent: not given. |
+| 11 | `overlay_explicit` | bool | `overlay = true` set in `.acola`, not taken by default (overlay-mode V1); absent: not set. |
 
 ### 0x09 SIGNAL
 
@@ -497,7 +499,7 @@ Tagged fields:
 
 ### 0x09 PLAIN
 
-The build runs without the overlay it asked for (overlay-mode V1, V5): results after journal operation `after` need not be synced before they are confirmed.
+The build runs without the overlay (overlay-mode V1, V5): results after journal operation `after` need not be synced before they are confirmed.
 
 Class U0, body `Plain`.
 

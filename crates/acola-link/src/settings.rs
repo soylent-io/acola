@@ -62,8 +62,9 @@ pub struct HostSettings {
     /// The build sees the tree at the client's path (change same-path); `.acola` wins; absent:
     /// on.
     pub same_path: Option<bool>,
-    /// `false` turns the overlay mode off on the host; `true` turns it on on a FreeBSD host, whose
-    /// unionfs then has the `rmdir` fix (change freebsd-overlay G7); absent: on, off on FreeBSD.
+    /// `false` turns the overlay mode off on the host. `true`: on a FreeBSD host whose unionfs has
+    /// the `rmdir` fix, the mode may run when `.acola` sets `overlay = true` (change
+    /// freebsd-overlay G7). Absent: as `.acola` and the host's default decide.
     pub overlay: Option<bool>,
 }
 

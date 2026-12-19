@@ -40,6 +40,8 @@ pub struct Launch {
     pub umask: Option<u32>,
     /// Mount an overlay over the tree where the host allows it (change overlay-mode V1).
     pub overlay: bool,
+    /// The mode was taken by default: a host that refuses it says nothing.
+    pub quiet: bool,
     /// The same-path request, an argument of the namespace script.
     pub same_path: crate::samepath::Request,
 }
@@ -157,12 +159,21 @@ unsafe fn as_fd3(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// The script's MODE: `auto` asks for the overlay without a line where the host refuses it.
+fn mode_arg(overlay: bool, quiet: bool) -> &'static str {
+    match (overlay, quiet) {
+        (true, false) => "overlay",
+        (true, true) => "auto",
+        (false, _) => "plain",
+    }
+}
+
 /// The script's arguments after its name, the build's environment and pipes, a process group of
 /// its own and the client's umask.
 fn script_args(cmd: &mut Command, l: &Launch) {
     cmd.arg(&l.agent)
         .arg(&l.work)
-        .arg(if l.overlay { "overlay" } else { "plain" })
+        .arg(mode_arg(l.overlay, l.quiet))
         .arg(OsStr::from_bytes(&l.same_path.encode()))
         .arg(&l.cwd)
         .args(&l.argv)
@@ -395,6 +406,16 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_mode_taken_by_default_asks_quietly() {
+        assert_eq!(mode_arg(true, false), "overlay");
+        assert_eq!(mode_arg(true, true), "auto");
+        assert_eq!(
+            (mode_arg(false, false), mode_arg(false, true)),
+            ("plain", "plain")
+        );
+    }
 
     /// A command that prints `$X` and its argument, and a home for it.
     fn setup() -> (tempfile::TempDir, PathBuf, Vec<OsString>) {

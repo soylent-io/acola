@@ -40,8 +40,11 @@ impl TempLog {
         let removed = match file.try_lock() {
             Ok(()) => {
                 let removed = clean(path, root)?;
-                file.set_len(0)?;
-                file.sync_all()?;
+                // Usually empty; a truncate lost to a power cut only lists files gone.
+                if file.metadata()?.len() > 0 {
+                    file.set_len(0)?;
+                    file.sync_all()?;
+                }
                 file.lock_shared()?;
                 removed
             }

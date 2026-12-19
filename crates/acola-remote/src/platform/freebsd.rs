@@ -25,6 +25,9 @@ pub const PRIVATE_MOUNTS: bool = false;
 /// `overlay = true` (G7).
 pub const UNIONFS: bool = true;
 
+/// The overlay mode runs only where `.acola` asks for it (freebsd-overlay G7).
+pub const OVERLAY_BY_DEFAULT: bool = false;
+
 /// Whether the kernel keeps output directories on the host's disk (fuse-outputs O1): nullfs
 /// (freebsd-host H8).
 pub const KERNEL_OUTPUTS: bool = true;

@@ -93,9 +93,11 @@ The build sees your tree as it is on your machine, fetched lazily (D1, D10):
 - **Symlinks** travel with the attributes; hard links are two names with one file id.
 - **Requests answered later.** A request whose data has not arrived waits for it without holding
   up the others (replies are deferred, directory operations run in parallel).
-- **The build's own changes.** Writes go to staging on the host's disk (below) and are read back
-  from there; listings show the session's creates, renames and unlinks over the local listing.
-  Link counts, ctimes, atimes and the 255-byte name limit behave as on a local disk.
+- **The build's own changes.** Outside the overlay mode (the default on Linux build hosts, where
+  writes go to an overlay's upper layer and come back at the build's end), writes go to staging
+  on the host's disk (below) and are read back from there; listings show the session's creates,
+  renames and unlinks over the local listing. Link counts, ctimes, atimes and the 255-byte name
+  limit behave as on a local disk.
 
 FUSE options the kernel offers are used, and a missing one is skipped, never failing the mount
 (D10). Writeback caching, passthrough, FUSE over io_uring and cloned queues are later work (M6).
@@ -179,7 +181,8 @@ output could not be written, 255 when the connection was lost or EXIT carries a 
 
 ## Results: copying back
 
-The build's writes complete on the host's disk and stream back while it runs; acola exits only
+The build's writes complete on the host's disk and stream back while it runs (outside the overlay
+mode, the default on Linux build hosts, where they come back at the build's end); acola exits only
 once your tree has them all, unless a result cannot be applied (70) or the connection is lost
 (255) (D13).
 

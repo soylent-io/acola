@@ -27,7 +27,7 @@ const _: () =
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
 /// The capabilities this release offers. A feature is used only when both sides offer it (D5).
-pub const OFFER: u64 = caps::ZSTD | caps::FAST_CODEC | caps::LANES;
+pub const OFFER: u64 = caps::ZSTD | caps::FAST_CODEC | caps::LANES | caps::OVERLAY;
 
 /// Capability bits in HELLO. A peer ignores bits it does not know.
 pub mod caps {
@@ -36,6 +36,7 @@ pub mod caps {
     pub const LANES: u64 = 1 << 2;
     pub const METADATA_CACHE: u64 = 1 << 3;
     pub const KEPT_OUTPUTS: u64 = 1 << 4;
+    pub const OVERLAY: u64 = 1 << 5;
 }
 
 /// Every capability bit: value, name, meaning.
@@ -53,6 +54,11 @@ pub const CAPABILITIES: &[(u64, &str, &str)] = &[
         "remote metadata cache (D11)",
     ),
     (caps::KEPT_OUTPUTS, "KEPT_OUTPUTS", "kept outputs (D25)"),
+    (
+        caps::OVERLAY,
+        "OVERLAY",
+        "the overlay mode, and PLAIN when the build runs without it (overlay-mode V1, V5)",
+    ),
 ];
 
 /// CPU feature bits in the remote HELLO (D20).

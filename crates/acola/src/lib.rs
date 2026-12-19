@@ -150,9 +150,10 @@ fn agent_same_path(work: &Path, src: &Path, req: &str) -> Result<(), Box<dyn std
 }
 
 /// `.acola`'s overlay setting, output directories and file globs, for RUN (overlay-mode V1,
-/// V2). An invalid `.acola` (no plan) gives none, not known: the agent reports it and leaves the
-/// host state alone. `-R` never asks for the overlay, nor does a host whose entry in `config.toml`
-/// has `overlay = false` (freebsd-overlay G7).
+/// V2). The overlay is asked for unless `.acola` sets `overlay = false`. An invalid `.acola` (no
+/// plan) gives none, not known: the agent reports it and leaves the host state alone. `-R` never
+/// asks for the overlay, nor does a host whose entry in `config.toml` has `overlay = false`
+/// (freebsd-overlay G7).
 fn tree_outputs(
     plan: Option<acola_tools::Plan>,
     config: &acola_tools::Config,
@@ -162,7 +163,8 @@ fn tree_outputs(
     match plan {
         Some(plan) => session::Outputs {
             known: true,
-            overlay: config.overlay == Some(true) && host_overlay != Some(false) && !read_only,
+            overlay: config.overlay != Some(false) && host_overlay != Some(false) && !read_only,
+            overlay_explicit: config.overlay == Some(true),
             dirs: plan.output_dirs,
             globs: plan.output_globs,
         },
@@ -506,8 +508,10 @@ fn run_build(
         0 => Vec::new(),
         _ => outputs.dirs.clone(),
     };
-    // Durable applies in the overlay mode; what a killed or powered-off client left goes first.
-    let temp_log = if outputs.overlay {
+    // Durable applies: results up to PLAIN's are synced, so an overlay session's copy-back is,
+    // whichever mode this build takes (V5, V12). What a killed or powered-off client left goes
+    // first.
+    let temp_log = if !read_only {
         let path = acola_local::templog::path(&data_dir, &entry.id);
         let (log, removed) = acola_local::templog::TempLog::open(&path, &root)?;
         if removed > 0 {
@@ -1530,6 +1534,20 @@ mod tests {
         );
         assert!(breadth_threads(None, &host(None, Some(5))).is_err());
         assert!(breadth_threads(Some(false), &host(None, Some(5))).is_err());
+    }
+
+    #[test]
+    fn the_overlay_is_asked_for_unless_acola_turns_it_off() {
+        let t = tempfile::tempdir().unwrap();
+        let asks = |text: &str| {
+            let config = acola_tools::Config::parse(text).unwrap();
+            let plan = acola_tools::Plan::without_presets(t.path(), &config).ok();
+            let o = tree_outputs(plan, &config, None, false);
+            (o.overlay, o.overlay_explicit)
+        };
+        assert_eq!(asks(""), (true, false));
+        assert_eq!(asks("overlay = true"), (true, true));
+        assert_eq!(asks("overlay = false"), (false, false));
     }
 
     #[test]
