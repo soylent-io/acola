@@ -5,8 +5,8 @@ use super::*;
 use crate::exec::block_on;
 use crate::overlay::{Disk, Kind as UpKind, RealDisk};
 
-/// A held answer of the lower layer.
-type Answer = Box<dyn FnOnce() + Send>;
+/// An answer of the lower layer held back.
+type Pending = Box<dyn FnOnce() + Send>;
 
 /// A lower layer in memory that counts the lookups it gave out.
 #[derive(Default)]
@@ -15,7 +15,7 @@ struct FakeLower {
     refs: Mutex<HashMap<Ino, i64>>,
     dirs: Mutex<HashMap<u64, Arc<Vec<DirItem>>>>,
     /// Lookups waiting for an answer, while held.
-    held: Mutex<Option<Vec<Answer>>>,
+    held: Mutex<Option<Vec<Pending>>>,
 }
 
 struct FakeNode {

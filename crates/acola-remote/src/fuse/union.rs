@@ -37,8 +37,8 @@ impl UnionFuse {
     ) {
         let (fut, t) = (f(self.u.clone()), self.meter.start(op));
         self.exec.spawn(async move {
-            fut.await;
-            drop(t);
+            let _t = t;
+            fut.await
         });
     }
 }

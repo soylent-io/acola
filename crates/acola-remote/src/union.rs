@@ -5,14 +5,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::future::Future;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll, Waker};
+use std::task::{Poll, Waker};
 
 use acola_local::platform::{self as p, Stat, rename_flags};
 use acola_proto::Kind;
@@ -164,9 +162,8 @@ struct Node {
     lower_refs: u64,
     /// The kernel's lookups.
     nlookup: u64,
-    /// Nodes named in this one, and open listings that name this one: either keeps it.
-    children: u64,
-    listed: u64,
+    /// Nodes named in this one, and open listings that name this one: each keeps it.
+    holds: u64,
 }
 
 impl Node {
@@ -213,39 +210,44 @@ impl State {
                 lower: None,
                 lower_refs: 0,
                 nlookup: 0,
-                children: 0,
-                listed: 0,
+                holds: 0,
             },
         );
-        self.nodes.get_mut(&parent).unwrap().children += 1;
+        self.nodes.get_mut(&parent).unwrap().holds += 1;
         ino
     }
 
-    /// Takes `ino` out of its parent; the lower lookups to give back of nodes that went.
-    fn detach(&mut self, ino: Ino) -> Vec<(Ino, u64)> {
-        let Some(n) = self.nodes.get_mut(&ino) else {
-            return Vec::new();
-        };
+    /// The node `name` in `parent`, held by an open listing.
+    fn listed_node(&mut self, parent: Ino, name: &[u8]) -> Ino {
+        let ino = self.node(parent, name);
+        self.nodes.get_mut(&ino).unwrap().holds += 1;
+        ino
+    }
+
+    /// Takes `ino`'s name out of its parent, which it no longer holds; the parent, if any.
+    fn unhook(&mut self, ino: Ino) -> Option<Ino> {
+        let n = self.nodes.get_mut(&ino)?;
         let parent = std::mem::replace(&mut n.parent, GONE);
         if parent == GONE {
-            return Vec::new();
+            return None;
         }
         let key = (parent, n.name.clone());
         if self.names.get(&key) == Some(&ino) {
             self.names.remove(&key);
         }
-        self.nodes.get_mut(&parent).unwrap().children -= 1;
+        self.nodes.get_mut(&parent).unwrap().holds -= 1;
+        Some(parent)
+    }
+
+    /// Detaches what `name` in `parent` named; the lower lookups of nodes that went.
+    fn drop_name(&mut self, parent: Ino, name: &[u8]) -> Vec<(Ino, u64)> {
+        let Some(&ino) = self.names.get(&(parent, name.into())) else {
+            return Vec::new();
+        };
+        self.unhook(ino);
         let mut freed = self.reap(parent);
         freed.extend(self.reap(ino));
         freed
-    }
-
-    /// Detaches what `name` in `parent` named.
-    fn drop_name(&mut self, parent: Ino, name: &[u8]) -> Vec<(Ino, u64)> {
-        match self.names.get(&(parent, name.into())) {
-            Some(&ino) => self.detach(ino),
-            None => Vec::new(),
-        }
     }
 
     /// Removes `ino` once nothing reaches it, then its parent the same way; the lower lookups
@@ -255,20 +257,14 @@ impl State {
         while let Some(n) = self.nodes.get(&ino)
             && ino != ROOT
             && n.nlookup == 0
-            && n.children == 0
-            && n.listed == 0
+            && n.holds == 0
         {
-            let mut n = self.nodes.remove(&ino).unwrap();
-            freed.extend(n.take_lower());
-            if n.parent == GONE {
-                break;
+            let parent = self.unhook(ino);
+            freed.extend(self.nodes.remove(&ino).unwrap().take_lower());
+            match parent {
+                Some(p) => ino = p,
+                None => break,
             }
-            let key = (n.parent, n.name);
-            if self.names.get(&key) == Some(&ino) {
-                self.names.remove(&key);
-            }
-            self.nodes.get_mut(&key.0).unwrap().children -= 1;
-            ino = key.0;
         }
         freed
     }
@@ -320,25 +316,44 @@ fn up_at(dir: &OwnedFd, name: &[u8]) -> Result<Up, Errno> {
     }
 }
 
-/// A new name for one of the union's temporary files.
-fn temp_name() -> Vec<u8> {
-    let mut r = [0u8; 8];
-    crate::staging::random(&mut r);
-    [TEMP, acola_proto::hex(&r).as_bytes()].concat()
+/// A temporary file of the union's in `dir`, removed when dropped unless put in place.
+struct Temp<'a> {
+    dir: &'a OwnedFd,
+    name: Vec<u8>,
+    file: File,
 }
 
-/// Writes the whiteout `name` in `dir` whole or not at all, through a temporary file.
-fn put_whiteout(dir: &OwnedFd, name: &[u8]) -> Result<(), Errno> {
-    let tmp = temp_name();
-    let done = (|| {
-        let f = p::create_excl_at(dir.as_fd(), &tmp, 0o600).map_err(errno)?;
-        xattr::set(f.as_fd(), xattr::WHITEOUT, b"y").map_err(errno)?;
-        p::rename_at(dir.as_fd(), &tmp, dir.as_fd(), name, 0).map_err(errno)
-    })();
-    if done.is_err() {
-        let _ = p::unlink_at(dir.as_fd(), &tmp, false);
+impl<'a> Temp<'a> {
+    fn new(dir: &'a OwnedFd) -> Result<Temp<'a>, Errno> {
+        let mut r = [0u8; 8];
+        crate::staging::random(&mut r);
+        let name = [TEMP, acola_proto::hex(&r).as_bytes()].concat();
+        let file = p::create_excl_at(dir.as_fd(), &name, 0o600).map_err(errno)?;
+        Ok(Temp { dir, name, file })
     }
-    done
+
+    /// Renames the file over `name`, whole.
+    fn put(mut self, name: &[u8]) -> Result<(), Errno> {
+        let d = self.dir.as_fd();
+        p::rename_at(d, &self.name, d, name, 0).map_err(errno)?;
+        self.name.clear();
+        Ok(())
+    }
+}
+
+impl Drop for Temp<'_> {
+    fn drop(&mut self) {
+        if !self.name.is_empty() {
+            let _ = p::unlink_at(self.dir.as_fd(), &self.name, false);
+        }
+    }
+}
+
+/// Puts the whiteout `name` in `dir`, whole or not at all.
+fn put_whiteout(dir: &OwnedFd, name: &[u8]) -> Result<(), Errno> {
+    let t = Temp::new(dir)?;
+    xattr::set(t.file.as_fd(), xattr::WHITEOUT, b"y").map_err(errno)?;
+    t.put(name)
 }
 
 /// The whiteouts in the upper directory `dir`; ENOTEMPTY if it holds anything else.
@@ -385,8 +400,7 @@ impl Union {
                 lower: Some(ROOT),
                 lower_refs: 0,
                 nlookup: 1,
-                children: 0,
-                listed: 0,
+                holds: 0,
             },
         );
         Ok(Union {
@@ -454,12 +468,12 @@ impl Union {
         answer(|d| self.lower.lookup(parent, name, d)).await
     }
 
-    /// A lower directory's entries but `.` and `..`.
-    async fn list(&self, ino: Ino) -> Result<Vec<DirItem>, Errno> {
+    /// A lower directory's entries; `.` and `..` may be among them.
+    async fn list(&self, ino: Ino) -> Result<Arc<Vec<DirItem>>, Errno> {
         let fh = answer(|d| self.lower.opendir(ino, d)).await?;
         let items = self.lower.readdir(fh);
         self.lower.releasedir(fh);
-        Ok(listed(&items.ok_or(libc::EBADF)?).cloned().collect())
+        items.ok_or(libc::EBADF)
     }
 
     async fn lower_read(&self, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
@@ -523,12 +537,11 @@ impl Union {
             Some(d) => up_at(d, name)?,
             None => Up::Missing,
         };
-        let lower = self.lower_of(parent);
         match up {
             Up::Whiteout => Ok(None),
             Up::Missing => {
                 let hidden = dir.as_ref().is_some_and(|d| opaque_at(d, b""));
-                let Some(l) = lower.filter(|_| !hidden) else {
+                let Some(l) = self.lower_of(parent).filter(|_| !hidden) else {
                     return Ok(None);
                 };
                 let Some(a) = self.lower_lookup(l, name).await? else {
@@ -540,15 +553,16 @@ impl Union {
             Up::Entry(st) => {
                 let d = dir.as_ref().unwrap();
                 let merged = st.kind == Kind::Dir && !opaque_at(d, name) && !opaque_at(d, b"");
-                let l = match lower.filter(|_| merged) {
-                    Some(l) => match self.lower_lookup(l, name).await? {
-                        Some(a) if a.kind == Kind::Dir => Some(a.ino),
-                        Some(a) => {
-                            self.lower.forget(a.ino, 1);
-                            None
-                        }
-                        None => None,
-                    },
+                let found = match self.lower_of(parent).filter(|_| merged) {
+                    Some(l) => self.lower_lookup(l, name).await?,
+                    None => None,
+                };
+                let l = match found {
+                    Some(a) if a.kind == Kind::Dir => Some(a.ino),
+                    Some(a) => {
+                        self.lower.forget(a.ino, 1);
+                        None
+                    }
                     None => None,
                 };
                 Ok(Some(attr(self.learned(parent, name, l), &st)))
@@ -631,8 +645,24 @@ impl Union {
     }
 
     /// Waits, without a thread, until no other copy-up holds `ino`, then holds it.
-    fn claim(&self, ino: Ino) -> Claim<'_> {
-        Claim { u: self, ino }
+    async fn claim(&self, ino: Ino) -> CopyClaim<'_> {
+        std::future::poll_fn(|cx| {
+            let mut c = self.copying.lock().unwrap();
+            match c.get_mut(&ino) {
+                Some(waiting) => {
+                    if !waiting.iter().any(|w| w.will_wake(cx.waker())) {
+                        waiting.push(cx.waker().clone());
+                    }
+                    Poll::Pending
+                }
+                None => {
+                    c.insert(ino, Vec::new());
+                    Poll::Ready(())
+                }
+            }
+        })
+        .await;
+        CopyClaim { u: self, ino }
     }
 
     /// Copies the node, and the directories above it, from the lower layer to the upper one
@@ -641,6 +671,8 @@ impl Union {
         if matches!(self.at(ino)?, Where::Upper(..)) {
             return Ok(());
         }
+        // A copy writes whole files: not on the FUSE thread.
+        crate::exec::hop().await;
         let path = self.path(ino)?;
         let mut dir = self.upper.try_clone().map_err(errno)?;
         // The lower directory above; looked up again where the kernel forgot a node's.
@@ -699,30 +731,21 @@ impl Union {
         Ok(())
     }
 
-    /// Copies the lower file `l` whole to `name` in `dir`, with its mode and mtime, through a
-    /// temporary file.
+    /// Copies the lower file `l` whole to `name` in `dir`, with its mode and mtime.
     async fn copy_file(&self, dir: &OwnedFd, name: &[u8], l: Ino, a: &Attr) -> Result<(), Errno> {
-        let tmp = temp_name();
-        let done = async {
-            let f = p::create_excl_at(dir.as_fd(), &tmp, 0o600).map_err(errno)?;
-            let mut at = 0;
-            loop {
-                let b = self.lower_read(l, at, CHUNK).await?;
-                if b.is_empty() {
-                    break;
-                }
-                f.write_all_at(&b, at).map_err(errno)?;
-                at += b.len() as u64;
+        let t = Temp::new(dir)?;
+        let mut at = 0;
+        loop {
+            let b = self.lower_read(l, at, CHUNK).await?;
+            if b.is_empty() {
+                break;
             }
-            p::set_mode_at(dir.as_fd(), &tmp, a.mode & 0o7777).map_err(errno)?;
-            p::set_times_at(dir.as_fd(), &tmp, Some(a.atime), Some(a.mtime)).map_err(errno)?;
-            p::rename_at(dir.as_fd(), &tmp, dir.as_fd(), name, 0).map_err(errno)
+            t.file.write_all_at(&b, at).map_err(errno)?;
+            at += b.len() as u64;
         }
-        .await;
-        if done.is_err() {
-            let _ = p::unlink_at(dir.as_fd(), &tmp, false);
-        }
-        done
+        p::set_mode_at(dir.as_fd(), &t.name, a.mode & 0o7777).map_err(errno)?;
+        p::set_times_at(dir.as_fd(), &t.name, Some(a.atime), Some(a.mtime)).map_err(errno)?;
+        t.put(name)
     }
 
     fn keep(&self, h: Handle) -> u64 {
@@ -930,7 +953,7 @@ impl Union {
                 if let Some(l) = pr.lower.as_ref().filter(|_| !pr.up_opaque) {
                     let hidden: HashSet<&[u8]> = gone.iter().map(|n| &**n).collect();
                     let items = self.list(l.attr.ino).await?;
-                    if items.iter().any(|i| !hidden.contains(&*i.name)) {
+                    if listed(&items).any(|i| !hidden.contains(&*i.name)) {
                         return Err(libc::ENOTEMPTY);
                     }
                 }
@@ -938,7 +961,7 @@ impl Union {
                     p::unlink_at(child.as_fd(), w, false).map_err(errno)?;
                 }
             } else if let Some(l) = &pr.lower
-                && !self.list(l.attr.ino).await?.is_empty()
+                && listed(&self.list(l.attr.ino).await?).next().is_some()
             {
                 return Err(libc::ENOTEMPTY);
             }
@@ -1016,20 +1039,18 @@ impl Union {
         let freed = {
             let mut st = self.lock();
             let mut freed = st.drop_name(to_parent, to_name);
-            let key = (parent, Box::<[u8]>::from(name));
-            if st.names.get(&key) == Some(&ino) {
-                st.names.remove(&key);
-            }
+            let old = st.unhook(ino);
             let to_name: Box<[u8]> = to_name.into();
             st.names.insert((to_parent, to_name.clone()), ino);
-            let n = st.nodes.get_mut(&ino).ok_or(libc::ESTALE)?;
-            let old = std::mem::replace(&mut n.parent, to_parent);
-            n.name = to_name;
-            // Its old path's lower node no longer shows through it.
-            freed.extend(n.take_lower());
-            st.nodes.get_mut(&to_parent).ok_or(libc::ESTALE)?.children += 1;
-            if old != GONE {
-                st.nodes.get_mut(&old).unwrap().children -= 1;
+            if let Some(p) = st.nodes.get_mut(&to_parent) {
+                p.holds += 1;
+            }
+            if let Some(n) = st.nodes.get_mut(&ino) {
+                (n.parent, n.name) = (to_parent, to_name);
+                // Its old path's lower node no longer shows through it.
+                freed.extend(n.take_lower());
+            }
+            if let Some(old) = old {
                 freed.extend(st.reap(old));
             }
             freed
@@ -1078,15 +1099,11 @@ impl Union {
         }
         let lower = match self.lower_of(ino).filter(|_| !opaque) {
             Some(l) => self.list(l).await?,
-            None => Vec::new(),
+            None => Arc::default(),
         };
+        // A node the listing names stays while the listing is open, so its number there is
+        // the one a stat in the meantime gives.
         let mut st = self.lock();
-        // A node the listing names stays while the listing is open.
-        let name_node = |st: &mut State, name: &[u8]| {
-            let i = st.node(ino, name);
-            st.nodes.get_mut(&i).unwrap().listed += 1;
-            i
-        };
         let mut items = Vec::with_capacity(upper.len() + lower.len() + 2);
         for name in [&b"."[..], b".."] {
             items.push(DirItem {
@@ -1095,19 +1112,19 @@ impl Union {
             });
         }
         for (name, s) in upper {
-            let a = attr(name_node(&mut st, &name), &s);
+            let a = attr(st.listed_node(ino, &name), &s);
             items.push(DirItem {
                 name: name.into(),
                 attr: a,
             });
         }
-        for it in lower.into_iter().filter(|i| !seen.contains(&*i.name)) {
+        for it in listed(&lower).filter(|i| !seen.contains(&*i.name)) {
             let a = Attr {
-                ino: name_node(&mut st, &it.name),
-                ..it.attr
+                ino: st.listed_node(ino, &it.name),
+                ..it.attr.clone()
             };
             items.push(DirItem {
-                name: it.name,
+                name: it.name.clone(),
                 attr: a,
             });
         }
@@ -1130,7 +1147,7 @@ impl Union {
             let mut freed = Vec::new();
             for it in &items[2..] {
                 if let Some(n) = st.nodes.get_mut(&it.attr.ino) {
-                    n.listed -= 1;
+                    n.holds -= 1;
                     freed.extend(st.reap(it.attr.ino));
                 }
             }
@@ -1142,33 +1159,6 @@ impl Union {
     /// The upper directory, for STATFS.
     pub fn disk(&self) -> &Path {
         &self.path
-    }
-}
-
-/// A wait for a node's copy-up claim.
-struct Claim<'a> {
-    u: &'a Union,
-    ino: Ino,
-}
-
-impl<'a> Future for Claim<'a> {
-    type Output = CopyClaim<'a>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<CopyClaim<'a>> {
-        let mut c = self.u.copying.lock().unwrap();
-        match c.get_mut(&self.ino) {
-            Some(waiting) => {
-                waiting.push(cx.waker().clone());
-                Poll::Pending
-            }
-            None => {
-                c.insert(self.ino, Vec::new());
-                Poll::Ready(CopyClaim {
-                    u: self.u,
-                    ino: self.ino,
-                })
-            }
-        }
     }
 }
 

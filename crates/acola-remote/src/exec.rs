@@ -55,7 +55,14 @@ impl Exec {
                     loop {
                         let task = rx.lock().unwrap().recv();
                         match task {
-                            Ok(t) => t.poll(),
+                            // A panic ends its request, not the thread: the kernel's request
+                            // gets no answer, as when a FUSE thread panics.
+                            Ok(t) => {
+                                let _ =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        t.poll()
+                                    }));
+                            }
                             Err(_) => return,
                         }
                     }
@@ -85,27 +92,46 @@ pub struct Answer<T>(Arc<Mutex<Slot<T>>>);
 /// The sending half: an answer dropped unsent is `EIO` (the session ends).
 struct Reply<T>(Option<Arc<Mutex<Slot<T>>>>);
 
+/// Stores `r` in `slot` and wakes its task.
+fn put<T>(slot: &Mutex<Slot<T>>, r: Result<T, Errno>) {
+    let waker = {
+        let mut s = slot.lock().unwrap();
+        s.value = Some(r);
+        s.waker.take()
+    };
+    if let Some(w) = waker {
+        w.wake();
+    }
+}
+
 impl<T> Reply<T> {
     fn send(mut self, r: Result<T, Errno>) {
         if let Some(s) = self.0.take() {
-            let waker = {
-                let mut s = s.lock().unwrap();
-                s.value = Some(r);
-                s.waker.take()
-            };
-            if let Some(w) = waker {
-                w.wake();
-            }
+            put(&s, r);
         }
     }
 }
 
 impl<T> Drop for Reply<T> {
     fn drop(&mut self) {
-        if self.0.is_some() {
-            Reply(self.0.take()).send(Err(libc::EIO));
+        if let Some(s) = self.0.take() {
+            put(&s, Err(libc::EIO));
         }
     }
+}
+
+/// Goes on on an executor thread: for work too long for the thread that spawned the task.
+pub async fn hop() {
+    let mut queued = false;
+    std::future::poll_fn(|cx| {
+        if queued {
+            return Poll::Ready(());
+        }
+        queued = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
 }
 
 /// Calls `f` with a [`Done`] whose answer the returned future gives. The `Done` may run with
@@ -135,7 +161,7 @@ impl<T> Future for Answer<T> {
     }
 }
 
-/// Waits on the calling thread for `f`, for tests and callers outside a request.
+/// Waits on the calling thread for `f`.
 #[cfg(test)]
 pub fn block_on<T>(f: impl Future<Output = T>) -> T {
     struct Unpark(std::thread::Thread);

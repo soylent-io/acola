@@ -14,6 +14,8 @@ needs a worker, also those that need only the host's disk.
   executor threads that only do host-side work.
 - Copy-ups of one node wait for each other without a thread.
 - The 16-worker pool goes.
+- Nodes the kernel forgot go, with their lookups of the client's tree, once nothing else holds
+  them.
 
 ## Capabilities
 
