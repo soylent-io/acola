@@ -147,7 +147,13 @@ warm_darwin = "swift package resolve"
 clean = "git clean -fdxq -e /.build && { [ ! -d .build ] || find .build -mindepth 1 -maxdepth 1 ! -name checkouts ! -name repositories ! -name artifacts ! -name workspace-state.json -exec rm -rf {} +; }"
 output_dirs = ".build"
 build = "swiftly run swift build -c release --swift-sdk x86_64-apple-macosx --disable-get-task-allow-entitlement -j $jobs +6.3.3"
-skip_freebsd = "no Swift toolchain with the Swift SDK `macosx` for FreeBSD"
+# FreeBSD: the swift6 package (Swift 6.4.0) with a Swift SDK `macosx` built from 6.4.0's macOS runtime,
+# and SwiftPM's native build system (swift-build finds no `macosx` platform without Xcode). swift-crypto's
+# manifest builds its own API for every target on a FreeBSD host, so CryptoKit (SecureEnclave) is
+# missing for macOS: the clean step limits that to its non-Apple branch (approved patch).
+clean_freebsd = "git clean -fdxq -e /.build && { [ ! -d .build ] || find .build -mindepth 1 -maxdepth 1 ! -name checkouts ! -name repositories ! -name artifacts ! -name workspace-state.json -exec rm -rf {} +; } && { [ ! -f .build/checkouts/swift-crypto/Package.swift ] || sed -i '' 's/if development || isFreeBSD {/if development {/' .build/checkouts/swift-crypto/Package.swift; }"
+warm_freebsd = "/usr/local/swift6/usr/local/bin/swift package resolve"
+build_freebsd = "/usr/local/swift6/usr/local/bin/swift build -c release --swift-sdk x86_64-apple-macosx --disable-get-task-allow-entitlement --build-system native -j $jobs"
 build_darwin = "swift build -c release --disable-get-task-allow-entitlement -j $jobs"
 
 # Dropped: Bun's install of Mattermost fails, and npm alone gives no Bun comparison.
