@@ -79,6 +79,7 @@ specs are read, not documents. So the order lives here, in `openspec/reference/`
 | S18 | Build at the client's path (`same_path`, on by default on Linux hosts) | same-path 1.1–5.3 (archive 2026-12-15-same-path) | S5 | the smoke suite with the default (4.1); a SwiftPM package's resource bundles load in `swift test --skip-build` on a Mac client after a cross build (4.2) | — | — |
 | S19 | FreeBSD build hosts | freebsd-host 1.1–3.4 (archive 2026-12-18-freebsd-host; native-protocol 11.3's and 11.5's FreeBSD half) | S5 | the smoke suite against a FreeBSD build host (3.1) | — | — |
 | S20 | macOS build hosts: macFUSE, process groups and descendants, Linux-only features refused | macos-host 1.1–4.3 | S5, S19 | the smoke suite from a Mac client to a macOS build host (3.1) | — | macFUSE installed and its kernel extension allowed on the macOS build host |
+| S21 | Output directories served by acola's file system on hosts without kernel mounts (macOS) | fuse-outputs 1.1–4.1 | S20 | the smoke suite from a Mac client to a macOS build host with kept-output checks (2.1) | 2.2's comparison on real hardware | a macOS build host on real hardware for 2.2 |
 | X | Checks across modes, and the README | project-requirements 1.1–2.1 | at the gates below | below | 1.4 (older profile) | — |
 
 Critical path: S1 → S2 → S3 → S5 → S6 → S7 → S13 → S14 → S15. S4 runs beside S3.
