@@ -29,6 +29,9 @@ tag = "v2.56.1"
 commit = "03b41523c576f26ad34085378717a0c1b287470f"
 clean = "git clean -fdxq"
 build = "meson setup $obj && meson compile -C $obj -j $jobs"
+# FreeBSD: iconv.h comes from the libiconv package (pulled in by glib) through other deps'
+# /usr/local/include, so its symbols need -liconv.
+build_freebsd = "LDFLAGS='-L/usr/local/lib -liconv' meson setup $obj && meson compile -C $obj -j $jobs"
 
 # The same release as a tarball (listed in kernel.org's sha256sums.asc): no .git, so the version
 # comes from its `version` file and setup runs no git.
@@ -36,6 +39,9 @@ build = "meson setup $obj && meson compile -C $obj -j $jobs"
 tarball = "https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz"
 sha256 = "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f"
 build = "meson setup $obj && meson compile -C $obj -j $jobs"
+# FreeBSD: iconv.h comes from the libiconv package (pulled in by glib) through other deps'
+# /usr/local/include, so its symbols need -liconv.
+build_freebsd = "LDFLAGS='-L/usr/local/lib -liconv' meson setup $obj && meson compile -C $obj -j $jobs"
 
 [protobuf]
 repo = "https://github.com/protocolbuffers/protobuf"
@@ -109,8 +115,11 @@ commit = "83d0d0e7f76e23e2e085c8ff67d28b772d35967d"
 # whose analyzer reports CA1860 (an error in .editorconfig) where SDK 10's did not: lowered to a
 # suggestion, so it still runs.
 warm = "sed -i 's/latestMinor/latestMajor/' global.json && dotnet restore"
+# macOS: BSD sed, whose -i takes a suffix.
+warm_darwin = "sed -i '' 's/latestMinor/latestMajor/' global.json && dotnet restore"
 # bin/ and obj/ beside each project file: bin/ holds a copy of every dependency per project.
 clean = "dotnet build-server shutdown >/dev/null && git clean -fdxq -e bin -e obj && for f in $(git ls-files '*.csproj'); do for d in bin obj; do p=$(dirname $f)/$d; [ ! -d $p ] || find $p -mindepth 1 -delete; done; done && git checkout -q . && sed -i 's/latestMinor/latestMajor/' global.json && sed -i 's/^dotnet_diagnostic.CA1860.severity = error/dotnet_diagnostic.CA1860.severity = suggestion/' .editorconfig"
+clean_darwin = "dotnet build-server shutdown >/dev/null && git clean -fdxq -e bin -e obj && for f in $(git ls-files '*.csproj'); do for d in bin obj; do p=$(dirname $f)/$d; [ ! -d $p ] || find $p -mindepth 1 -delete; done; done && git checkout -q . && sed -i '' 's/latestMinor/latestMajor/' global.json && sed -i '' 's/^dotnet_diagnostic.CA1860.severity = error/dotnet_diagnostic.CA1860.severity = suggestion/' .editorconfig"
 output_rules = "{ pattern = '!bin/', marker = '*.csproj' }, { pattern = '!obj/', marker = '*.csproj' }"
 build = "dotnet build -c Release"
 skip_freebsd = "FreeBSD's .NET port is SDK 9; the row needs SDK 11"
@@ -132,10 +141,13 @@ repo = "https://github.com/apple/containerization"
 tag = "0.60.1"
 commit = "a483ade31353f8c61f7ce68582cc51a0f1b06c5b"
 warm = "swiftly run swift package resolve +6.3.3"
+# macOS: natively, with the host's Swift (Command Line Tools).
+warm_darwin = "swift package resolve"
 clean = "git clean -fdxq -e /.build && { [ ! -d .build ] || find .build -mindepth 1 -maxdepth 1 ! -name checkouts ! -name repositories ! -name artifacts ! -name workspace-state.json -exec rm -rf {} +; }"
 output_dirs = ".build"
 build = "swiftly run swift build -c release --swift-sdk x86_64-apple-macosx --disable-get-task-allow-entitlement -j $jobs +6.3.3"
 skip_freebsd = "no Swift toolchain with the Swift SDK `macosx` for FreeBSD"
+build_darwin = "swift build -c release --disable-get-task-allow-entitlement -j $jobs"
 
 # acola's own Rust workspace. The commit is not public yet: its tree is cloned into place
 # from a bundle of this repository. The target directory is on the build host. At that commit the
@@ -146,6 +158,7 @@ commit = "7cbc3a2d54bd64d46a046678bb205047833dca45"
 warm = "cd native && cargo fetch"
 clean = "git clean -fdxq && cd native && CARGO_TARGET_DIR=$c/target/acola cargo clean"
 build = "cd native && CARGO_TARGET_DIR=$c/target/acola cargo build --release --workspace"
+skip_freebsd = "this commit has no FreeBSD support (its `platform` module)"
 
 # Dropped: Bun's install of Mattermost fails, and npm alone gives no Bun comparison.
 # Mattermost's webapp (npm workspaces; postinstall builds the platform packages, then webpack),
@@ -179,6 +192,7 @@ tarball = "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.7.tar.xz"
 sha256 = "c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d"
 build = "make O=$obj defconfig && make O=$obj -j$jobs"
 skip_freebsd = "Linux builds only on a Linux host"
+skip_darwin = "Linux builds only on a Linux host"
 
 # The same tarball, every module: its own tree.
 [linux-modules]
@@ -187,6 +201,7 @@ tarball = "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.7.tar.xz"
 sha256 = "c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d"
 build = "make O=$obj allmodconfig && make O=$obj -j$jobs"
 skip_freebsd = "Linux builds only on a Linux host"
+skip_darwin = "Linux builds only on a Linux host"
 
 # FreeBSD main, cross-built from Linux with tools/build/make.py and the host's LLVM, in one
 # checkout. The userland builds in its own objdir; the kernel's toolchain and the kernel share
@@ -201,6 +216,7 @@ shallow = "true"
 clean = "git clean -fdxq && { [ ! -e $obj-world ] || mv $obj-world $obj-world.old.$(date +%s); }"
 build = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
 build_freebsd = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world tools/build/make.py TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
+skip_darwin = "make.py needs LLVM with lld, which has no x86_64 macOS release build"
 
 [freebsd-kernel-toolchain]
 push_files = "**/Makefile* **/*.mk contrib/bmake/** sys/sys/** contrib/llvm-project/llvm/include/**"
@@ -211,6 +227,7 @@ shallow = "true"
 clean = "git clean -fdxq && { [ ! -e $obj-GENERIC ] || mv $obj-GENERIC $obj-GENERIC.old.$(date +%s); }"
 build = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
 build_freebsd = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
+skip_darwin = "make.py needs LLVM with lld, which has no x86_64 macOS release build"
 
 [freebsd-kernel]
 push_files = "**/Makefile* **/*.mk contrib/bmake/** sys/sys/** contrib/llvm-project/llvm/include/**"
@@ -221,3 +238,4 @@ shallow = "true"
 clean = "git clean -fdxq"
 build = "MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildkernel KERNCONF=GENERIC"
 build_freebsd = "MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildkernel KERNCONF=GENERIC"
+skip_darwin = "make.py needs LLVM with lld, which has no x86_64 macOS release build"
