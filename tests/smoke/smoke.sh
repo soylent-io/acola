@@ -278,7 +278,7 @@ overlay_checks() {
 		return
 	fi
 	check "overlay: the build runs in the mode" grep -q 'overlay: on' "$tmp/overlay.log"
-	check "overlay: results come back" elf "$o/bin/app"
+	check "overlay: results come back" exe "$o/bin/app"
 	check "overlay: host outputs stay remote" test -z "$(ls -A "$o/obj" 2>/dev/null)"
 	check "overlay: removals come back" test ! -e "$o/junk.txt" -a ! -e "$o/gone" -a ! -e "$o/empty"
 	if [ "$hostos" = FreeBSD ]; then
