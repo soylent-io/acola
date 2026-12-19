@@ -233,7 +233,7 @@ compare with this table's Local column; Linux splits as above.
 | pydantic-core (v2.41.5) | maturin wheel | 61.9 s | 81.8 s (+32%) |
 | TypeScript (v6.0.3) | npm, hereby | 20.5 s | 22.9 s (+12%) |
 | TypeScript (v6.0.3) | Bun, hereby | 17.8 s | 19.5 s (+10%) |
-| Containerization (0.60.1), cross-built for macOS x86_64 | SwiftPM, Swift SDK `macosx` | 263.1 s | 602.1 s (+129%)¹ |
+| Containerization (0.60.1), cross-built for macOS x86_64 | SwiftPM, Swift SDK `macosx` | 263.1 s | 265.9 s (+1%) |
 | Apache Maven (v3.10.2) | Maven, `-T 1C` | 30.1 s | 37.4 s (+24%) |
 | JUnit 5 (v5.14.5) | Gradle, `--parallel` | 138.6 s | 144.9 s (+5%) |
 | Jellyfin (v12.4) | .NET SDK 11 | 40.1 s | 44.3 s (+10%) |
@@ -242,10 +242,6 @@ compare with this table's Local column; Linux splits as above.
 | FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `kernel-toolchain` through `make.py`, objdir `obj-GENERIC` | 496.9 s | 511.1 s (+3%) |
 | FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildkernel` GENERIC through `make.py`, objdir `obj-GENERIC` | 152.3 s | 146.4 s (-4%) |
 | FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildworld` through `make.py`, objdir `obj-world` | 2151.6 s | 2183.9 s (+2%) |
-
-1. 300 s of it is SwiftPM's fetch of `swift-certificates` from GitHub, which timed out
-   ("Connection timed out after 300033 milliseconds") before SwiftPM went on with its cached
-   checkout; acola's data stall was 0.2 s. A re-run is queued.
 
 ## FUSE requests
 
