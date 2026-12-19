@@ -956,6 +956,22 @@ fn a_result_not_copied_back_waits_for_the_next_start() {
     assert!(!d.exists(&up(missing)));
 }
 
+/// A temporary file the agent's union left goes, unsent.
+#[test]
+fn a_union_temporary_file_is_not_a_result() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[]);
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_write(&up(".acola-union-0123"), b"half");
+    let r = h.copy_back(&mut c, &|_| Base::Absent).unwrap();
+    assert!(r.failed.is_empty());
+    assert!(c.get(".acola-union-0123").is_none());
+    assert!(!d.exists(&up(".acola-union-0123")));
+    c.bye();
+    h.confirm().unwrap();
+}
+
 /// The build removed a directory host output: its whiteout does not stop the next start.
 #[test]
 fn a_removed_output_directory_is_made_again() {

@@ -31,7 +31,7 @@ const GONE: Ino = 0;
 /// Bytes read from the lower layer at a time in a copy-up.
 const CHUNK: u32 = 1 << 20;
 /// Names of the union's own temporary files, never listed.
-const TEMP: &[u8] = b".acola-union-";
+const TEMP: &[u8] = crate::overlay::UNION_TEMP;
 
 /// The lower layer: `Fs`, or a fake in tests.
 pub trait Lower: Send + Sync {
@@ -580,16 +580,39 @@ impl Union {
         }
         let path = self.path(ino)?;
         let mut dir = self.upper.try_clone().map_err(errno)?;
+        // The lower directory above; looked up again where the kernel forgot a node's.
+        let mut above = Some(ROOT);
+        let mut held = Vec::new();
         for (i, (node, name)) in path.iter().enumerate() {
             let last = i + 1 == path.len();
             let _claim = self.claim(*node);
-            match up_at(&dir, name)? {
+            let up = up_at(&dir, name)?;
+            let l = match (self.lower_of(*node), above) {
+                (Some(l), _) => Some(l),
+                (None, Some(a)) if !matches!(up, Up::Whiteout) => {
+                    self.lower.lookup(a, name)?.map(|attr| {
+                        let l = attr.ino;
+                        held.push(Held {
+                            lower: &*self.lower,
+                            attr,
+                        });
+                        l
+                    })
+                }
+                _ => None,
+            };
+            above = l;
+            match up {
                 Up::Entry(_) if last => return Ok(()),
-                Up::Entry(st) if st.kind == Kind::Dir => {}
+                Up::Entry(st) if st.kind == Kind::Dir => {
+                    if opaque_at(&dir, name) {
+                        above = None;
+                    }
+                }
                 Up::Entry(_) => return Err(libc::ENOTDIR),
                 Up::Whiteout => return Err(libc::ENOENT),
                 Up::Missing => {
-                    let l = self.lower_of(*node).ok_or(libc::ENOENT)?;
+                    let l = l.ok_or(libc::ENOENT)?;
                     let a = self.lower.getattr(l)?;
                     match a.kind {
                         Kind::Dir => {

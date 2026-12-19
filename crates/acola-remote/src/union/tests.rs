@@ -337,3 +337,17 @@ fn setattr_copies_up() {
     assert_eq!((a.mode, a.size), (0o600, 2));
     assert_eq!(std::fs::read(t.path().join("upper/f")).unwrap(), b"he");
 }
+
+#[test]
+fn a_copy_up_finds_lower_directories_the_kernel_forgot() {
+    let (t, lower, u) = setup(&["a/b/f=x"]);
+    let f = walk(&u, "a/b/f").unwrap();
+    let (a, b) = (walk(&u, "a").unwrap(), walk(&u, "a/b").unwrap());
+    u.forget(a.ino, 3);
+    u.forget(b.ino, 2);
+    let fh = u.open(f.ino, libc::O_WRONLY).unwrap();
+    u.release(fh);
+    assert!(t.path().join("upper/a/b/f").exists());
+    u.forget(f.ino, 1);
+    assert_eq!(lower.held(), 0, "the copy-up's lookups are given back");
+}

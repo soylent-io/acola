@@ -979,6 +979,11 @@ impl<'a, D: Disk> Host<'a, D> {
         entries.sort();
         for e in entries {
             let rel = join(dir, &e.name);
+            // A copy-up or whiteout the agent's union left half made (macos-overlay U4).
+            if e.name.starts_with(UNION_TEMP) {
+                self.disk.remove(&self.paths.in_upper(&rel))?;
+                continue;
+            }
             let Some(meta) = self.disk.entry_meta(&self.paths.in_upper(&rel), &e)? else {
                 continue;
             };
@@ -1032,6 +1037,9 @@ impl<'a, D: Disk> Host<'a, D> {
         Ok(empty)
     }
 }
+
+/// The names of the agent's union's temporary files in the upper layer.
+pub const UNION_TEMP: &[u8] = b".acola-union-";
 
 /// The real disk.
 pub struct RealDisk;
