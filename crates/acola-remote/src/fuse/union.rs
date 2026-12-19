@@ -1,58 +1,41 @@
 //! The FUSE adapter of the agent's union (change macos-overlay U1): kernel requests onto
-//! [`Union`], each answered on a worker thread, since one may wait for the lower layer's
-//! content.
+//! [`Union`]. A request runs on the FUSE thread until it waits for the lower layer, then on the
+//! executor's threads (union-async A1).
 
-use std::sync::mpsc::{Sender, channel};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use super::*;
+use crate::exec::Exec;
 use crate::union::Union;
 
-/// Requests answered at once.
-const WORKERS: usize = 16;
-
-type Job = Box<dyn FnOnce() + Send>;
+/// Threads that go on with requests once the lower layer answers; they only do host-side work.
+const THREADS: usize = 4;
 
 pub struct UnionFuse {
     u: Arc<Union>,
-    jobs: Sender<Job>,
+    exec: Exec,
     pub skipped: Arc<Mutex<Vec<String>>>,
     pub meter: Arc<Meter>,
 }
 
 impl UnionFuse {
     pub fn new(u: Arc<Union>) -> std::io::Result<UnionFuse> {
-        let (jobs, rx) = channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
-        for i in 0..WORKERS {
-            let rx = rx.clone();
-            std::thread::Builder::new()
-                .name(format!("acola-union-{i}"))
-                .spawn(move || {
-                    loop {
-                        let job = rx.lock().unwrap().recv();
-                        match job {
-                            Ok(job) => job(),
-                            Err(_) => return,
-                        }
-                    }
-                })?;
-        }
         Ok(UnionFuse {
             u,
-            jobs,
+            exec: Exec::new(THREADS, "acola-union")?,
             skipped: Arc::default(),
             meter: Arc::default(),
         })
     }
 
-    /// Runs `f` on a worker with the union, timed as `op`.
-    fn run(&self, op: Op, f: impl FnOnce(&Union) + Send + 'static) {
-        let (u, t) = (self.u.clone(), self.meter.start(op));
-        let _ = self.jobs.send(Box::new(move || {
-            f(&u);
+    /// Runs the request `f` with the union, timed as `op`.
+    fn run<F: Future<Output = ()> + Send + 'static>(&self, op: Op, f: impl FnOnce(Arc<Union>) -> F) {
+        let (fut, t) = (f(self.u.clone()), self.meter.start(op));
+        self.exec.spawn(async move {
+            fut.await;
             drop(t);
-        }));
+        });
     }
 }
 
@@ -78,12 +61,9 @@ impl Filesystem for UnionFuse {
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let name = name.as_bytes().to_vec();
-        self.run(Op::Lookup, move |u| {
-            entry(
-                reply,
-                u.lookup(parent.0, &name)
-                    .and_then(|a| a.ok_or(libc::ENOENT)),
-            )
+        self.run(Op::Lookup, move |u| async move {
+            let r = u.lookup(parent.0, &name).await;
+            entry(reply, r.and_then(|a| a.ok_or(libc::ENOENT)))
         });
     }
 
@@ -93,9 +73,8 @@ impl Filesystem for UnionFuse {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
-        self.run(Op::Getattr, move |u| {
-            reply_attr(reply, u.getattr(ino.0, fh.map(|f| f.0)))
-        });
+        let _t = self.meter.start(Op::Getattr);
+        reply_attr(reply, self.u.getattr(ino.0, fh.map(|f| f.0)));
     }
 
     fn setattr(
@@ -123,16 +102,17 @@ impl Filesystem for UnionFuse {
             atime: time_or_now(atime),
             mtime: time_or_now(mtime),
         };
-        self.run(Op::Setattr, move |u| {
-            reply_attr(reply, u.setattr(ino.0, fh.map(|f| f.0), &set))
+        self.run(Op::Setattr, move |u| async move {
+            reply_attr(reply, u.setattr(ino.0, fh.map(|f| f.0), &set).await)
         });
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        self.run(Op::Readlink, move |u| match u.readlink(ino.0) {
+        let _t = self.meter.start(Op::Readlink);
+        match self.u.readlink(ino.0) {
             Ok(t) => reply.data(&t),
             Err(e) => reply.error(errno(e)),
-        });
+        }
     }
 
     fn mkdir(
@@ -146,22 +126,22 @@ impl Filesystem for UnionFuse {
         reply: ReplyEntry,
     ) {
         let name = name.as_bytes().to_vec();
-        self.run(Op::Mkdir, move |u| {
-            entry(reply, u.mkdir(parent.0, &name, mode & !umask))
+        self.run(Op::Mkdir, move |u| async move {
+            entry(reply, u.mkdir(parent.0, &name, mode & !umask).await)
         });
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let name = name.as_bytes().to_vec();
-        self.run(Op::Unlink, move |u| {
-            reply_empty(reply, u.unlink(parent.0, &name, false))
+        self.run(Op::Unlink, move |u| async move {
+            reply_empty(reply, u.unlink(parent.0, &name, false).await)
         });
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let name = name.as_bytes().to_vec();
-        self.run(Op::Rmdir, move |u| {
-            reply_empty(reply, u.unlink(parent.0, &name, true))
+        self.run(Op::Rmdir, move |u| async move {
+            reply_empty(reply, u.unlink(parent.0, &name, true).await)
         });
     }
 
@@ -176,8 +156,8 @@ impl Filesystem for UnionFuse {
     ) {
         let name = link_name.as_bytes().to_vec();
         let target = target.as_os_str().as_bytes().to_vec();
-        self.run(Op::Symlink, move |u| {
-            entry(reply, u.symlink(parent.0, &name, &target))
+        self.run(Op::Symlink, move |u| async move {
+            entry(reply, u.symlink(parent.0, &name, &target).await)
         });
     }
 
@@ -193,9 +173,9 @@ impl Filesystem for UnionFuse {
         reply: ReplyEmpty,
     ) {
         let (name, newname) = (name.as_bytes().to_vec(), newname.as_bytes().to_vec());
-        self.run(Op::Rename, move |u| {
+        self.run(Op::Rename, move |u| async move {
             let r = u.rename(parent.0, &name, newparent.0, &newname, flags.bits());
-            reply_empty(reply, r)
+            reply_empty(reply, r.await)
         });
     }
 
@@ -208,8 +188,8 @@ impl Filesystem for UnionFuse {
         reply: ReplyEntry,
     ) {
         let newname = newname.as_bytes().to_vec();
-        self.run(Op::Link, move |u| {
-            entry(reply, u.link(ino.0, newparent.0, &newname))
+        self.run(Op::Link, move |u| async move {
+            entry(reply, u.link(ino.0, newparent.0, &newname).await)
         });
     }
 
@@ -221,8 +201,9 @@ impl Filesystem for UnionFuse {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        self.run(Op::Open, move |u| {
-            reply_open(reply, u.open(ino.0, flags.0), FopenFlags::FOPEN_KEEP_CACHE)
+        self.run(Op::Open, move |u| async move {
+            let r = u.open(ino.0, flags.0).await;
+            reply_open(reply, r, FopenFlags::FOPEN_KEEP_CACHE)
         });
     }
 
@@ -245,9 +226,11 @@ impl Filesystem for UnionFuse {
                 Err(e) => reply.error(errno(e)),
             };
         }
-        self.run(Op::Read, move |u| match u.read(fh.0, offset, size) {
-            Ok(b) => reply.data(&b),
-            Err(e) => reply.error(errno(e)),
+        self.run(Op::Read, move |u| async move {
+            match u.read(fh.0, offset, size).await {
+                Ok(b) => reply.data(&b),
+                Err(e) => reply.error(errno(e)),
+            }
         });
     }
 
@@ -310,8 +293,8 @@ impl Filesystem for UnionFuse {
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        self.run(Op::Opendir, move |u| {
-            reply_open(reply, u.opendir(ino.0), FopenFlags::empty())
+        self.run(Op::Opendir, move |u| async move {
+            reply_open(reply, u.opendir(ino.0).await, FopenFlags::empty())
         });
     }
 
@@ -358,8 +341,8 @@ impl Filesystem for UnionFuse {
         reply: ReplyCreate,
     ) {
         let name = name.as_bytes().to_vec();
-        self.run(Op::Create, move |u| {
-            match u.create(parent.0, &name, mode & !umask) {
+        self.run(Op::Create, move |u| async move {
+            match u.create(parent.0, &name, mode & !umask).await {
                 Ok((a, fh)) => reply.created(
                     &TTL,
                     &file_attr(&a),
