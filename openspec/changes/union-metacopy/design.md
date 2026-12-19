@@ -6,9 +6,8 @@
   or times (`union.rs`, read 2026-12-19).
 - [v] An open for writing or with `O_TRUNC` copies the file whole, then truncates it (`open`,
   read 2026-12-19).
-- The copy-back compares an upper file's kind, size, mtime and mode with the client's
-  (`same_as_upper` in `overlay.rs`), so a mode-only change of a file copied whole comes back on
-  every host.
+- [v] The copy-back sends a file copied whole that has the client's content and another mode as
+  `Client::chmod`, a SETATTR without content, on every host (`overlay.rs`, read 2026-12-19).
 - [?] Linux overlayfs refuses `metacopy=on` with `userxattr`, which the unprivileged mount
   needs (task 2.2 tries the mount on a Linux build host), and FreeBSD's unionfs copies a file
   whole on any setattr but a truncation to 0 (task 3.1 reads `unionfs_setattr`). Then only the
@@ -43,7 +42,7 @@
 ## C3. Copy-back
 
 - `Meta` says whether an upper file is a metadata copy. The copy-back sends a stub's mode and
-  mtime to the client as a SETATTR through `Client::attrs`, never its content.
+  mtime to the client as a SETATTR, `Client::chmod` widened to mode and mtime, never its content.
 - A stub whose client file changed since the build read it is a conflict: the client's file
   stays and the stub goes, since the build changed only its attributes. The conflict is
   reported as other conflicts are.
