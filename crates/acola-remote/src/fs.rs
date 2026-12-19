@@ -561,7 +561,7 @@ fn now_ns() -> i64 {
     acola_proto::wire_time(SystemTime::now())
 }
 
-fn io_errno(e: io::Error) -> Errno {
+pub(crate) fn io_errno(e: io::Error) -> Errno {
     e.raw_os_error().unwrap_or(libc::EIO)
 }
 
@@ -954,6 +954,11 @@ impl Fs {
     /// The resolved path of `node` below the root, once the listings on its way are known.
     pub fn path_of(&self, node: NodeRef) -> Option<Vec<Box<[u8]>>> {
         self.lock().path_of(node)
+    }
+
+    /// The tree path of a directory the kernel knows, `/`-separated; empty for the root.
+    pub fn rel_path(&self, ino: Ino) -> Option<Vec<u8>> {
+        Some(self.lock().names_of(ino)?.join(&b'/'))
     }
 
     /// What the client had at `rel` (`/`-separated, below the root) when this session first
@@ -2711,10 +2716,14 @@ impl State {
     }
 
     fn path_of(&self, node: NodeRef) -> Option<Vec<Box<[u8]>>> {
-        let mut ino = *self.by_ref.get(&node)?;
+        self.names_of(*self.by_ref.get(&node)?)
+    }
+
+    /// The names from the root down to `ino`, each node by its first name.
+    fn names_of(&self, mut ino: Ino) -> Option<Vec<Box<[u8]>>> {
         let mut path = Vec::new();
         while ino != ROOT {
-            let (p, name) = self.nodes[&ino].names.first()?;
+            let (p, name) = self.nodes.get(&ino)?.names.first()?;
             path.push(name.clone());
             ino = *p;
         }

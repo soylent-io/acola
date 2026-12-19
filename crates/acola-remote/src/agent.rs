@@ -478,6 +478,12 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     for line in started.lines() {
         say(h, &line);
     }
+    // Where the kernel keeps no output directories there is no overlay either: a build that asked
+    // for one runs plain, with them served.
+    let host_outputs = match platform::KERNEL_OUTPUTS {
+        true => Default::default(),
+        false => serve_outputs(h, &paths, &run.outputs, opts.read_only, &mut replay())?,
+    };
     // Where mounts are global, builds of one tree take turns (freebsd-host H5).
     if !want_overlay && platform::PRIVATE_MOUNTS {
         overlay::share_tree(&paths, &tree_lock)?;
@@ -509,7 +515,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         script: build.child.id(),
         work: &launch.work,
     };
-    let fuse_fs = crate::fuse::Fuse::new(fs.clone());
+    let fuse_fs = crate::fuse::Fuse::new(fs.clone(), host_outputs);
     let fuse_skipped = fuse_fs.skipped.clone();
     let fuse_meter = fuse_fs.meter.clone();
     let queues = s.fuse_queues.get().copied().unwrap_or(1);
@@ -790,6 +796,33 @@ fn unionfs_refusal(want: bool, host_on: bool, unionfs: bool) -> Option<&'static 
 
 fn say(h: &Handle, line: &str) {
     send_io(h, Stream::Stderr, format!("{line}\n").as_bytes());
+}
+
+/// The output directories the agent's file system serves (fuse-outputs O1, O4): each made on
+/// the client where it is missing, so the client sees where outputs live, and left to the client
+/// where something else is there. A read-only session makes nothing.
+fn serve_outputs(
+    h: &Handle,
+    paths: &overlay::Paths,
+    dirs: &[Vec<u8>],
+    read_only: bool,
+    replay: &mut Replay,
+) -> io::Result<crate::outdirs::OutDirs> {
+    let mut kept = Vec::new();
+    for d in dirs.iter().filter(|d| crate::outdirs::valid(d)) {
+        if read_only || replay.make_dir(d)? {
+            kept.push(d.clone());
+        } else {
+            let name = String::from_utf8_lossy(d);
+            say(
+                h,
+                &format!(
+                    "acola: output directory {name} is not a directory; it is not kept on this host"
+                ),
+            );
+        }
+    }
+    crate::outdirs::OutDirs::new(&paths.upper(), &kept)
 }
 
 fn send_io(h: &Handle, stream: Stream, bytes: &[u8]) {

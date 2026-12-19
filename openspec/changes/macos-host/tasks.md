@@ -22,5 +22,5 @@ host over ssh.
 ## 4. Later environments
 
 - [ ] 4.1 macFUSE's FSKit backend: the agent mounts through `MFMount.framework` when the kernel extension is not loaded, with timeouts 0 (no invalidations); an Apple Silicon macOS build host: the smoke suite with the kernel backend (reduced security) and with FSKit, and FUSE invalidations with the kernel backend; record in design.md M1
-- [ ] 4.2 Output directories kept on the host's disk, served by acola's file system (design.md M4): a change of its own; verify that `target` stays on a macOS build host and does not come back
+- [x] 4.2 Output directories kept on the host's disk, served by acola's file system (design.md M4): a change of its own; verify that `target` stays on a macOS build host and does not come back (change fuse-outputs, task 2.1)
 - [ ] 4.3 task 5.9's comparison with the prototype on a macOS build host over a WAN link

@@ -13,6 +13,7 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
+acola-local.workspace = true
 acola-proto.workspace = true
 acola-tools.workspace = true
 blake3.workspace = true

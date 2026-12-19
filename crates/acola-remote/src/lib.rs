@@ -9,6 +9,8 @@ mod fuse;
 pub mod lanes;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 mod meter;
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+pub mod outdirs;
 pub mod overlay;
 pub mod platform;
 pub mod pull;

@@ -44,19 +44,27 @@
 - The in-tree directories the client resolved for the run (`Run.outputs`, preset directories and
   globs of the last component included; tool-integration T9), the list the agent already keeps
   for `Keep` and `pull_files`. The Linux and FreeBSD scripts read `.acola` on the host instead
-  (`agent --output-dirs`, `Plan::without_presets`), which leaves presets' directories out [?]
-  task 1.1 (whether that difference is intended, and which list the scripts should use).
+  (`agent --output-dirs`); both lists come from `Plan::without_presets` of the same `.acola`, so
+  they match, presets' directories left out of both [v] (code, `acola/src/lib.rs`
+  `tree_outputs` and `agent_output_dirs`, 2026-12-19).
 - Nested directories never reach the host: the plan drops a directory inside another [v] (code,
   `plan.rs`, 2026-12-19).
 
-### O3. Host nodes in `Fs`
+### O3. Host nodes beside `Fs`
 
-- A node is either the client's (as today) or a host node: an object under `upper/<dir>`, named by
-  its path relative to the tree. The output directory's own node is a host node; a lookup of a
-  name in its parent finds it before asking the client.
-- Operations on host nodes run on the host's file system, through descriptors opened beneath
-  `upper/<dir>` one component at a time with `O_NOFOLLOW`, so no symlink inside leads out of it
-  (macOS has no `openat2`/`RESOLVE_BENEATH`): lookup and getattr (`fstatat`), readdir, readlink,
+- A node is either the client's (as today, in `Fs`) or a host node: an object under
+  `upper/<dir>`, kept by a module of its own (`outdirs.rs`) as its parent and name. Their inode
+  numbers and handles have a high bit set that `Fs`'s counters never reach, and the FUSE adapter
+  routes each request by it, so `Fs` and the client's write path are unchanged. The output
+  directory's own node is a host node: a lookup of its name in its parent (whose tree path `Fs`
+  gives) and the parent's READDIRPLUS answer it before asking the client. Host nodes are kept for
+  the session; FORGET leaves them.
+- An output directory itself is busy, as a mount point: UNLINK, RMDIR and RENAME of it fail with
+  `EBUSY`.
+- Operations on host nodes run on the host's file system through the client's platform layer
+  (`acola-local`, native-protocol D22), which already opens a path beneath a directory without
+  following a symlink or crossing a mount (`O_NOFOLLOW_ANY` on macOS) and does the `*at` calls
+  with their per-system fixes (EINTR, setgid on macOS), so no symlink inside leads out of it: lookup and getattr (`fstatat`), readdir, readlink,
   open, read and write (`pread`/`pwrite` on the open file), create, mkdir, symlink,
   unlink, rmdir, rename and link within one output directory, setattr (`fchmod`, `ftruncate`,
   `futimens`), fsync, statfs (the host's). Nothing is staged, journaled, uploaded or counted as a
@@ -69,14 +77,15 @@
 - Kernel caching: host nodes change only through this mount while the session runs (builds of a
   tree take turns on such hosts, macos-host M4; `--forget` refuses a tree in use), so they keep
   the usual entry and attribute timeouts (native-protocol D10).
-- FUSE requests on host nodes never wait for the link: they are answered on the FUSE thread that
-  received them [?] task 1.2 (how `fuse.rs`'s dispatch, change fuse-dispatch, runs local work).
+- FUSE requests on host nodes never wait for the link: the adapter answers them on the FUSE
+  thread that received them, without `Fs`'s deferred replies [v] (code, 2026-12-19).
 
 ### O4. The output directory's entry
 
 - As today on every host, a directory missing on the client is created there before the build
-  (`mkdir` through `Fs`, journaled), so the client sees where outputs live; then its node is
-  served from `upper/<dir>`, created if missing.
+  (`mkdir` through `Fs`, journaled, by the agent's replay of the session start), so the client
+  sees where outputs live; then its node is served from `upper/<dir>`, created if missing. A
+  read-only session (`-R`) makes nothing on the client; the directories are served all the same.
 - The client's own contents of the directory are hidden from the build, as under a bind mount.
 - A client entry that is not a directory at that path (a symlink, a file) stays the client's, with
   FreeBSD's notice that the directory is not kept on this host (freebsd-host H8).
@@ -94,16 +103,21 @@
 ### O7. Testing
 
 - Host nodes are plain file-system calls, so their unit tests run on every Unix against temporary
-  directories with the fake client of `tests.rs`: an assertion that no message reaches the client
-  for any operation under an output directory, `EXDEV` across the boundary, a symlink inside that
-  points out of the directory, and a client entry that is not a directory.
+  directories: files land in `upper/`, renames and unlinks follow the names, `EXDEV` across
+  output directories, a symlink inside that points out of the directory. They never reach the
+  client by construction: the module has no link to it. The adapter's routing needs a kernel, so
+  the smoke suite checks it.
 - On a macOS build host: the smoke suite, whose kept-output checks now run there (O1).
 
 ## Risks / Trade-offs
 
 - [Every operation under an output directory crosses FUSE] → slower than a bind mount, faster than
   sending outputs to the client and reading them back; task 2.2 measures it.
-- [A second code path for writes in `Fs`] → kept to one module and its tests; client writes are
+- [A second code path for writes] → kept to one module and its tests; client writes are
   unchanged.
+- [Each operation opens its directory from the output directory's root] → one `openat` on macOS;
+  a cache of open directories, FORGET for host nodes (they are kept for the session) and one
+  descriptor per file where the kernel opens files itself (Linux's no-open mode, unused while
+  only macOS serves output directories) are later work, if task 2.2 shows the cost.
 - [Directories that differ between the client's list and the scripts' list (O2)] → task 1.1
   settles it before host nodes depend on it.

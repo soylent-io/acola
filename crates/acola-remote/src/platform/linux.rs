@@ -26,6 +26,10 @@ pub const PRIVATE_MOUNTS: bool = true;
 /// The overlay mode does not run on unionfs here (freebsd-overlay G5, G7).
 pub const UNIONFS: bool = false;
 
+/// Whether the kernel keeps output directories on the host's disk (fuse-outputs O1): bind mounts in
+/// the namespace.
+pub const KERNEL_OUTPUTS: bool = true;
+
 pub mod samepath;
 
 /// The namespace script: the prototype's, with acola's mount in place of sshfs.

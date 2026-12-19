@@ -85,7 +85,7 @@
 | Mount namespace (tree seen by the build only) | substitute: the host user only (M2) | — |
 | PID namespace, `PR_SET_PDEATHSIG` | substitute: process group, descendants, guard (M3) | — |
 | `/etc/passwd` with the host home | not needed | — |
-| Output directories as bind mounts | substitute: they come back to the client like other writes | stderr, once per session with output directories |
+| Output directories as bind mounts | substitute: served from the host's disk by the agent's file system (change fuse-outputs); before it, they came back to the client like other writes | — |
 | Overlay mode (`overlay = true`) | refused: plain mode | stderr: "the overlay mode is off on this host: macOS has no overlayfs"; `PLAIN` as for any refused overlay |
 | `same_path` | refused: the host path (same-path P9) | `--stats` `same_path: off: macOS hosts have no private mount namespace`; stderr when explicit |
 | FUSE over io_uring, `FUSE_NO_OPEN`, passthrough | none (Linux kernel FUSE only) | — |
@@ -94,9 +94,8 @@
 | `syncfs` | `fsync` of the directory (already the non-Linux path) | — |
 
 - Output directories: FreeBSD mounts them with nullfs, which macOS lacks for unprivileged users.
-  Serving them from the host's disk through acola's file system (D23) keeps them on the host; it
-  is a change of its own. Until then correctness comes first: the build still works, it only sends
-  more back.
+  Serving them from the host's disk through acola's file system (D23) keeps them on the host:
+  change fuse-outputs.
 
 ### M5. Reaching the host
 
@@ -153,5 +152,5 @@
 - [macFUSE's kernel extension needs a reboot and, on Apple Silicon, reduced security] → the FSKit
   backend needs neither, once acola mounts through it (task 4.1); until then the kernel extension
   is required.
-- [Output directories come back] → correct but slower for target-heavy builds until the shared
-  change serves them from the host's disk.
+- [Output directories cross FUSE] → change fuse-outputs serves them from the host's disk; every
+  operation on them is a FUSE request, slower than a mount.

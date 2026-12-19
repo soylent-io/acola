@@ -105,8 +105,9 @@ A macOS build host (macOS 12 or later; Intel or Apple silicon) needs instead:
 - Remote Login for ssh, or a connect command.
 - What macOS hosts lack: as on FreeBSD, the tree's mount is visible to your user's other
   processes, builds of one tree run one at a time, and the overlay mode and the client's path are
-  off; output directories come back to this machine like other writes; a build process that
-  leaves the build's process group and outlives its parent escapes the end of the build.
+  off; a build process that leaves the build's process group and outlives its parent escapes the
+  end of the build. Output directories stay on the host's disk as on Linux; the agent's file
+  system serves them, so their files cost a FUSE request each instead of a mount's speed.
 
 Nothing is installed on the host but the agent; it keeps its state in `~/.acola/`.
 
@@ -201,7 +202,8 @@ stays for the next build. Locally they are empty directories.
 output_dirs = ["target", "node_modules"]
 ```
 
-The agent reads the list through the mount (`acola agent --output-dirs SRC`). It mounts the
+The agent reads the list through the mount (`acola agent --output-dirs SRC`); on a macOS host
+it takes the same list from the client and serves the directories itself. It mounts the
 in-tree entries: paths, globs in the last component and `{ marker, dir }` (which walks the whole
 tree through the mount before each build); presets are not wired in yet. An invalid `.acola`
 fails the build with its error.

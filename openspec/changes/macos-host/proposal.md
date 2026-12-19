@@ -25,8 +25,8 @@ substitute or a clear refusal.
 - Refused, with a message and the build in plain mode at the host path: the overlay mode (no
   overlayfs) and `same_path` (no private mount namespace; same-path P9).
 - Output directories of `.acola` come back to the client like other writes, with a notice: macOS
-  has no bind or nullfs mounts for an unprivileged user to keep them on the host's disk. Serving
-  them from the host's disk in acola's file system is a later task.
+  has no bind or nullfs mounts for an unprivileged user to keep them on the host's disk. Change
+  fuse-outputs serves them from the host's disk in acola's file system instead.
 - No Linux fast paths: no FUSE over io_uring, no `FUSE_NO_OPEN`, no passthrough.
 - The client reaches a macOS host over ssh (Remote Login) or a connect command, as a Linux host;
   socket mode (native-protocol S8) adds a launchd agent when it lands. `acola --install` picks the

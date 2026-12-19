@@ -37,16 +37,6 @@ printf 'plain\n' >"$work/overlay/mounted"
 printf 'plain\n' >&3
 exec 3>&-
 
-# No bind mounts: output directories come back like every other write. They exist, as on Linux.
-if [ -f "$src/.acola" ]; then
-	"$agent" agent --output-dirs "$src" >"$work/run/output-dirs"
-	while IFS= read -r p; do
-		[ -d "$src/$p" ] || mkdir -p "$src/$p"
-	done <"$work/run/output-dirs"
-	[ ! -s "$work/run/output-dirs" ] ||
-		echo "acola: output directories come back to the client: a macOS host cannot keep them" >&2
-fi
-
 base=$("$agent" agent --same-path "$work" "$src" "$same_path")
 cd "$base/$cwd"
 rc=0

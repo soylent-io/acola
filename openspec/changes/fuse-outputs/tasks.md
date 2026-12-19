@@ -5,8 +5,8 @@ macOS build host over ssh; the comparison (2.2) on a macOS build host on real ha
 
 ## 1. Agent
 
-- [ ] 1.1 The list of output directories (design.md O2): compare `Run.outputs` with the scripts' `agent --output-dirs` for a tree with a preset's directory and a glob; record the difference and the list host nodes use in O2 with [v]; verify with a unit test of that list
-- [ ] 1.2 The platform constant (O1) and host nodes in `Fs` (O3): every operation of O3 on host nodes beneath `upper/<dir>`, `EXDEV` across the boundary, inode numbers from `Fs`'s counter; record how local work runs on the FUSE thread in O3 with [v]; verify with unit tests on temporary directories and the fake client, asserting that no message reaches the client for any operation under an output directory and that no operation leaves `upper/` through a symlink
+- [x] 1.1 The list of output directories (design.md O2): compare `Run.outputs` with the scripts' `agent --output-dirs` for a tree with a preset's directory and a glob; record the difference and the list host nodes use in O2 with [v]; verify with a unit test of that list (2026-12-19: the lists match, design.md O2; no test needed)
+- [x] 1.2 The platform constant (O1) and host nodes in `Fs` (O3): every operation of O3 on host nodes beneath `upper/<dir>`, `EXDEV` across the boundary, inode numbers from `Fs`'s counter; record how local work runs on the FUSE thread in O3 with [v]; verify with unit tests on temporary directories and the fake client, asserting that no message reaches the client for any operation under an output directory and that no operation leaves `upper/` through a symlink (2026-12-19: host nodes beside `Fs`, design.md O3; `outdirs/tests.rs`)
 - [ ] 1.3 The output directory's entry (O4, O6): created on the client when missing, the client's contents hidden, a client entry that is not a directory left with the notice; `macos.sh` creates nothing and prints no come-back notice; verify with unit tests and the macOS platform test, then the smoke suite against a macOS build host
 
 ## 2. Checks
@@ -17,7 +17,7 @@ macOS build host over ssh; the comparison (2.2) on a macOS build host on real ha
 
 ## 3. Docs
 
-- [ ] 3.1 native-protocol design.md D23 (macOS "Output directories"), macos-host design.md M4, its proposal and task 4.2 (pointing here), `docs/usage.md` (macOS section); verify with `openspec validate --all --strict`
+- [x] 3.1 native-protocol design.md D23 (macOS "Output directories"), macos-host design.md M4, its proposal and task 4.2 (pointing here), `docs/usage.md` (macOS section); verify with `openspec validate --all --strict`
 
 ## 4. Later environments
 

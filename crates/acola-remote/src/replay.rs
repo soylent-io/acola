@@ -213,6 +213,12 @@ impl<'a> Replay<'a> {
         }
     }
 
+    /// The directory `rel` made where it is missing, with those above it; false when something
+    /// else is there.
+    pub fn make_dir(&mut self, rel: &[u8]) -> io::Result<bool> {
+        Ok(self.dir(rel, true)?.is_some())
+    }
+
     fn attr(&mut self, rel: &[u8]) -> io::Result<Option<Attr>> {
         Ok(self.place(rel, false)?.and_then(|p| p.now))
     }

@@ -52,6 +52,7 @@ name = "acola-remote"
 version = "26.12.3"
 dependencies = [
  "acola-link",
+ "acola-local",
  "acola-proto",
  "acola-tools",
  "blake3",

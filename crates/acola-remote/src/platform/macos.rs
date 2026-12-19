@@ -56,6 +56,10 @@ pub const PRIVATE_MOUNTS: bool = false;
 /// The overlay mode does not run on unionfs here (freebsd-overlay G5, G7).
 pub const UNIONFS: bool = false;
 
+/// Whether the kernel keeps output directories on the host's disk: macOS has no mount for an
+/// unprivileged user (macos-host M4), so the agent's file system serves them (fuse-outputs O1).
+pub const KERNEL_OUTPUTS: bool = false;
+
 /// The owner of the file system's files: the host user the agent runs as.
 pub fn owner() -> (u32, u32) {
     // SAFETY: no preconditions.
@@ -503,7 +507,7 @@ mod tests {
         let agent = w.join("agent");
         fs::write(
             &agent,
-            "#!/bin/sh\nshift\ncase $1 in\n--output-dirs) echo target ;;\n--same-path) echo \"$3\" ;;\n--exec) shift; exec \"$@\" ;;\nesac\n",
+            "#!/bin/sh\nshift\ncase $1 in\n--same-path) echo \"$3\" ;;\n--exec) shift; exec \"$@\" ;;\nesac\n",
         )
         .unwrap();
         fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -541,8 +545,9 @@ mod tests {
             stderr.contains("the overlay mode is off on this host"),
             "{stderr}"
         );
-        assert!(stderr.contains("output directories come back"), "{stderr}");
-        assert!(w.path().join("src/target").is_dir(), "output dirs exist");
+        // The agent's file system serves output directories (fuse-outputs O6).
+        assert!(!stderr.contains("output director"), "{stderr}");
+        assert!(!w.path().join("src/target").exists());
         assert_eq!(
             fs::read_to_string(w.path().join("overlay/mounted")).unwrap(),
             "plain\n"

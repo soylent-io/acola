@@ -66,9 +66,6 @@ left() {
 # The prototype's Makefiles are GNU make's.
 mk=$(remote 'command -v gmake >/dev/null && echo gmake || echo make')
 hostos=$(remote 'uname -s')
-# Hosts that keep no output directories on their disk (macos-host M4): they come back.
-keeps_outputs=true
-[ "$hostos" != Darwin ] || keeps_outputs=false
 
 descendants() { for c in $(pgrep -P "$1"); do echo "$c" && descendants "$c"; done; }
 
@@ -119,10 +116,8 @@ if $proto; then
 	skip "pull_files" "prototype: no pull_files"
 else
 	check "pull_files: the executable in the local tree" exe "$ws/target/debug/smoke"
-	if $keeps_outputs; then
-		check "pull_files: nothing else of target/ is local" \
-			test "$(cd "$ws/target" && find . ! -type d)" = ./debug/smoke
-	else skip "pull_files: nothing else of target/ is local" "$hostos hosts keep no output directories"; fi
+	check "pull_files: nothing else of target/ is local" \
+		test "$(cd "$ws/target" && find . ! -type d)" = ./debug/smoke
 fi
 
 sleep 1 # mtimes: the edit must be newer than the last build
@@ -139,10 +134,8 @@ else fail "incremental build rebuilds only the edited crate" "compiled: $compile
 if ! $proto; then
 	run smoke --stats "$host" sh -c "$build" >"$tmp/again.log" 2>&1
 	pulled=$(sed -n 's/^ *\(pulled:.*\)/\1/p' "$tmp/again.log")
-	if $keeps_outputs; then
-		check "pull_files: an unchanged build pulls nothing ($pulled)" \
-			sh -c 'case $1 in "pulled: 0 sent (0.0 MB), 1 unchanged"*) ;; *) exit 1 ;; esac' - "$pulled"
-	else skip "pull_files: an unchanged build pulls nothing" "$hostos hosts keep no output directories"; fi
+	check "pull_files: an unchanged build pulls nothing ($pulled)" \
+		sh -c 'case $1 in "pulled: 0 sent (0.0 MB), 1 unchanged"*) ;; *) exit 1 ;; esac' - "$pulled"
 	run smoke "$host" rm target/debug/smoke
 	check "pull_files: removed on the host, removed locally" test ! -e "$ws/target/debug/smoke"
 fi
@@ -250,9 +243,7 @@ output_checks() {
 		'pull_files = [{ pattern = "bin/app", kind = "executable" }]' >"$tmp/output-c/.acola"
 	run output-c "$host" sh -c "$mk && $mk" >"$tmp/output.log" 2>&1
 	check "output dirs: build and incremental rebuild" grep -q "is up to date" "$tmp/output.log"
-	if $keeps_outputs; then
-		check "output dir objects stay remote" test -z "$(ls -A "$tmp/output-c/obj")"
-	else skip "output dir objects stay remote" "$hostos hosts keep no output directories"; fi
+	check "output dir objects stay remote" test -z "$(ls -A "$tmp/output-c/obj")"
 	if $proto; then skip "pull_files: bin/app" "prototype: no pull_files"; else
 		check "pull_files: bin/app is local" exe "$tmp/output-c/bin/app"
 	fi
@@ -311,9 +302,7 @@ lang_checks() { # lang_checks NAME TOOL
 		return
 	fi
 	check "$1 build, output in dist/" test -n "$(ls -A "$tmp/hello-$1/dist" 2>/dev/null)"
-	if $keeps_outputs; then
-		check "$1 target/ stays remote" test -z "$(ls -A "$tmp/hello-$1/target" 2>/dev/null)"
-	else skip "$1 target/ stays remote" "$hostos hosts keep no output directories"; fi
+	check "$1 target/ stays remote" test -z "$(ls -A "$tmp/hello-$1/target" 2>/dev/null)"
 }
 
 # Groups run side by side as jobs of their own: a Ctrl-C reaches only this
