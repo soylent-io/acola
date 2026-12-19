@@ -53,6 +53,12 @@ const MOUNT_WAIT: Duration = Duration::from_secs(60);
 /// (design.md M2).
 pub const PRIVATE_MOUNTS: bool = false;
 
+/// No overlay mode on macOS hosts (freebsd-overlay G5 is FreeBSD's).
+pub const RENAME_LOSES_DIRS: bool = false;
+
+/// No unionfs here (freebsd-overlay G7 is FreeBSD's).
+pub const UNIONFS_RMDIR_PANICS: bool = false;
+
 /// The owner of the file system's files: the host user the agent runs as.
 pub fn owner() -> (u32, u32) {
     // SAFETY: no preconditions.

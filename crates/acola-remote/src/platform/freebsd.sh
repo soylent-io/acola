@@ -22,8 +22,9 @@ if [ "$mode" = overlay ]; then
 	fs=$(df -T "$work/upper" | awk 'NR == 2 { print $2 }')
 	if ! kldstat -q -m unionfs; then
 		why='unionfs is not loaded (unionfs_load="YES" in /boot/loader.conf)'
-	elif [ "$fs" != ufs ] && [ "$fs" != tmpfs ]; then
-		why="${fs:-its file system} has no whiteouts; unionfs needs the upper directory on UFS or tmpfs"
+	elif [ "$fs" != ufs ]; then
+		# ZFS has no whiteouts; on tmpfs a directory made again over a removed one is not opaque.
+		why="unionfs needs the upper directory on UFS, not ${fs:-an unknown file system}"
 	elif why=$(mount -t unionfs "$work/upper" "$src" 2>&1); then
 		got=overlay
 	fi

@@ -87,8 +87,11 @@ A FreeBSD build host (amd64, FreeBSD 15 or later) needs instead, set once by its
 - `fusefs` and `nullfs` loaded (`fusefs_load="YES"` and `nullfs_load="YES"` in
   `/boot/loader.conf`), and `vfs.usermount=1` (`/etc/sysctl.conf`), so your user mounts the tree
   and the output directories without privileges. `/dev/fuse` is usable by every user by default.
-- For the overlay mode: `unionfs` loaded (`unionfs_load="YES"`), and the home directory on UFS or
-  tmpfs (ZFS has no whiteouts); elsewhere the mode is off, with the reason.
+- For the overlay mode: `unionfs` loaded (`unionfs_load="YES"`), the home directory on UFS, and
+  a `unionfs` with the fix for a panic on `rmdir` (no FreeBSD release has it yet): on a stock
+  kernel a build that removes an empty directory can crash the host. `overlay = true` in the
+  host's entry of `~/.config/acola/config.toml` says the host has it; without it, or
+  elsewhere, the mode is off, with the reason.
 - What FreeBSD hosts lack: the tree's mounts are visible to your user's other processes during a
   build; builds of one tree on one host run one at a time; the client's path is off (the build
   runs at `~/.acola/work/<tree id>/src`, with the reason in `--stats`, and on stderr when the
@@ -255,7 +258,9 @@ overlay = true
 outputs = ["target", "**/*.o"]
 ```
 
-File globs apply only in this mode; without it their files come back. Where the host refuses the
+File globs apply only in this mode; without it their files come back. `overlay = false` in a
+host's entry of `~/.config/acola/config.toml` turns the mode off for that host; on FreeBSD it is
+off unless the entry has `overlay = true` (below). Where the host refuses the
 overlay, the build runs without it and says why. On Linux a directory of the tree that the build
 renames fails with `EXDEV`. On FreeBSD (`unionfs`) the rename succeeds, but the build sees the
 directory empty under its new name; the local directory stays, with a line on stderr, unless

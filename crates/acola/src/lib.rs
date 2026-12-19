@@ -150,15 +150,17 @@ fn agent_same_path(work: &Path, src: &Path, req: &str) -> Result<(), Box<dyn std
 }
 
 /// `.acola`'s overlay setting, output directories and file globs, for RUN (overlay-mode V1,
-/// V2). An invalid `.acola` gives none: the agent reports it. `-R` never asks for the overlay.
+/// V2). An invalid `.acola` gives none: the agent reports it. `-R` never asks for the overlay,
+/// nor does a host whose entry in `config.toml` has `overlay = false` (freebsd-overlay G7).
 fn tree_outputs(
     plan: Option<acola_tools::Plan>,
     config: &acola_tools::Config,
+    host_overlay: Option<bool>,
     read_only: bool,
 ) -> session::Outputs {
     match plan {
         Some(plan) => session::Outputs {
-            overlay: config.overlay == Some(true) && !read_only,
+            overlay: config.overlay == Some(true) && host_overlay != Some(false) && !read_only,
             dirs: plan.output_dirs,
             globs: plan.output_globs,
         },
@@ -496,7 +498,7 @@ fn run_build(
     for p in plan.iter().flat_map(|p| p.pull_rules().idle()) {
         eprintln!("acola: pull_files `{p}` names nothing in an output directory");
     }
-    let outputs = tree_outputs(plan, &tree_config, read_only);
+    let outputs = tree_outputs(plan, &tree_config, host_config.overlay, read_only);
     // The walk skips the output directories; pull_files names files in them.
     let output_dirs = match breadth {
         0 => Vec::new(),
@@ -556,6 +558,7 @@ fn run_build(
         lanes,
         same_path,
         same_path_explicit: same_path_set == Some(true),
+        host_overlay: host_config.overlay == Some(true),
         dial: {
             let (l, agent) = (launcher.clone(), reach.agent().to_string());
             Some(Box::new(move |socket: &str| {
@@ -1276,7 +1279,7 @@ mod tests {
     use super::{
         Duration, Instant, agent_candidates, breadth_threads, client_path, drop_outputs_hint,
         drop_reasons, exit_or_kill, fuse_line, fuse_queues, fuse_requests_line, install_command,
-        overlay_line, pull_line, store_size,
+        overlay_line, pull_line, store_size, tree_outputs,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1504,6 +1507,21 @@ mod tests {
         );
         assert!(breadth_threads(None, &host(None, Some(5))).is_err());
         assert!(breadth_threads(Some(false), &host(None, Some(5))).is_err());
+    }
+
+    #[test]
+    fn a_host_entry_turns_the_overlay_off() {
+        let t = tempfile::tempdir().unwrap();
+        let config = acola_tools::Config {
+            overlay: Some(true),
+            ..Default::default()
+        };
+        let asks = |host, read_only| {
+            let plan = acola_tools::Plan::without_presets(t.path(), &config).ok();
+            tree_outputs(plan, &config, host, read_only).overlay
+        };
+        assert!(asks(None, false) && asks(Some(true), false));
+        assert!(!asks(Some(false), false) && !asks(None, true));
     }
 
     #[test]

@@ -82,6 +82,8 @@ struct RunCmd {
     pull: Option<PullRules>,
     /// `.acola` asks for the overlay mode (overlay-mode V1).
     overlay: bool,
+    /// The host's entry in the client's `config.toml` has `overlay = true` (freebsd-overlay G7).
+    host_overlay: bool,
     /// The client sends its outputs (it sent `overlay`): the host state is kept (V12).
     host_state: bool,
     /// Output directories and file globs of `.acola` (overlay-mode V2).
@@ -353,6 +355,7 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
                 same_path_explicit: r.same_path_explicit == Some(true),
                 pull,
                 overlay: r.overlay == Some(true),
+                host_overlay: r.host_overlay == Some(true),
                 host_state: r.overlay.is_some(),
                 outputs: r.outputs.iter().flatten().map(|d| d.to_vec()).collect(),
                 output_globs: r
@@ -484,6 +487,14 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     // Before `launch` makes `src`: a tree with `src` was built before.
     samepath::begin(&work)?;
 
+    let refusal = unionfs_refusal(
+        want_overlay,
+        run.host_overlay,
+        platform::UNIONFS_RMDIR_PANICS,
+    );
+    if let Some(line) = refusal {
+        say(h, line);
+    }
     let launch = Launch {
         agent: opts.agent.clone(),
         work: work.clone(),
@@ -491,7 +502,8 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         argv: platform::with_profile(run.argv, &opts.home),
         env: run.env,
         umask: run.umask,
-        overlay: want_overlay,
+        // Refused here, the build runs plain, as when the script refuses the mode.
+        overlay: want_overlay && refusal.is_none(),
         same_path: samepath::Request::new(run.same_path, run.same_path_explicit),
     };
     let mut build = platform::launch(&launch)?;
@@ -770,6 +782,16 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
 }
 
 /// A line on the user's stderr, before the build's output.
+/// The line refusing the overlay mode where unionfs can panic on `rmdir` and the host's entry
+/// in the client's `config.toml` does not turn the mode on (freebsd-overlay G7).
+fn unionfs_refusal(want: bool, host_on: bool, panics: bool) -> Option<&'static str> {
+    (want && panics && !host_on).then_some(
+        "acola: the overlay mode is off on this host: its unionfs can panic on rmdir; \
+         overlay = true in its entry of ~/.config/acola/config.toml turns it on once the \
+         host has the fix",
+    )
+}
+
 fn say(h: &Handle, line: &str) {
     send_io(h, Stream::Stderr, format!("{line}\n").as_bytes());
 }
@@ -944,6 +966,18 @@ mod tests {
         assert_eq!(run(Some(true)), Vec::<u64>::new());
         assert_eq!(run(Some(false)), [1, 2]);
         assert_eq!(run(None), [1, 2]);
+    }
+
+    #[test]
+    fn the_mode_needs_the_unionfs_fix_where_rmdir_panics() {
+        assert!(
+            unionfs_refusal(true, false, true)
+                .unwrap()
+                .contains("overlay = true")
+        );
+        assert_eq!(unionfs_refusal(true, true, true), None);
+        assert_eq!(unionfs_refusal(true, false, false), None);
+        assert_eq!(unionfs_refusal(false, false, true), None);
     }
 
     #[test]

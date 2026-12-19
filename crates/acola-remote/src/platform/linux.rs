@@ -27,6 +27,9 @@ pub const PRIVATE_MOUNTS: bool = true;
 /// client directory is always a removal (freebsd-overlay G5).
 pub const RENAME_LOSES_DIRS: bool = false;
 
+/// No unionfs here (freebsd-overlay G7 is FreeBSD's).
+pub const UNIONFS_RMDIR_PANICS: bool = false;
+
 pub mod samepath;
 
 /// The namespace script: the prototype's, with acola's mount in place of sshfs.

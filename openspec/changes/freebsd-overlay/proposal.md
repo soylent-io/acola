@@ -11,9 +11,10 @@ task 4.3).
 ## What Changes
 
 - On a FreeBSD build host `overlay = true` mounts `unionfs` with the tree's upper directory over
-  the FUSE mount at `src`. Where `unionfs` is not loaded or the upper directory is on a file
-  system without whiteouts (only UFS and tmpfs have them), the build runs in plain mode with the
-  reason, as on a Linux kernel that refuses the overlay.
+  the FUSE mount at `src`. Where `unionfs` is not loaded, the upper directory is not on UFS, or
+  the client's `config.toml` does not say the host's `unionfs` has the `rmdir` fix
+  (`overlay = true` in the host's entry; stock releases panic), the build runs in plain mode with the reason,
+  as on a Linux kernel that refuses the overlay.
 - The agent reads and tidies a `unionfs` upper layer: whiteouts are directory entries of type
   `DT_WHT`, removed by `undelete(2)`; opaque directories carry the `UF_OPAQUE` flag.
 - `unionfs` leaves a whiteout for every removal, also where nothing below shows through: the
@@ -41,6 +42,8 @@ None.
 - Code: `acola-remote` (`overlay.rs`'s disk on FreeBSD and whiteout clearing, the directory
   guard in copy-back, `fs.rs`'s record of directories the kernel opened, `platform/freebsd.rs`'s
   unmount order, `platform/freebsd.sh`'s mount), `tests/smoke/smoke.sh`.
-- Host requirements: `unionfs` loaded at boot (`unionfs_load="YES"`), the upper directory (the
-  home directory) on UFS or tmpfs.
+- Host requirements: `unionfs` loaded at boot (`unionfs_load="YES"`) with the `rmdir` fix, the
+  upper directory (the home directory) on UFS.
+- Protocol: RUN's tag 10 `host_overlay`; `acola-link`'s host settings gain `overlay`, which
+  also turns the mode off for a host.
 - Docs: `docs/usage.md` (overlay mode on FreeBSD, the rename caveat), freebsd-host's spec.

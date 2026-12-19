@@ -287,6 +287,10 @@ protocol! {
             8 => same_path: &'a [u8],
             /// `same_path` was set in `.acola` or `config.toml`, not taken by default.
             9 => same_path_explicit: bool,
+            /// `overlay = true` in the host's entry of `config.toml`: the overlay mode may run
+            /// where the agent needs the host's word for it (change freebsd-overlay G7); absent:
+            /// not given.
+            10 => host_overlay: bool,
         }
         Signal {
             signal: SigNum,

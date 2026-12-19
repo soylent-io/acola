@@ -24,7 +24,9 @@
     EXDEV (overlay-mode Context).
   - A write to one name of a lower hard link leaves the other name's content as it was, as on
     Linux without `index`.
-  - A tmpfs upper directory has whiteouts too; ZFS has none (H6).
+  - A tmpfs upper directory has whiteouts too; ZFS has none (H6). On tmpfs a directory made
+    again over a removed one is not opaque: `rm -r d && mkdir d` through the union shows d's old
+    files again [v] 2026-12-19, 15.2's stock `unionfs.ko`; on UFS it is opaque.
 - The man page's BUGS still says the file system "may destroy data"; the rename above is the
   case found.
 - `rmdir` through the union of a directory that exists only in the lower layer panics the kernel
@@ -41,6 +43,11 @@
     would go. FreeBSD main has the same code (2026-12-18).
   - `rm -r` does not trigger it: its walk looks the directory up first, which makes the shadow
     outside a `DELETE` lookup.
+  - Fixed by redoing the lookup after making the shadow directory (`ERELOOKUP`), sent to
+    FreeBSD; with the fix built as a module, the reproducer, FreeBSD's unionfs tests and stress2's
+    unionfs scripts pass [v] 2026-12-18, the FreeBSD build host. No release has it yet.
+  - A tmpfs upper directory does not panic (tmpfs finds the entry again by name), but is not
+    correct either (above).
 - Shadow directories get the mode of `copymode=traditional` (0777 less the umask), not the lower
   directory's; copy-back sets a client directory's mode from its upper directory (`replay.rs`).
 - `rmdir(2)` through the union reads the lower directory to check that each entry has a whiteout
@@ -51,10 +58,10 @@
 
 ## Goals / Non-Goals
 
-- Goals: overlay-mode's guarantees (V1–V13) on a FreeBSD build host where `unionfs` is loaded and
-  the upper directory has whiteouts; no client directory lost to a rename the kernel mishandles,
-  as far as the agent can tell.
-- Non-goals: ZFS upper directories; a rename that works (the build sees the renamed directory
+- Goals: overlay-mode's guarantees (V1–V13) on a FreeBSD build host where `unionfs` is loaded,
+  has the `rmdir` fix, and the upper directory is on UFS; no client directory lost to a rename
+  the kernel mishandles, as far as the agent can tell.
+- Non-goals: the mode on hosts without the fix; ZFS or tmpfs upper directories; a rename that works (the build sees the renamed directory
   empty); streaming (V3), still undone on Linux too.
 
 ## Decisions
@@ -66,8 +73,10 @@
   `overlay_refused` in `--stats`, as overlay-mode V1's fallback:
   - `unionfs` is loaded (`kldstat -q -m unionfs`): a user cannot load it, and the mount's own
     error would not say so;
-  - the upper directory's file system is UFS or tmpfs (`df -T`): on ZFS removals through the
-    union fail.
+  - the upper directory's file system is UFS (`df -T`): on ZFS removals through the union fail,
+    on tmpfs a directory made again shows its old files (Context).
+- Before both, the agent refuses the mode, as the script would, unless the host's entry in the
+  client's `config.toml` has `overlay = true` (G7).
 - Default options: `copymode=traditional` keeps modes on copy-up (Context); `whiteout` changes
   nothing.
 - The union is global, like the FUSE mount under it: the agent's mount cleanup removes it (G4).
@@ -119,10 +128,24 @@
 ### G6. Host requirements
 
 - `unionfs_load="YES"` in `/boot/loader.conf`, as `fusefs` and `nullfs`; the upper directory under
-  the home directory on UFS or tmpfs.
+  the home directory on UFS; a `unionfs` with the `rmdir` fix (G7).
+
+### G7. The overlay mode per host
+
+- `overlay` in a host's entry of the client's `config.toml`: `false` turns the mode off for the
+  host, on any system (the client does not ask for it); `true` on a FreeBSD host says its
+  `unionfs` has the `rmdir` fix (Context), and the client sends it in RUN (tag 10,
+  `host_overlay`). Without it a FreeBSD agent
+  launches the build in plain mode, with the line naming the setting on stderr and
+  `overlay_refused` in `--stats`: the path of the script's own refusals (G1).
+- The agent cannot tell a fixed module from a stock one: the setting is the administrator's word.
+- Alternatives: a tmpfs upper directory (rejected: no panic, but a directory made again shows its
+  old files); the mode on stock hosts (rejected: an unprivileged build panics the host).
 
 ## Risks / Trade-offs
 
+- [`overlay = true` set on a FreeBSD host without the fix] → a build's `rmdir` of a lower-only directory
+  can panic it; the docs say what the setting asserts.
 - [`unionfs` bugs] → the mode stays opt-in; task 2.2's stress run covers a large build, hard
   links, mmap and the FUSE session ending under the union.
 - [A rename after a listing removes a local directory] → G5's gap, documented.

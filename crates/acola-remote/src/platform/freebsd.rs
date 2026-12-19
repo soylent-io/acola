@@ -23,6 +23,10 @@ pub const PRIVATE_MOUNTS: bool = false;
 /// unionfs renames a directory of the lower layer without its entries (freebsd-overlay G5).
 pub const RENAME_LOSES_DIRS: bool = true;
 
+/// unionfs over UFS can panic on `rmdir` unless the host's kernel has the fix
+/// (freebsd-overlay G7): the mode runs only where the host's entry in the client's `config.toml` has `overlay = true`.
+pub const UNIONFS_RMDIR_PANICS: bool = true;
+
 /// The owner the FUSE file system reports: the agent's user, who owns the mount point, so that
 /// output directories can be mounted over its directories (H8).
 pub fn owner() -> (u32, u32) {

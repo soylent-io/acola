@@ -79,6 +79,8 @@ pub struct Params {
     pub same_path: Option<PathBuf>,
     /// `same_path` was set in `.acola` or `config.toml`.
     pub same_path_explicit: bool,
+    /// `overlay = true` in the host's entry of `config.toml` (change freebsd-overlay G7).
+    pub host_overlay: bool,
     /// Reaches the agent's lane socket; none: no extra lanes.
     pub dial: Option<MakeDial>,
     /// What `.acola` keeps on the host and whether it asks for the overlay mode
@@ -650,6 +652,7 @@ fn run_with(
         log_waits: p.log_waits.then_some(true),
         same_path: p.same_path.as_ref().map(|s| s.as_os_str().as_bytes()),
         same_path_explicit: p.same_path_explicit.then_some(true),
+        host_overlay: p.host_overlay.then_some(true),
         // Always sent: it tells the agent this client sends its outputs.
         overlay: Some(p.outputs.overlay),
         outputs: (!p.outputs.dirs.is_empty()).then(|| {
@@ -1269,6 +1272,7 @@ mod tests {
             lanes: 1,
             same_path: None,
             same_path_explicit: false,
+            host_overlay: false,
             dial: None,
             outputs: Outputs::default(),
             temp_log: None,
@@ -1362,6 +1366,7 @@ mod tests {
                 fuse_queues: Some(0),
                 same_path: Some("/Users/u/proj".into()),
                 same_path_explicit: true,
+                host_overlay: true,
                 ..params(t.path(), false)
             },
             Box::new(stdout.clone()),
@@ -1383,8 +1388,8 @@ mod tests {
             (sub, &b"make"[..], &b"LANG"[..], Some(0o027), Some(true))
         );
         assert_eq!(
-            (r.same_path, r.same_path_explicit),
-            (Some(&b"/Users/u/proj"[..]), Some(true))
+            (r.same_path, r.same_path_explicit, r.host_overlay),
+            (Some(&b"/Users/u/proj"[..]), Some(true), Some(true))
         );
 
         // A read of sub/f, output, and a new file sub/new.

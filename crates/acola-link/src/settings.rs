@@ -12,6 +12,7 @@
 //! fuse_queues = 4                               # readers of /dev/fuse; 0: one per CPU
 //! lanes = 4                                     # lanes of a session, lane 0 included (D4)
 //! same_path = false                             # the build sees the tree at the host path
+//! overlay = false                               # no overlay mode here; FreeBSD: true turns it on
 //!
 //! [hosts.slow]
 //! breadth = false                               # none pushed ahead to this host
@@ -61,6 +62,9 @@ pub struct HostSettings {
     /// The build sees the tree at the client's path (change same-path); `.acola` wins; absent:
     /// on.
     pub same_path: Option<bool>,
+    /// `false` turns the overlay mode off on the host; `true` turns it on on a FreeBSD host, whose
+    /// unionfs then has the `rmdir` fix (change freebsd-overlay G7); absent: on, off on FreeBSD.
+    pub overlay: Option<bool>,
 }
 
 /// A size in bytes: a number of bytes, or a string with a binary multiplier: `"512M"`,
@@ -135,7 +139,7 @@ fn segment(k: &str) -> String {
 
 /// The key paths of `table` other than the top-level `hosts` and, inside it, each host's
 /// `ssh_command`, `connect`, `breadth`, `breadth_threads`, `store_size`, `fuse_queues`,
-/// `lanes` and `same_path`. An unknown table is named once, not walked.
+/// `lanes`, `same_path` and `overlay`. An unknown table is named once, not walked.
 fn unknown_keys(table: &toml::Table) -> Vec<String> {
     let mut out = Vec::new();
     for (k, v) in table {
@@ -156,6 +160,7 @@ fn unknown_keys(table: &toml::Table) -> Vec<String> {
                                 | "fuse_queues"
                                 | "lanes"
                                 | "same_path"
+                                | "overlay"
                         )
                     }) {
                         out.push(format!("hosts.{}.{}", segment(name), segment(key)));
@@ -344,7 +349,7 @@ mod tests {
         assert!(Config::parse("").unwrap().unknown.is_empty());
         let b =
             Config::parse(
-            "[hosts.h]\nbreadth = false\nbreadth_threads = 2\nstore_size = \"8G\"\nfuse_queues = 4\nlanes = 3\nsame_path = false\n",
+            "[hosts.h]\nbreadth = false\nbreadth_threads = 2\nstore_size = \"8G\"\nfuse_queues = 4\nlanes = 3\nsame_path = false\noverlay = true\n",
         )
         .unwrap();
         assert!(b.unknown.is_empty());
@@ -354,6 +359,7 @@ mod tests {
         assert_eq!(b.host("h").fuse_queues, Some(4));
         assert_eq!(b.host("h").lanes, Some(3));
         assert_eq!(b.host("h").same_path, Some(false));
+        assert_eq!(b.host("h").overlay, Some(true));
         let size = |v: &str| Config::parse(&format!("[hosts.h]\nstore_size = {v}\n"));
         assert_eq!(
             size("1048576").unwrap().host("h").store_size,
