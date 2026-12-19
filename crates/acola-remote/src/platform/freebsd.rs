@@ -29,6 +29,10 @@ pub const UNIONFS: bool = true;
 /// (freebsd-host H8).
 pub const KERNEL_OUTPUTS: bool = true;
 
+/// Whether the agent's file system serves the overlay mode's union: here the kernel mounts it,
+/// unionfs (freebsd-overlay).
+pub const AGENT_UNION: bool = false;
+
 /// The owner the FUSE file system reports: the agent's user, who owns the mount point, so that
 /// output directories can be mounted over its directories (H8).
 pub fn owner() -> (u32, u32) {

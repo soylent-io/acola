@@ -51,7 +51,11 @@
   from the host's disk; otherwise, unless the parent's upper directory is opaque, the lower layer
   answers through `Fs`. A directory in both layers is merged.
 - The union holds the `Fs` lookups it made and gives them back when the kernel forgets the node.
-- `Fs`'s invalidations of a lower node reach the kernel for the union node that shows it.
+- No invalidations reach the kernel in the mode, as on Linux (`forward_invals`): `Fs`'s nodes
+  are not the union's.
+- The adapter answers each request on one of a pool of worker threads, since a request that
+  reaches the lower layer waits for the client as `Fs`'s deferred replies do. READDIRPLUS is not
+  asked for: listings take no lookups.
 
 ### U4. Copy-up
 
@@ -60,7 +64,8 @@
   ones' modes, then the entry: a file read whole through `Fs` into a temporary name and renamed,
   with the lower mode and mtime; a symlink with its target; a directory empty.
 - A copy-up blocks the request that needed it until the content has arrived, as a read of the
-  file does.
+  file does. One copy-up runs at a time: two of one file would each rename their copy over the
+  other's.
 - A hard link of the lower layer is broken by a copy-up, as on Linux without `index`.
 
 ### U5. Removal and rename

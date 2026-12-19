@@ -86,7 +86,7 @@
 | PID namespace, `PR_SET_PDEATHSIG` | substitute: process group, descendants, guard (M3) | — |
 | `/etc/passwd` with the host home | not needed | — |
 | Output directories as bind mounts | substitute: served from the host's disk by the agent's file system (change fuse-outputs); before it, they came back to the client like other writes | — |
-| Overlay mode (`overlay = true`) | refused: plain mode | stderr: "the overlay mode is off on this host: macOS has no overlayfs"; `PLAIN` as for any refused overlay |
+| Overlay mode (`overlay = true`) | substitute: the union served by the agent's file system (change macos-overlay); before it, refused | — |
 | `same_path` | refused: the host path (same-path P9) | `--stats` `same_path: off: macOS hosts have no private mount namespace`; stderr when explicit |
 | FUSE over io_uring, `FUSE_NO_OPEN`, passthrough | none (Linux kernel FUSE only) | — |
 | FUSE invalidations | kernel extension: yes [?] task 4.1 (acola sends one only for a stale append); FSKit backend, when supported (task 4.1): none (wiki: "The FUSE notification API is not supported, yet"), so timeouts 0 there | — |

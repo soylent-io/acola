@@ -18,7 +18,11 @@ pub mod replay;
 pub mod samepath;
 pub mod staging;
 pub mod store;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod union;
 pub mod workdir;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod xattr;
 
 #[cfg(test)]
 mod overlay_tests;

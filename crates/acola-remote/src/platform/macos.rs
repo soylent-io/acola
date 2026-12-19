@@ -60,6 +60,10 @@ pub const UNIONFS: bool = false;
 /// unprivileged user (macos-host M4), so the agent's file system serves them (fuse-outputs O1).
 pub const KERNEL_OUTPUTS: bool = false;
 
+/// Whether the agent's file system serves the overlay mode's union: macOS has no union mount for
+/// a user (change macos-overlay U1).
+pub const AGENT_UNION: bool = true;
+
 /// The owner of the file system's files: the host user the agent runs as.
 pub fn owner() -> (u32, u32) {
     // SAFETY: no preconditions.
@@ -530,28 +534,28 @@ mod tests {
     }
 
     #[test]
-    fn the_script_says_plain_and_why_and_runs_the_build() {
+    fn the_script_says_the_mode_and_runs_the_build() {
         let _g = crate::platform::spawn_guard();
-        let w = tempfile::tempdir().unwrap();
-        let (child, mut ours, _alive) = script(w.path(), "overlay", &["sh", "-c", "pwd; echo ran"]);
-        ours.write_all(b"mounted\n").unwrap();
-        assert_eq!(mounted_mode_of(ours), Some(false));
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        assert!(stdout.ends_with("/src/sub\nran\n"), "{stdout}");
-        let stderr = String::from_utf8(out.stderr).unwrap();
-        assert!(
-            stderr.contains("the overlay mode is off on this host"),
-            "{stderr}"
-        );
-        // The agent's file system serves output directories (fuse-outputs O6).
-        assert!(!stderr.contains("output director"), "{stderr}");
-        assert!(!w.path().join("src/target").exists());
-        assert_eq!(
-            fs::read_to_string(w.path().join("overlay/mounted")).unwrap(),
-            "plain\n"
-        );
+        // The agent serves the overlay's union (macos-overlay U1).
+        for (mode, union) in [("overlay", true), ("plain", false)] {
+            let w = tempfile::tempdir().unwrap();
+            let (child, mut ours, _alive) = script(w.path(), mode, &["sh", "-c", "pwd; echo ran"]);
+            ours.write_all(b"mounted\n").unwrap();
+            assert_eq!(mounted_mode_of(ours), Some(union));
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            assert!(stdout.ends_with("/src/sub\nran\n"), "{stdout}");
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(!stderr.contains("overlay mode is off"), "{stderr}");
+            // The agent's file system serves output directories (fuse-outputs O6).
+            assert!(!stderr.contains("output director"), "{stderr}");
+            assert!(!w.path().join("src/target").exists());
+            assert_eq!(
+                fs::read_to_string(w.path().join("overlay/mounted")).unwrap(),
+                format!("{mode}\n")
+            );
+        }
     }
 
     fn mounted_mode_of(s: UnixStream) -> Option<bool> {

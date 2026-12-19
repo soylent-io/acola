@@ -1066,9 +1066,28 @@ fn is_opaque(p: &Path, m: &std::fs::Metadata) -> bool {
         let _ = p;
         m.st_flags() & unionfs::OPAQUE != 0
     }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = m;
+        matches!(crate::xattr::get_path(p, crate::xattr::OPAQUE), Ok(Some(v)) if v == b"y")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
     {
         let _ = (p, m);
+        false
+    }
+}
+
+/// Whether the empty file `p` is a whiteout of the agent's union (change macos-overlay U2).
+fn is_union_whiteout(p: &Path) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return matches!(
+        crate::xattr::get_path(p, crate::xattr::WHITEOUT),
+        Ok(Some(_))
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = p;
         false
     }
 }
@@ -1281,7 +1300,9 @@ impl Disk for RealDisk {
             return Ok(None);
         };
         let t = m.file_type();
-        let kind = if t.is_file() {
+        let kind = if t.is_file() && m.size() == 0 && is_union_whiteout(p) {
+            Kind::Whiteout
+        } else if t.is_file() {
             Kind::File
         } else if t.is_dir() {
             Kind::Dir
@@ -1336,7 +1357,16 @@ impl Disk for RealDisk {
             // SAFETY: a valid C string.
             crate::platform::cvt(unsafe { libc::lchflags(c.as_ptr(), flags.into()) }).map(drop)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsFd;
+            let d = std::fs::File::open(dir)?;
+            match on {
+                true => crate::xattr::set(d.as_fd(), crate::xattr::OPAQUE, b"y"),
+                false => crate::xattr::remove(d.as_fd(), crate::xattr::OPAQUE),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
         {
             let _ = (dir, on);
             Ok(())

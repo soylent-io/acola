@@ -15,9 +15,14 @@ use fuser::{
     ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 
-use crate::fs::{Attr, Done, Errno, Fs, SetAttrs};
+use crate::fs::{Attr, DirItem, Done, Errno, Fs, SetAttrs};
 use crate::meter::{Meter, Op, Timed};
 use crate::outdirs::{OutDirs, is_host};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod union;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use union::UnionFuse;
 
 /// Kernel timeouts of entries and attributes (D10).
 const TTL: Duration = Duration::from_secs(3600);
@@ -651,28 +656,14 @@ impl Filesystem for Fuse {
         _ino: INodeNo,
         fh: FileHandle,
         offset: u64,
-        mut reply: ReplyDirectory,
+        reply: ReplyDirectory,
     ) {
         let _t = self.meter.start(Op::Readdir);
         let items = match is_host(fh.0) {
             true => self.out.readdir(fh.0),
             false => self.fs.readdir(fh.0),
         };
-        let Some(items) = items else {
-            return reply.error(FuseErrno::EBADF);
-        };
-        for (i, it) in items.iter().enumerate().skip(offset as usize) {
-            let name = OsStr::from_bytes(&it.name);
-            if reply.add(
-                INodeNo(it.attr.ino),
-                i as u64 + 1,
-                file_type(it.attr.kind),
-                name,
-            ) {
-                break;
-            }
-        }
-        reply.ok();
+        list(reply, items, offset);
     }
 
     fn readdirplus(
@@ -743,19 +734,9 @@ impl Filesystem for Fuse {
     fn statfs(&self, _req: &Request, ino: INodeNo, reply: ReplyStatfs) {
         let _t = self.meter.start(Op::Statfs);
         // The space builds can write: staging's file system, or an output directory's.
-        let disk = self.out.disk_of(ino.0).unwrap_or(self.fs.staging_dir());
-        let Some(st) = crate::platform::statvfs(disk) else {
-            return reply.statfs(0, 0, 0, 0, 0, 4096, NAME_MAX as u32, 4096);
-        };
-        reply.statfs(
-            st.blocks,
-            st.bfree,
-            st.bavail,
-            st.files,
-            st.ffree,
-            st.bsize as u32,
-            NAME_MAX as u32,
-            st.frsize as u32,
+        statfs(
+            reply,
+            self.out.disk_of(ino.0).unwrap_or(self.fs.staging_dir()),
         );
     }
 
@@ -806,6 +787,42 @@ impl Filesystem for Fuse {
             ),
         );
     }
+}
+
+/// READDIR from a listing's snapshot.
+fn list(mut reply: ReplyDirectory, items: Option<Arc<Vec<DirItem>>>, offset: u64) {
+    let Some(items) = items else {
+        return reply.error(FuseErrno::EBADF);
+    };
+    for (i, it) in items.iter().enumerate().skip(offset as usize) {
+        let name = OsStr::from_bytes(&it.name);
+        if reply.add(
+            INodeNo(it.attr.ino),
+            i as u64 + 1,
+            file_type(it.attr.kind),
+            name,
+        ) {
+            break;
+        }
+    }
+    reply.ok();
+}
+
+/// STATFS of the file system holding `disk`.
+fn statfs(reply: ReplyStatfs, disk: &Path) {
+    let Some(st) = crate::platform::statvfs(disk) else {
+        return reply.statfs(0, 0, 0, 0, 0, 4096, NAME_MAX as u32, 4096);
+    };
+    reply.statfs(
+        st.blocks,
+        st.bfree,
+        st.bavail,
+        st.files,
+        st.ffree,
+        st.bsize as u32,
+        NAME_MAX as u32,
+        st.frsize as u32,
+    );
 }
 
 /// A reply callback that records its request's time when it is done with.

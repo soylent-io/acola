@@ -30,6 +30,10 @@ pub const UNIONFS: bool = false;
 /// the namespace.
 pub const KERNEL_OUTPUTS: bool = true;
 
+/// Whether the agent's file system serves the overlay mode's union: here the kernel mounts it,
+/// overlayfs (overlay-mode V1).
+pub const AGENT_UNION: bool = false;
+
 pub mod samepath;
 
 /// The namespace script: the prototype's, with acola's mount in place of sshfs.

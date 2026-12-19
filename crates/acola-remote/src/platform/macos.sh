@@ -2,8 +2,8 @@
 # of its own as
 #   sh -c SCRIPT acola-build AGENT WORK MODE SAME_PATH CWD CMD...
 # WORK/src is the tree's macFUSE mount. On fd 3 the agent says `mounted` once the mount is up, or
-# why it failed; the script answers with the mode the build got, always `plain` here
-# (overlay-mode V1), also left in `$work/overlay/mounted`. fd 4 is the guard's pipe.
+# why it failed; the script answers with the mode the build got (overlay-mode V1), also left in
+# `$work/overlay/mounted`. fd 4 is the guard's pipe.
 set -eu
 agent=$1 work=$2 mode=$3 same_path=$4 cwd=$5
 shift 5
@@ -31,10 +31,10 @@ for old in .acola-scratch .acola.toml; do
 		echo "acola: $old is no longer read; output_dirs and the settings go in .acola (TOML)" >&2
 done
 
-[ "$mode" != overlay ] ||
-	echo "acola: the overlay mode is off on this host: macOS has no overlayfs" >&2
-printf 'plain\n' >"$work/overlay/mounted"
-printf 'plain\n' >&3
+# The agent's file system serves the overlay mode's union itself (change macos-overlay U1).
+[ "$mode" = overlay ] || mode=plain
+printf '%s\n' "$mode" >"$work/overlay/mounted"
+printf '%s\n' "$mode" >&3
 exec 3>&-
 
 base=$("$agent" agent --same-path "$work" "$src" "$same_path")

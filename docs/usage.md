@@ -104,10 +104,10 @@ A macOS build host (macOS 12 or later; Intel or Apple silicon) needs instead:
   is not supported yet.
 - Remote Login for ssh, or a connect command.
 - What macOS hosts lack: as on FreeBSD, the tree's mount is visible to your user's other
-  processes, builds of one tree run one at a time, and the overlay mode and the client's path are
-  off; a build process that leaves the build's process group and outlives its parent escapes the
+  processes, builds of one tree run one at a time, and the client's path is off; a build process that leaves the build's process group and outlives its parent escapes the
   end of the build. Output directories stay on the host's disk as on Linux; the agent's file
-  system serves them, so their files cost a FUSE request each instead of a mount's speed.
+  system serves them, so their files cost a FUSE request each instead of a mount's speed. The
+  agent's file system also serves the overlay mode's union (below).
 
 Nothing is installed on the host but the agent; it keeps its state in `~/.acola/`.
 
@@ -255,8 +255,8 @@ pull_files = [
 
 ### Overlay mode
 
-On a Linux or FreeBSD build host, `overlay = true` in `.acola` runs the build on an overlay over
-the tree instead (off by default). The build's writes stay on the host until it ends, then come back.
+On a Linux, FreeBSD or macOS build host, `overlay = true` in `.acola` runs the build on an overlay
+over the tree instead (off by default). The build's writes stay on the host until it ends, then come back.
 Host outputs can be file globs as well as directories:
 
 ```toml
@@ -268,7 +268,8 @@ File globs apply only in this mode; without it their files come back. `overlay =
 host's entry of `~/.config/acola/config.toml` turns the mode off for that host; on FreeBSD it is
 off unless the entry has `overlay = true` (below). Where the host refuses the
 overlay, the build runs without it and says why. On Linux a directory of the tree that the build
-renames fails with `EXDEV`. On FreeBSD (`unionfs`) the rename succeeds, but the build sees the
+renames fails with `EXDEV`, as on macOS, where the agent's file system is the overlay and its
+results come back only at the build's end. On FreeBSD (`unionfs`) the rename succeeds, but the build sees the
 directory empty under its new name; the local directory stays, with a line on stderr, unless
 the build listed it first: then it is removed here, as after `rm -r`.
 

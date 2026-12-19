@@ -46,7 +46,8 @@
   power loss on either side, the next build starts from a known state, no torn file replaces a
   good local file, and no local edit stays hidden behind the host's copy of a file that comes
   back.
-- Non-goals: the mode on FreeBSD or macOS hosts (no overlayfs; staging stays); privileged
+- Non-goals: the mode on FreeBSD or macOS hosts (no overlayfs; changes freebsd-overlay and
+  macos-overlay bring it there); privileged
   overlay features (`redirect_dir`, `metacopy`, `index`); two builds of one tree at once in the
   mode.
 

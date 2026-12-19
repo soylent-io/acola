@@ -480,9 +480,10 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     for line in started.lines() {
         say(h, &line);
     }
-    // Where the kernel keeps no output directories there is no overlay either: a build that asked
-    // for one runs plain, with them served.
-    let host_outputs = match platform::KERNEL_OUTPUTS {
+    // Where the agent serves the overlay's union, the mode's upper layer holds output
+    // directories too (change macos-overlay U7).
+    let union = want_overlay && platform::AGENT_UNION;
+    let host_outputs = match platform::KERNEL_OUTPUTS || union {
         true => Default::default(),
         false => serve_outputs(h, &paths, &run.outputs, opts.read_only, &mut replay())?,
     };
@@ -517,9 +518,6 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         script: build.child.id(),
         work: &launch.work,
     };
-    let fuse_fs = crate::fuse::Fuse::new(fs.clone(), host_outputs);
-    let fuse_skipped = fuse_fs.skipped.clone();
-    let fuse_meter = fuse_fs.meter.clone();
     let queues = s.fuse_queues.get().copied().unwrap_or(1);
     let mut config = fuser::Config::default();
     config.n_threads = Some(queues);
@@ -532,33 +530,38 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     {
         config.io_uring = cfg!(target_os = "linux");
     }
-    let session = fuser::Session::from_fd(
-        fuse_fs,
-        build.fuse.try_clone()?,
-        fuser::SessionACL::All,
-        config,
-    )?;
-    #[cfg(acola_fuse_uring)]
-    let rings = session.io_uring_rings();
-    #[cfg(not(acola_fuse_uring))]
-    let rings = 0;
-    // Invalidations leave from a thread of their own: the kernel may hold the pages they drop
-    // until a request is answered (fuse-no-open N5).
-    let notifier = session.notifier();
-    let (inval, invals) = std::sync::mpsc::channel::<u64>();
-    fs.set_inval(inval);
+    let fd = build.fuse.try_clone()?;
+    let served = match union {
+        true => serve_union(&fs, &paths.upper(), fd, config)?,
+        false => {
+            let f = crate::fuse::Fuse::new(fs.clone(), host_outputs);
+            let (skipped, meter) = (f.skipped.clone(), f.meter.clone());
+            serve(f, fd, config, skipped, meter)?
+        }
+    };
+    let Served {
+        skipped: fuse_skipped,
+        meter: fuse_meter,
+        rings,
+        notifier,
+        thread: fuse,
+    } = served;
     let got = Arc::new(OnceLock::<bool>::new());
-    let inval_got = got.clone();
-    thread::Builder::new()
-        .name("acola-inval".into())
-        .spawn(move || {
-            forward_invals(invals, &inval_got, |ino| {
-                let _ = notifier.inval_inode(fuser::INodeNo(ino), 0, -1);
-            })
-        })?;
-    let fuse = thread::Builder::new()
-        .name("acola-fuse".into())
-        .spawn(move || session.run())?;
+    // Invalidations leave from a thread of their own: the kernel may hold the pages they drop
+    // until a request is answered (fuse-no-open N5). The union's nodes are not `Fs`'s, and the
+    // mode sends none (V9).
+    if !union {
+        let (inval, invals) = std::sync::mpsc::channel::<u64>();
+        fs.set_inval(inval);
+        let inval_got = got.clone();
+        thread::Builder::new()
+            .name("acola-inval".into())
+            .spawn(move || {
+                forward_invals(invals, &inval_got, |ino| {
+                    let _ = notifier.inval_inode(fuser::INodeNo(ino), 0, -1);
+                })
+            })?;
+    }
     // The namespace script says which mode it mounted once the FUSE session serves the
     // overlay's lookups. A build refused the overlay runs as a plain one: it shares the tree's
     // lock, and its results need no sync on the client (V1, V5, V8).
@@ -899,6 +902,65 @@ fn fuse_queues(asked: Option<u32>, cpus: usize) -> usize {
 }
 
 /// Why the FUSE session ended, if not cleanly: its error, or its panic's message.
+/// A FUSE session being served.
+struct Served {
+    skipped: Arc<std::sync::Mutex<Vec<String>>>,
+    meter: Arc<crate::meter::Meter>,
+    rings: usize,
+    notifier: fuser::Notifier,
+    thread: thread::JoinHandle<io::Result<()>>,
+}
+
+/// Serves the overlay mode's union of `fs` and `upper` (change macos-overlay U1).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn serve_union(
+    fs: &Arc<Fs>,
+    upper: &Path,
+    fd: std::os::fd::OwnedFd,
+    config: fuser::Config,
+) -> io::Result<Served> {
+    let u = crate::union::Union::new(fs.clone(), upper)?;
+    let f = crate::fuse::UnionFuse::new(Arc::new(u))?;
+    let (skipped, meter) = (f.skipped.clone(), f.meter.clone());
+    serve(f, fd, config, skipped, meter)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn serve_union(
+    _: &Arc<Fs>,
+    _: &Path,
+    _: std::os::fd::OwnedFd,
+    _: fuser::Config,
+) -> io::Result<Served> {
+    unreachable!("the kernel mounts the union here (platform::AGENT_UNION)")
+}
+
+/// Serves the kernel's requests on `fd` with `f`, on a thread of its own.
+fn serve<F: fuser::Filesystem + Send + 'static>(
+    f: F,
+    fd: std::os::fd::OwnedFd,
+    config: fuser::Config,
+    skipped: Arc<std::sync::Mutex<Vec<String>>>,
+    meter: Arc<crate::meter::Meter>,
+) -> io::Result<Served> {
+    let session = fuser::Session::from_fd(f, fd, fuser::SessionACL::All, config)?;
+    #[cfg(acola_fuse_uring)]
+    let rings = session.io_uring_rings();
+    #[cfg(not(acola_fuse_uring))]
+    let rings = 0;
+    let notifier = session.notifier();
+    let thread = thread::Builder::new()
+        .name("acola-fuse".into())
+        .spawn(move || session.run())?;
+    Ok(Served {
+        skipped,
+        meter,
+        rings,
+        notifier,
+        thread,
+    })
+}
+
 fn fuse_end(r: thread::Result<io::Result<()>>) -> Option<String> {
     match r {
         Ok(Ok(())) => None,
