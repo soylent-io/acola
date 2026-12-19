@@ -39,4 +39,4 @@ the SwiftPM toolchain and macOS SDK for cross builds. Everything else is unit te
 
 ## 7. Later environments
 
-- [ ] 7.1 FreeBSD and macOS build hosts (no inotify; end scan only): verify the smoke suite's checks of 5.1 and 5.2 pass there
+- [x] 7.1 FreeBSD and macOS build hosts (no inotify; end scan only): verify the smoke suite's checks of 5.1 and 5.2 pass there (2026-12-19: all pull_files checks pass on a FreeBSD 15.2 and a macOS 26 build host)
