@@ -931,14 +931,15 @@ fn pull_line(stats: &[(String, u64)]) -> Option<String> {
     let get = |name: &str| stats.iter().find(|(n, _)| n == name).map(|&(_, v)| v);
     let sent = get("pull_sent")?;
     let stat = |name: &str| get(name).unwrap_or(0);
+    // An older agent does not count round trips.
+    let trips = (get("pull_round_trips").map(|n| format!(", {n} round trips"))).unwrap_or_default();
     Some(format!(
-        "pulled: {sent} sent ({:.1} MB), {} unchanged, {} removed, {} left (changed locally), {} failed, {} round trips",
+        "pulled: {sent} sent ({:.1} MB), {} unchanged, {} removed, {} left (changed locally), {} failed{trips}",
         stat("pull_bytes") as f64 / 1e6,
         stat("pull_unchanged"),
         stat("pull_removed"),
         stat("pull_left"),
         stat("pull_failed"),
-        stat("pull_round_trips")
     ))
 }
 
@@ -1337,7 +1338,7 @@ mod tests {
     #[test]
     fn the_pull_line_shows_only_after_a_pull() {
         assert_eq!(pull_line(&[("uploads".into(), 3)]), None);
-        let stats: Vec<(String, u64)> = [
+        let mut stats: Vec<(String, u64)> = [
             ("pull_sent", 2),
             ("pull_bytes", 4_500_000),
             ("pull_unchanged", 7),
@@ -1348,7 +1349,13 @@ mod tests {
         .collect();
         assert_eq!(
             pull_line(&stats).unwrap(),
-            "pulled: 2 sent (4.5 MB), 7 unchanged, 0 removed, 1 left (changed locally), 0 failed, 0 round trips"
+            "pulled: 2 sent (4.5 MB), 7 unchanged, 0 removed, 1 left (changed locally), 0 failed"
+        );
+        stats.push(("pull_round_trips".into(), 2));
+        assert!(
+            pull_line(&stats)
+                .unwrap()
+                .ends_with("0 failed, 2 round trips")
         );
     }
 

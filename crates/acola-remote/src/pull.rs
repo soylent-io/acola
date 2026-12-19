@@ -61,8 +61,8 @@ pub trait Client {
     fn remove(&mut self, rel: &[u8]) -> io::Result<()>;
     /// Removes the directory `rel` if it is empty; false when it is not, or is not there.
     fn remove_dir_if_empty(&mut self, rel: &[u8]) -> io::Result<bool>;
-    /// Calls so far that waited for the client's answer: round trips (P5).
-    fn waits(&self) -> u64 {
+    /// Requests sent to the client so far, by anyone: the pull's round trips (P5).
+    fn requests(&self) -> u64 {
         0
     }
 }
@@ -77,8 +77,10 @@ pub struct Counts {
     /// Removed on the host, changed locally: kept.
     pub left: u64,
     pub failed: u64,
-    /// Waits for the client's answer during the pull.
+    /// Requests the pull sent to the client.
     pub round_trips: u64,
+    /// Stopped by a signal, with this many files not pulled or removals held.
+    pub stopped: Option<u64>,
 }
 
 impl Counts {
@@ -109,10 +111,23 @@ pub fn pull(
     client: &mut dyn Client,
     warn: &mut dyn FnMut(String),
 ) -> Counts {
+    pull_until(work, rules, dropped, client, warn, &|| false)
+}
+
+/// `pull` that ends between files once `stop` says so (a Ctrl-C): the files left and the
+/// removals wait for the next build, their manifest entries kept.
+pub fn pull_until(
+    work: &Path,
+    rules: &PullRules,
+    dropped: &[Vec<u8>],
+    client: &mut dyn Client,
+    warn: &mut dyn FnMut(String),
+    stop: &dyn Fn() -> bool,
+) -> Counts {
     let path = manifest_path(work);
     let mut old = read_manifest(&path).unwrap_or_default();
     old.retain(|rel, _| !dropped.contains(rel));
-    let waits = client.waits();
+    let requests = client.requests();
     let mut found = Vec::new();
     for dir in rules.dirs() {
         scan(work, rules, dir, &mut found, warn);
@@ -125,7 +140,12 @@ pub fn pull(
     found.sort_by(|a, b| a.0.cmp(&b.0));
     let mut counts = Counts::default();
     let mut new = Manifest::new();
-    for (rel, entry) in found {
+    let total = found.len();
+    for (i, (rel, entry)) in found.into_iter().enumerate() {
+        if stop() {
+            counts.stopped = Some((total - i) as u64);
+            break;
+        }
         match put(work, client, &rel, &entry, &mut counts) {
             Ok(()) => {
                 new.insert(rel, entry);
@@ -142,7 +162,7 @@ pub fn pull(
         if new.contains_key(rel) {
             continue;
         }
-        match removed(work, rules, client, rel, entry) {
+        match removed(work, rules, client, rel, entry, stop) {
             Ok(Gone::Removed) => {
                 counts.removed += 1;
                 emptied.extend(parent_below(rules, path_of(rel)));
@@ -156,6 +176,10 @@ pub fn pull(
             }
             Ok(Gone::Forgotten) => {}
             Ok(Gone::Kept) => {
+                new.insert(rel.clone(), entry.clone());
+            }
+            Ok(Gone::Held) => {
+                *counts.stopped.get_or_insert(0) += 1;
                 new.insert(rel.clone(), entry.clone());
             }
             Err(e) => {
@@ -179,7 +203,7 @@ pub fn pull(
     {
         warn(format!("pull: {}: {e}", path.display()));
     }
-    counts.round_trips = client.waits() - waits;
+    counts.round_trips = client.requests() - requests;
     counts
 }
 
@@ -322,6 +346,8 @@ enum Gone {
     Forgotten,
     /// Still on the host and pulled, but not pulled this time (an error): kept in the manifest.
     Kept,
+    /// To remove, but a signal came: kept in the manifest for the next build.
+    Held,
 }
 
 /// A file pulled before and not pulled now: removed locally when the build removed it, it would
@@ -332,6 +358,7 @@ fn removed(
     client: &mut dyn Client,
     rel: &[u8],
     entry: &Entry,
+    stop: &dyn Fn() -> bool,
 ) -> io::Result<Gone> {
     let path = path_of(rel);
     // Kept by a file glob, which applies only in the overlay mode: not this session's to judge.
@@ -352,6 +379,9 @@ fn removed(
     };
     if !has(client, rel, Some(&seen), entry)? {
         return Ok(Gone::Left);
+    }
+    if stop() {
+        return Ok(Gone::Held);
     }
     client.remove(rel)?;
     Ok(Gone::Removed)

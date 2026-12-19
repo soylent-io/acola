@@ -621,9 +621,16 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     // The FUSE thread and its descriptor, until the session ends.
     let mut fuse = Some((fuse, build.fuse));
     let mut fuse_ended: Option<Instant> = None;
+    // Each reap first clears the group under the signal's lock, so a late signal never reaches
+    // a group or pid that may be reused.
+    let forget = || s.signal.lock().unwrap().0 = None;
     let status = loop {
-        if let Some(st) = build.child.try_wait()? {
-            break Some(st);
+        {
+            let mut g = s.signal.lock().unwrap();
+            if let Some(st) = build.child.try_wait()? {
+                g.0 = None;
+                break Some(st);
+            }
         }
         if let Some((f, fd)) = fuse.take_if(|(f, _)| f.is_finished()) {
             report(&fs, fuse_end(f.join()));
@@ -637,16 +644,20 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
             // Said even when the session ended cleanly, as after an abort through fusectl.
             let why = "the FUSE session ended during the build; killing it";
             report(&fs, Some(why.into()));
+            forget();
             platform::kill_build(&mut build.child);
             break Some(build.child.wait()?);
         }
         let signalled = s.signal.lock().unwrap().1.is_some();
         if s.lost(h) {
+            forget();
             platform::kill_build(&mut build.child);
             let _ = build.child.wait();
             break None;
         }
         if signalled {
+            // The build has its signal; a second one is not forwarded.
+            forget();
             let deadline = Instant::now() + platform::KILL_AFTER;
             while Instant::now() < deadline && build.child.try_wait()?.is_none() {
                 thread::sleep(Duration::from_millis(10));
@@ -658,6 +669,9 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(10));
     };
+    // A signal, during the build or after it, also stops the copy-back and the pull; the client
+    // forwards only one.
+    let signal = || s.signal.lock().unwrap().1;
     drop(end);
     // A process that left the build may still hold its output; on macOS, without a PID namespace
     // or a reaper, nothing ends it. Waits while the output moves or waits for the link.
@@ -678,13 +692,6 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
             "acola: a process that left the build holds its output; not waiting for it",
         );
     }
-    // A signal from now on is for the copy-back and the pull, not the build: they stop.
-    let late_signal = {
-        let mut g = s.signal.lock().unwrap();
-        g.0 = None;
-        g.1 = None;
-        || s.signal.lock().unwrap().1
-    };
     if let Some((f, fd)) = fuse {
         drop(fd);
         report(&fs, fuse_end(f.join()));
@@ -704,7 +711,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         } else {
             // Paced to the uploads, so a signal leaves at most a few seconds of them to finish.
             let stop = || loop {
-                if late_signal().is_some() || h.stopped() {
+                if signal().is_some() || h.stopped() {
                     break true;
                 }
                 if fs.upload_backlog() < COPY_BACK_AHEAD {
@@ -732,9 +739,8 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     // What `pull_files` names comes back as results of the build, before they finish.
     // In the overlay mode, files kept by file globs come back too (change pull-files P8), once
     // the start's kept check ran: else a host copy older than the local file could win.
-    let pull_cut = late_signal().filter(|_| run.pull.is_some() && !opts.read_only);
     let pulled = (run.pull.as_ref())
-        .filter(|_| !opts.read_only && pull_cut.is_none())
+        .filter(|_| !opts.read_only)
         .map(|rules| {
             let globs: Vec<String> = (run.output_globs.iter())
                 .filter_map(|g| String::from_utf8(g.clone()).ok())
@@ -748,13 +754,21 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
             };
             let stopped = || s.lost(h);
             let mut client = Replay::new(&fs, &stopped);
-            crate::pull::pull(
+            let c = crate::pull::pull_until(
                 &launch.work,
                 &rules,
                 &started.kept_dropped,
                 &mut client,
                 &mut |w| warn(w),
-            )
+                &|| signal().is_some(),
+            );
+            if let Some(n) = c.stopped {
+                say(
+                    h,
+                    &format!("acola: pull stopped with {n} to go; the next build finishes it"),
+                );
+            }
+            c
         });
 
     // Results: every written file journaled and uploaded, then EXIT after the last frame.
@@ -794,9 +808,11 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         .collect();
     // What the build got for the client's path; nothing when the namespace never said.
     let same_path = samepath::outcome(&work).map(|got| format!("{}{got}", acola_proto::SAME_PATH));
-    // Copy-back or the pull stopped by a signal after the build: the session ends as
-    // interrupted, as the build would.
-    let late = pull_cut.or(late_signal().filter(|_| back.as_ref().is_some_and(|b| b.stopped)));
+    // Copy-back or the pull stopped by a signal: the session ends as interrupted, whatever
+    // the build's own status.
+    let cut = back.as_ref().is_some_and(|b| b.stopped)
+        || pulled.as_ref().is_some_and(|c| c.stopped.is_some());
+    let late = signal().filter(|_| cut);
     h.send(Job::message(&RemoteMsg::Exit(Exit {
         code: status.code().filter(|_| late.is_none()),
         signal: late.or(status.signal()).map(|s| s as u32),

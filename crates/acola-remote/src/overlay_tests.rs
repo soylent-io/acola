@@ -690,6 +690,23 @@ fn a_signal_stops_copy_back_between_entries() {
     assert_eq!(c.get("c"), Some(&b"c"[..]));
 }
 
+/// A signal already there (Ctrl-C during the build) stops copy-back before its first entry,
+/// a directory included: nothing reaches the client.
+#[test]
+fn a_signal_during_the_build_sends_nothing() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[]);
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_write(&up("gen/x"), b"x");
+    let r = h
+        .copy_back_until(&mut c, &|_| Base::Absent, &|| true)
+        .unwrap();
+    assert_eq!((r.stopped, r.sent, r.left), (true, 0, 1), "{r:?}");
+    assert_eq!(c.get("gen/x"), None);
+    assert!(d.exists(&up("gen/x")));
+}
+
 /// A host power loss mid-build: the lost session's results are never sent, even the ones
 /// whose content survived; host outputs stay. One the client got before the loss is not listed.
 #[test]

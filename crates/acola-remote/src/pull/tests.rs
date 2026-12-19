@@ -236,6 +236,46 @@ fn a_directory_pattern_takes_the_bundle_and_a_symlink_stays_one() {
     assert_eq!((n.sent, n.unchanged), (0, 3));
 }
 
+/// A signal stops the pull between files: what is left, and every removal, waits for the
+/// next pull.
+#[test]
+fn a_stopped_pull_leaves_the_rest_to_the_next() {
+    let h = Host::new(&["target"]);
+    h.write("target/release/gone", "g", 0o755);
+    let rules = h.rules(r#"pull_files = ["target/release"]"#);
+    let mut c = Fake::default();
+    h.pull(&rules, &mut c);
+    c.take_log();
+
+    fs::remove_file(h.path("target/release/gone")).unwrap();
+    for f in ["a", "b", "c"] {
+        h.write(&format!("target/release/{f}"), f, 0o755);
+    }
+    let asked = std::cell::Cell::new(0);
+    let stop = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 1
+    };
+    let n = pull_until(h.work.path(), &rules, &[], &mut c, &mut |_| {}, &stop);
+    // `b` and `c` not pulled, the removal of `gone` held.
+    assert_eq!((n.sent, n.removed, n.stopped), (1, 0, Some(3)), "{n:?}");
+    assert_eq!(c.take_log(), ["put target/release/a"]);
+    assert_eq!(c.file("target/release/gone"), Some(&b"g"[..]));
+
+    let (n, _) = h.pull(&rules, &mut c);
+    assert_eq!((n.sent, n.unchanged, n.removed, n.stopped), (2, 1, 1, None));
+    assert_eq!(c.file("target/release/c"), Some(&b"c"[..]));
+    assert_eq!(c.file("target/release/gone"), None);
+
+    // A signal with nothing to pull still leaves the removals.
+    for f in ["a", "b", "c"] {
+        fs::remove_file(h.path(&format!("target/release/{f}"))).unwrap();
+    }
+    let n = pull_until(h.work.path(), &rules, &[], &mut c, &mut |_| {}, &|| true);
+    assert_eq!((n.removed, n.stopped), (0, Some(3)), "{n:?}");
+    assert_eq!(c.file("target/release/a"), Some(&b"a"[..]));
+}
+
 #[test]
 fn removals_follow_the_build_while_the_local_copy_is_acolas() {
     // Scenarios "Build removes an output", "Local copy changed" and "Pattern taken out".

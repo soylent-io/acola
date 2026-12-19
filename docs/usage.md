@@ -121,16 +121,19 @@ acola [--stats] [--trace-out FILE] [-R] [--keep-setid] [--ssh CMD | --connect CM
   `/dev/null`. The tree root is the nearest directory up with a regular file
   `.acola` (a directory of that name, such as `~/.acola`, does not count), else the top of the
   git work tree, else the current directory.
-- acola's exit status is the build's, 128 + N when signal N ended it (255 for N of 127 or more),
-  70 when a result or the build's output could not be written locally (what failed goes to
-  standard error; a closed pipe, as in `acola … | head`, is not a failure), and 255 when the
+- acola's exit status is the build's, 128 + N when signal N ended it or stopped the copy-back
+  or the pull after it (255 for N of 127 or more), 70 when a result or the build's output could
+  not be written locally (what failed goes to standard error; a closed pipe, as in
+  `acola … | head`, is not a failure), and 255 when the
   connection was lost, the agent sent an exit code outside 0–255, or acola failed here before
   the build ran (for example, it could not start its threads). A lost connection takes
   precedence; then 70, which replaces the build's status even when the build failed. A command
   that does not exist on the host gives 127.
 - Ctrl-C, SIGTERM and SIGHUP go to the build's processes; whatever runs on 1 s later is killed.
-  A second one ends acola at once (255): files still waiting for content are listed; queued
-  results are dropped.
+  The same signal, during the build or after it, also stops the overlay mode's copy-back and
+  the pull of `pull_files`, between two files: what is left waits for the next build. A second
+  one ends acola at once (255): files still waiting for content are listed; queued results are
+  dropped.
 - `-R` serves the tree read-only: writes fail with EROFS, and nothing changes locally; acola
   refuses any result the agent sends and exits 255.
 - Outputs arrive without setuid and setgid: the build host must not make a program here that
@@ -238,7 +241,8 @@ pull_files = [
   directory above it, decides. `push_files` takes `!` too.
 - Only files in output directories come back; acola warns of a pattern that names nothing there.
   Symlinks come back as symlinks.
-- Files are made again by the agent once the build has exited, and applied as any other result:
+- Files are made again by the agent once the build has exited, and applied as any other result
+  (a signal stops this between files; the next build pulls the rest and does the removals):
   a local file changed during the build is kept and the build's goes beside it (exit 70). A file
   the client already has with the same size, mtime and permissions is not sent again.
 - A pulled file the build removed is removed locally while the local copy is still the one that

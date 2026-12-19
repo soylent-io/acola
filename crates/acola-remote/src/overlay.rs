@@ -396,11 +396,11 @@ impl Report {
                 show(rel)
             )
         });
-        let stopped = self.stopped.then(|| {
-            format!(
-                "acola: copy-back stopped: {} results wait on the host; the next build settles them",
-                self.left
-            )
+        let stopped = self.stopped.then(|| match self.left {
+            0 => "acola: copy-back stopped; the next build settles the directories left".into(),
+            n => format!(
+                "acola: copy-back stopped: {n} results wait on the host; the next build settles them"
+            ),
         });
         (conflicts.chain(failed).chain(unsupported))
             .chain(dirs_kept)
@@ -478,7 +478,7 @@ pub struct Report {
     /// Client directories the build renamed or removed without listing them, where a rename
     /// loses a directory's content (unionfs): they stayed (change freebsd-overlay G5).
     pub dirs_kept: Vec<Vec<u8>>,
-    /// Stopped by a signal after the build, with `left` results not sent.
+    /// Stopped by a signal, with `left` results not sent (directories not counted).
     pub stopped: bool,
     pub left: usize,
 }
@@ -660,7 +660,7 @@ impl<'a, D: Disk> Host<'a, D> {
         self.copy_back_until(client, bases, &|| false)
     }
 
-    /// `copy_back` that ends between entries once `stop` says so (a Ctrl-C after the build):
+    /// `copy_back` that ends between entries once `stop` says so (a Ctrl-C):
     /// the entries left wait, with their base records, for the next session's reconcile.
     pub fn copy_back_until(
         &mut self,
@@ -754,6 +754,7 @@ impl<'a, D: Disk> Host<'a, D> {
             if self.was_sent(p) {
                 continue;
             }
+            // Before directories too: an opaque one replaces what the client has.
             if stop() {
                 r.left = (pending[i..].iter())
                     .filter(|p| p.meta.kind != Kind::Dir && !self.was_sent(p))

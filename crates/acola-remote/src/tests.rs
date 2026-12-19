@@ -687,6 +687,21 @@ fn results_wait_for_a_file_being_hashed() {
     assert!(t.fs.results_done());
 }
 
+/// Copy-back's pacing counts what will upload: not a file deleted while still open.
+#[test]
+fn the_upload_backlog_leaves_out_files_without_names() {
+    let t = setup();
+    listed(&t, &[]);
+    let (_, fh) = write_file(&t, "big", &vec![1u8; 2 << 20]);
+    t.fs.release(fh);
+    assert_eq!(t.fs.upload_backlog(), 2 << 20);
+    let (_, open) = write_file(&t, "tmp", &vec![1u8; 1 << 20]);
+    assert_eq!(t.fs.upload_backlog(), 3 << 20);
+    op(|d| t.fs.unlink(ROOT, b"tmp", false, d)).unwrap();
+    assert_eq!(t.fs.upload_backlog(), 2 << 20);
+    t.fs.release(open);
+}
+
 #[test]
 fn a_changed_hashed_output_is_sent_when_asked() {
     let t = setup();
@@ -1814,6 +1829,19 @@ fn a_file_created_where_the_kernel_opens_files_itself_has_no_handle() {
 
 // ---- pull-files: the pull through the file system ----
 
+/// A pull's round trips are the requests the file system sends to the client.
+#[test]
+fn replay_counts_the_requests_to_the_client() {
+    use crate::pull::Client as _;
+    let t = setup();
+    let stopped = || false;
+    let client = crate::replay::Replay::new(&t.fs, &stopped);
+    assert_eq!(client.requests(), 0);
+    let _rx = lookup(&t.fs, ROOT, "x");
+    req_of(&t.up.take(), "GETDIR");
+    assert_eq!(client.requests(), 1);
+}
+
 #[test]
 fn a_pull_comes_back_as_results_and_goes_when_the_build_removes_it() {
     pull_through_the_file_system(false);
@@ -1842,7 +1870,8 @@ fn pull_through_the_file_system(no_open: bool) {
     };
 
     let n = pull();
-    assert_eq!((n.sent, n.bytes), (1, 3));
+    // `target` is listed: nothing asked of the client.
+    assert_eq!((n.sent, n.bytes, n.round_trips), (1, 3, 0));
     uploads(&t);
     let sent = names(&t.up.take());
     for m in ["MKDIR", "CREATE", "CLOSE_WRITE"] {

@@ -39,10 +39,19 @@ what it names, and the last entry that matches a file SHALL decide.
 Pulled files SHALL be sent once the build has ended, from a scan of the output directories, and
 acola SHALL exit only after they are applied. On a build host that can watch its output
 directories, a pulled file SHALL also be sent 100 ms after its last close, before the build ends.
+A signal, during the build, the overlay mode's copy-back or the pull, SHALL stop the pull between
+files: the files not yet sent and the removals not yet made SHALL wait for the next build.
 
 #### Scenario: Before the build exits
 - **WHEN** a build on a Linux build host writes a pulled file and then sleeps 5 s before it exits
 - **THEN** the file is in the local tree before the build exits
+
+#### Scenario: Ctrl-C
+- **WHEN** the user presses Ctrl-C once during the build, copy-back or the pull, and builds
+  again
+- **THEN** a signal during the build removes no local copy, acola ends as interrupted when
+  the pull held files or removals back, and the second build pulls the files and makes the
+  removals the first did not
 
 #### Scenario: Watcher overflow
 - **WHEN** the watcher overflows during a build

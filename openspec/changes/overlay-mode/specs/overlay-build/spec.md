@@ -67,6 +67,12 @@ step SHALL be repeatable.
   before the second build starts every result is in the local tree, and nothing it copied
   back is left in the upper layer
 
+#### Scenario: Ctrl-C during the build
+- **WHEN** the user presses Ctrl-C once while the build runs, after it wrote results, and
+  builds again
+- **THEN** the build stops, nothing is copied back, and acola ends as interrupted; before the
+  second build starts every result of the first is in the local tree
+
 #### Scenario: Local change before the next build
 - **WHEN** a build is interrupted after writing `a.txt`, the user edits `a.txt` locally, and
   builds again

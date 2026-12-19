@@ -155,10 +155,12 @@ pull_files = ["**/target/*.jar"]
   built once, by whichever change gets there first. A watch limit or queue overflow leaves
   everything to the end scan. Behind the remote platform layer (D23); other hosts have the end
   scan only.
-- acola exits after the last pulled file is applied, as for other results (D13). A build ended
-  by a signal is scanned too: its files come back as they are, as a killed local build leaves
-  them. A lost connection pulls nothing more; the next build's scan sends what the manifest does
-  not record as applied.
+- acola exits after the last pulled file is applied, as for other results (D13). A signal,
+  during the build, the overlay mode's copy-back or the pull, stops the pull between files:
+  the removals not yet made and the files left wait for the next build, which pulls them as
+  they are then, and acola says how many (the client forwards only one signal; 2026-12-18,
+  replacing a scan of a build ended by a signal). A lost connection pulls nothing more; the
+  next build's scan sends what the manifest does not record as applied.
 - Removals (P7) happen only at the end scan, never from the watcher: linkers and SwiftPM replace
   files by writing a new one and renaming, and a streamed removal would delete a local copy that
   is about to come back.
@@ -182,11 +184,12 @@ pull_files = ["**/target/*.jar"]
   missing or unreadable manifest is empty, which costs one resend of small files and a hash
   check of large ones. It goes with the tree's host state (expiry, `--forget`).
 - Lookups over a WAN link: the client's versions mostly come from what the file system already
-  knows; `--stats` counts the pull's waits for the client as `round trips`. On the smoke Cargo
-  tree with 4 pulled files (`target/debug/smoke` and its `.d` files), ~155 ms away: 0 round trips
-  on a cold build, 2 on a warm one, in plain mode and in the mode alike; they follow the
-  directories above the pulled files, not their number [v] 2026-12-18, from the development
-  Mac to the development build host (task 5.2).
+  knows; `--stats` counts the requests the pull sends to the client as `round trips`. On the
+  smoke Cargo tree with 4 pulled files (`target/debug/smoke` and its `.d` files), ~155 ms away:
+  0 round trips on a cold build, 2 on a warm one, in plain mode and in the mode alike; they
+  follow the directories above the pulled files, not their number [v] 2026-12-18, from the
+  development Mac to the development build host (task 5.2), counted then as the pull's waits
+  for an answer, which also took in local copies.
 - Rejected: content hashes alone. Hashing every matching file at every build reads all of them
   (a large test bundle at each run); the host key skips the unchanged ones without reading.
 

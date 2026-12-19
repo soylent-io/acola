@@ -1059,6 +1059,7 @@ impl Fs {
 
     /// Result bytes not yet queued for upload: written files not yet journaled, and what
     /// uploads have left. Copy-back keeps it small, so a signal finds little to finish.
+    /// Files without names never upload, so they are not counted (as in `results_done`).
     pub fn upload_backlog(&self) -> u64 {
         let s = self.lock();
         let left: u64 = s
@@ -1068,7 +1069,7 @@ impl Fs {
             .sum();
         let unsent: u64 = (s.dirty.iter())
             .filter_map(|ino| s.nodes.get(ino))
-            .filter(|n| n.staged.as_ref().is_some_and(|st| st.dirty))
+            .filter(|n| !n.names.is_empty() && n.staged.as_ref().is_some_and(|st| st.dirty))
             .map(|n| n.size)
             .sum();
         left + unsent
