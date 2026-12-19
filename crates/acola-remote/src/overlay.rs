@@ -170,11 +170,11 @@ impl Meta {
     };
 }
 
-/// A directory entry, with its kind where the listing gives it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A directory entry; `whiteout` where the listing says so (unionfs).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Entry {
     pub name: Vec<u8>,
-    pub kind: Option<Kind>,
+    pub whiteout: bool,
 }
 
 /// A version of a client file, as the agent saw it.
@@ -259,9 +259,10 @@ pub trait Disk {
     /// The metadata of `e`, at `p`: a whiteout the listing named needs no lookup, which on
     /// unionfs would read its directory again (freebsd-overlay G2).
     fn entry_meta(&self, p: &Path, e: &Entry) -> io::Result<Option<Meta>> {
-        match e.kind {
-            Some(Kind::Whiteout) => Ok(Some(Meta::WHITEOUT)),
-            _ => self.meta(p),
+        if e.whiteout {
+            Ok(Some(Meta::WHITEOUT))
+        } else {
+            self.meta(p)
         }
     }
     fn set_opaque(&self, dir: &Path, on: bool) -> io::Result<()>;
@@ -921,7 +922,7 @@ impl<'a, D: Disk> Host<'a, D> {
     fn check_dir(&self, client: &mut dyn Client, dir: &[u8], c: &mut Check) -> io::Result<bool> {
         let d = self.disk;
         let mut entries = d.list(&self.paths.in_upper(dir))?;
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        entries.sort();
         for e in entries {
             let rel = join(dir, &e.name);
             if self.keep.in_kept_dir(&rel) {
@@ -975,7 +976,7 @@ impl<'a, D: Disk> Host<'a, D> {
 
     fn scan_dir(&self, dir: &[u8], out: &mut Vec<Pending>) -> io::Result<()> {
         let mut entries = self.disk.list(&self.paths.in_upper(dir))?;
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        entries.sort();
         for e in entries {
             let rel = join(dir, &e.name);
             let Some(meta) = self.disk.entry_meta(&self.paths.in_upper(&rel), &e)? else {
@@ -1083,10 +1084,8 @@ mod unionfs {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    use super::Kind;
-
     pub const OPAQUE: u32 = libc::UF_OPAQUE as u32;
-    const DT_WHT: u8 = 14;
+    pub const DT_WHT: u8 = 14;
 
     unsafe extern "C" {
         fn getdirentries(
@@ -1114,17 +1113,6 @@ mod unionfs {
                 n if n < 0 => return Err(io::Error::last_os_error()),
                 n => parse(&buf[..n as usize], &mut out),
             }
-        }
-    }
-
-    /// The kind a `d_type` tells; none where `lstat` must.
-    pub fn kind(t: u8) -> Option<Kind> {
-        match t {
-            DT_WHT => Some(Kind::Whiteout),
-            libc::DT_DIR => Some(Kind::Dir),
-            libc::DT_REG => Some(Kind::File),
-            libc::DT_LNK => Some(Kind::Symlink),
-            _ => None,
         }
     }
 
@@ -1253,13 +1241,8 @@ impl Disk for RealDisk {
         }
         // The overlay leaves `work/work` with mode 000.
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
-        for e in self.list(p)? {
-            let c = p.join(OsStr::from_bytes(&e.name));
-            match e.kind {
-                Some(Kind::Whiteout) => self.remove(&c)?,
-                Some(Kind::File | Kind::Symlink) => not_found_ok(std::fs::remove_file(&c))?,
-                _ => self.remove_all(&c)?,
-            }
+        for name in self.names(p)? {
+            self.remove_all(&p.join(OsStr::from_bytes(&name)))?;
         }
         std::fs::remove_dir(p)
     }
@@ -1270,30 +1253,17 @@ impl Disk for RealDisk {
             v.into_iter()
                 .map(|(name, t)| Entry {
                     name,
-                    kind: unionfs::kind(t),
+                    whiteout: t == unionfs::DT_WHT,
                 })
                 .collect()
         });
-        // An overlayfs whiteout is a device: only its `rdev` tells, so it has no kind here.
+        // An overlayfs whiteout is a device: only its `rdev` tells, and `meta` reads that.
         #[cfg(not(target_os = "freebsd"))]
         let entries = std::fs::read_dir(dir).and_then(|r| {
             r.map(|e| {
-                let e = e?;
-                // Where the type needs an `lstat` and the entry is gone, `meta` says so later.
-                let kind = e.file_type().ok().and_then(|t| {
-                    if t.is_dir() {
-                        Some(Kind::Dir)
-                    } else if t.is_file() {
-                        Some(Kind::File)
-                    } else if t.is_symlink() {
-                        Some(Kind::Symlink)
-                    } else {
-                        None
-                    }
-                });
                 Ok(Entry {
-                    name: e.file_name().into_vec(),
-                    kind,
+                    name: e?.file_name().into_vec(),
+                    whiteout: false,
                 })
             })
             .collect()

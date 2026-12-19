@@ -84,13 +84,13 @@
 ### G2. The upper layer on FreeBSD
 
 `RealDisk` on FreeBSD:
-- `list` reads entries with `getdirentries(2)`, whiteouts included, each with the kind its
-  `d_type` tells; the walks take a whiteout's from there, so a directory is read once however
-  many whiteouts it holds.
+- `list` reads entries with `getdirentries(2)`, whiteouts included and marked by their `DT_WHT`
+  `d_type`; the walks take a whiteout from there, so a directory is read once however many
+  whiteouts it holds.
 - `meta` of a name `lstat` does not find is a whiteout when its directory lists the name as
   `DT_WHT`; opacity is `UF_OPAQUE` in `st_flags`, set and cleared with `lchflags(2)`.
 - `remove` of a whiteout calls `undelete(2)`; `remove_all` walks `list`, so it removes whiteouts
-  before their directory, by the listed kind.
+  before their directory.
 - The rest is as on Linux: `boot_id` from `kern.boot_id`, `sync` an `fsync` (freebsd-host).
 
 ### G3. Whiteouts in host outputs

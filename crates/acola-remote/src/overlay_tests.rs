@@ -230,11 +230,11 @@ impl Disk for FakeDisk {
         if s.dead {
             return Err(dead());
         }
-        // A whiteout's kind comes with its name, as on unionfs.
+        // A whiteout is named as one in the listing, as on unionfs.
         Ok(children(&s.cur, dir)
             .map(|k| Entry {
                 name: k.file_name().unwrap().as_bytes().to_vec(),
-                kind: (s.cur[k].kind == Kind::Whiteout).then_some(Kind::Whiteout),
+                whiteout: s.cur[k].kind == Kind::Whiteout,
             })
             .collect())
     }
@@ -1431,17 +1431,12 @@ fn the_real_disk_reads_a_unionfs_upper_layer() {
     );
     assert_eq!(kind("nothing"), None);
     let mut listed = disk.list(&upper).unwrap();
-    listed.sort_by(|a, b| a.name.cmp(&b.name));
-    let kinds: Vec<_> = listed.iter().map(|e| e.kind).collect();
+    listed.sort();
+    let whiteouts: Vec<_> = listed.iter().map(|e| e.whiteout).collect();
     assert_eq!(
-        kinds,
-        [
-            Some(Kind::Whiteout),
-            Some(Kind::Whiteout),
-            Some(Kind::Dir),
-            Some(Kind::Dir)
-        ],
-        "the listing tells whiteouts and directories apart"
+        whiteouts,
+        [true, true, false, false],
+        "the listing names the whiteouts"
     );
     let keep = disk.meta(&upper.join("keep")).unwrap().unwrap();
     assert!(
