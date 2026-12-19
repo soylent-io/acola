@@ -60,7 +60,7 @@ pub fn clear_mounts(_work: &Path) -> io::Result<()> {
 /// session on macOS starts at 256. The build inherits the limit. Elsewhere the session's limit
 /// stays.
 #[cfg(target_os = "macos")]
-pub fn raise_nofile() -> io::Result<u64> {
+pub fn raise_nofile() -> io::Result<libc::rlim_t> {
     let mut l = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -89,14 +89,14 @@ pub fn raise_nofile() -> io::Result<u64> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn raise_nofile() -> io::Result<u64> {
+pub fn raise_nofile() -> io::Result<libc::rlim_t> {
     let mut l = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     // SAFETY: a valid rlimit.
     cvt(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) })?;
-    Ok(l.rlim_cur as u64)
+    Ok(l.rlim_cur)
 }
 
 pub(crate) fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
