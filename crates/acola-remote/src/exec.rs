@@ -17,12 +17,16 @@ struct Task {
 }
 
 impl Task {
-    /// Polls the task until it waits or ends; a wake during the poll queues it again.
+    /// Polls the task until it waits or ends; a wake during the poll queues it again. A panic
+    /// ends the task: dropping it answers its request with `EIO`.
     fn poll(self: &Arc<Self>) {
-        let mut slot = self.fut.lock().unwrap();
+        let mut slot = self.fut.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = slot.as_mut() {
             let waker = Waker::from(self.clone());
-            if f.as_mut().poll(&mut Context::from_waker(&waker)).is_ready() {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                f.as_mut().poll(&mut Context::from_waker(&waker))
+            }));
+            if !matches!(r, Ok(Poll::Pending)) {
                 *slot = None;
             }
         }
@@ -55,14 +59,7 @@ impl Exec {
                     loop {
                         let task = rx.lock().unwrap().recv();
                         match task {
-                            // A panic ends its request, not the thread: the kernel's request
-                            // gets no answer, as when a FUSE thread panics.
-                            Ok(t) => {
-                                let _ =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        t.poll()
-                                    }));
-                            }
+                            Ok(t) => t.poll(),
                             Err(_) => return,
                         }
                     }
@@ -215,6 +212,23 @@ mod tests {
         let (a, b, name) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!((a, b), (Ok(5), Ok(1)));
         assert!(name.unwrap().starts_with("test-exec-"));
+    }
+
+    #[test]
+    fn a_panicking_task_ends_and_drops_its_future() {
+        struct Dropped(std::sync::mpsc::SyncSender<()>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let e = Exec::new(1, "test-exec").unwrap();
+        let (tx, rx) = sync_channel(1);
+        e.spawn(async move {
+            let _d = Dropped(tx);
+            panic!("test");
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     #[test]
