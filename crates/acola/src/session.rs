@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use acola_link::io::Link;
 use acola_link::lane::Config;
@@ -151,6 +151,44 @@ pub struct Outcome {
     pub elapsed: Duration,
     /// The extra lanes, when the session asked for them.
     pub lanes: Option<Report>,
+    /// The build host's clock against this machine's; none from an agent that sends no time.
+    pub skew: Option<Skew>,
+}
+
+/// The build host's clock against this machine's, from HELLO (change clock-skew K2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Skew {
+    /// The host's clock minus this machine's, in nanoseconds.
+    pub offset: i64,
+    /// The measurement's error: half the HELLO round trip, in nanoseconds.
+    pub bound: i64,
+}
+
+impl Skew {
+    /// Above this beyond the bound, the client warns (K2).
+    const WARN: u64 = 1_000_000_000;
+
+    /// From this machine's clock when HELLO went and when the agent's came, and the agent's
+    /// clock in between (all `wire_time`).
+    fn measure(sent: i64, received: i64, host: i64) -> Skew {
+        let half = received.saturating_sub(sent) / 2;
+        Skew {
+            offset: host.saturating_sub(sent.saturating_add(half)),
+            bound: half.saturating_abs(),
+        }
+    }
+
+    /// The warning for stderr (K3), when the clocks are a second or more apart for certain.
+    fn warning(&self) -> Option<String> {
+        let off = self.offset.unsigned_abs();
+        (off.saturating_sub(self.bound.unsigned_abs()) > Self::WARN).then(|| {
+            format!(
+                "acola: the build host's clock is {:.1} s {} this machine's: builds that compare mtimes (make, cargo) can miss edits or rebuild too much; sync both clocks (NTP)\n",
+                off as f64 / 1e9,
+                if self.offset > 0 { "ahead of" } else { "behind" }
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,6 +373,9 @@ struct State {
     exit: Option<Exited>,
     /// The agent's lane socket and token, from its HELLO (D4).
     lane_offer: Option<(String, Secret<32>)>,
+    /// This machine's clock when HELLO went (`wire_time`), and the skew the agent's HELLO gave.
+    hello_sent: Option<i64>,
+    skew: Option<Skew>,
     /// Why the agent's frames were refused: the session ends as lost, even after EXIT.
     refused: Option<String>,
 }
@@ -544,6 +585,8 @@ fn run_with(
         state: Mutex::new(State {
             exit: None,
             lane_offer: None,
+            hello_sent: None,
+            skew: None,
             refused: None,
         }),
         cv: Condvar::new(),
@@ -635,6 +678,7 @@ fn run_with(
 
     let mut session_token = [0u8; 32];
     acola_local::platform::random_bytes(&mut session_token)?;
+    lock(&shared.state).hello_sent = Some(acola_proto::wire_time(SystemTime::now()));
     out.send(&LocalMsg::Hello(LocalHello {
         head: HelloHead::ours(OFFER),
         session_token: Secret(session_token),
@@ -839,9 +883,13 @@ fn run_with(
         Duration::from_secs(10)
     });
     // A refusal ends the session as lost, also when it came after EXIT.
-    let end = match lock(&shared.state).refused.take() {
-        Some(why) => End::Lost(why),
-        None => end,
+    let (end, skew) = {
+        let mut g = lock(&shared.state);
+        let end = match g.refused.take() {
+            Some(why) => End::Lost(why),
+            None => end,
+        };
+        (end, g.skew)
     };
     let (mut wire, rtt, rate) = h.with(|o| (o.stats().wire, o.pacer().rtt(), o.pacer().rate()));
     for (_, sent, _) in lanes.iter().flat_map(|r| &r.lanes) {
@@ -877,6 +925,7 @@ fn run_with(
         waits,
         elapsed,
         lanes,
+        skew,
     })
 }
 
@@ -963,6 +1012,19 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
                 &hello.lane_token,
             ) {
                 lock(&s.state).lane_offer = Some((socket.to_string(), *token));
+            }
+            if let Some(time) = hello.time {
+                let now = acola_proto::wire_time(SystemTime::now());
+                let skew = {
+                    let mut g = lock(&s.state);
+                    g.skew = g.hello_sent.map(|sent| Skew::measure(sent, now, time));
+                    g.skew
+                };
+                // Before the build's output, which comes after HELLO.
+                if let Some(w) = skew.and_then(|k| k.warning()) {
+                    let cost = size_of::<(Stream, Vec<u8>)>() + w.len();
+                    s.output.push((Stream::Stderr, w.into_bytes()), cost);
+                }
             }
         }
         RemoteMsg::Plain(p) => s.plain_after.store(p.after, Ordering::Relaxed),
@@ -1372,6 +1434,7 @@ mod tests {
             lane_token: offer.then_some(LANE_TOKEN),
             decodes: acola_proto::hello::decodes::<LocalMsg>(),
             lane_socket: offer.then_some(&b"/run/x.sock"[..]),
+            time: Some(acola_proto::wire_time(SystemTime::now())),
         })));
         // The listings down to the working directory, and RUN naming it.
         let (mut dirs, mut run_body) = (Vec::new(), None);
@@ -1507,6 +1570,12 @@ mod tests {
         assert_eq!(outcome.code(), 3);
         assert_eq!(outcome.stats, [("uploads".to_string(), 1)]);
         assert_eq!(outcome.waits, Some(vec![waited]));
+        // The fake agent's clock is this one: no warning on stderr.
+        let skew = outcome.skew.unwrap();
+        assert!(
+            skew.offset.unsigned_abs() <= skew.bound as u64 + 1,
+            "{skew:?}"
+        );
         assert_eq!(*stdout.0.lock().unwrap(), b"out\n");
         assert_eq!(*stderr.0.lock().unwrap(), b"err\n");
         assert_eq!(std::fs::read(t.path().join("sub/new")).unwrap(), b"hello");
@@ -2314,6 +2383,7 @@ mod tests {
             waits: None,
             elapsed: Duration::ZERO,
             lanes: None,
+            skew: None,
         };
         let exit = |code, signal| End::Exit { code, signal };
         assert_eq!(o(exit(Some(2), None), vec![]).code(), 2);
@@ -2347,6 +2417,33 @@ mod tests {
         assert_eq!(unwritten(exit(Some(3), None)).code(), 70);
         assert_eq!(unwritten(exit(None, Some(9))).code(), 70);
         assert_eq!(unwritten(End::Lost("x".into())).code(), 255);
+    }
+
+    #[test]
+    fn skew_from_hello() {
+        const S: i64 = 1_000_000_000;
+        // Sent at 100 s, the reply at 100.2 s, the host's clock read in between.
+        let at = |host| Skew::measure(100 * S, 100 * S + S / 5, host);
+        let k = at(105 * S + S / 10);
+        assert_eq!((k.offset, k.bound), (5 * S, S / 10));
+        assert_eq!(
+            k.warning().unwrap(),
+            "acola: the build host's clock is 5.0 s ahead of this machine's: builds that compare mtimes (make, cargo) can miss edits or rebuild too much; sync both clocks (NTP)\n"
+        );
+        let behind = at(97 * S).warning().unwrap();
+        assert!(behind.contains("3.1 s behind this machine's"), "{behind}");
+        // In step, or apart by no more than a second beyond the bound: no warning.
+        assert_eq!(at(100 * S + S / 10).warning(), None);
+        assert_eq!(at(101 * S + S / 5).warning(), None);
+        // A slow round trip widens the bound: 2 s off within ±1.5 s is not certain enough.
+        let slow = Skew::measure(100 * S, 103 * S, 103 * S + S / 2);
+        assert_eq!(
+            (slow.offset, slow.bound, slow.warning()),
+            (2 * S, 3 * S / 2, None)
+        );
+        // A clock stepped back between HELLOs, or a host's nonsense time, does not overflow.
+        assert_eq!(Skew::measure(100 * S, 99 * S, 100 * S).bound, S / 2);
+        assert!(Skew::measure(0, 0, i64::MIN).warning().is_some());
     }
 
     /// A writer that takes at most 3 bytes a call, and fails with EINTR and EAGAIN in between.

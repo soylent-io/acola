@@ -427,6 +427,7 @@ Tagged fields:
 |---|---|---|---|
 | 2 | `decodes` | [u8; 32] | Local → remote message codes the agent decodes (`hello::Codes`); absent: protocol 1's. Tag 1 is kept for capabilities past 64 bits. |
 | 3 | `lane_socket` | bytes | Over ssh: the path of the agent's lane socket (D4); absent: no extra lanes. |
+| 4 | `time` | i64 zigzag | The agent's wall clock when it answered (`wire_time`), for the client's clock skew check (change clock-skew K1); absent: not sent. |
 
 ### 0x02 ACK
 

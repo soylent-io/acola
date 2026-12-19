@@ -427,6 +427,7 @@ fn agent_frame(
                 lane_token: None,
                 decodes: acola_proto::hello::decodes::<LocalMsg>(),
                 lane_socket: None,
+                time: None,
             })));
         }
         LocalMsg::Run(run) => {

@@ -320,6 +320,7 @@ mod tests {
             lane_token: None,
             decodes: None,
             lane_socket: None,
+            time: None,
         }
     }
 

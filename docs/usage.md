@@ -319,6 +319,7 @@ acola --forget buildhost
 ## Statistics and traces
 
 `--stats` prints after the build's output: transport and cipher, round-trip time and rate, the
+build host's clock offset, the
 time the build waited on the network (metadata and data), requests and misses, content-store
 hits, listings and files pushed ahead of the build (and how many pushed files the build read), results sent and skipped, files of
 `pull_files` sent, unchanged, removed, left and failed (a line only when the tree has some), the FUSE options the build host's kernel did not grant (a line
@@ -381,6 +382,10 @@ acola suggests `push_files` patterns; `pull_files` you choose yourself.
 - Build hosts run Linux on x86_64 or arm64 (aarch64), FreeBSD on x86_64, or macOS with macFUSE;
   the client runs on macOS and Linux.
 - ssh or a connect command only; direct sockets come later.
+- Sources carry the client's mtimes and outputs the build host's: make, cargo and other tools that
+  compare them need both clocks in step. With the build host's clock more than a second ahead of
+  the client's, an edit right after a build can look older than its outputs and is not rebuilt.
+  acola warns on stderr when the clocks are more than a second apart; sync both with NTP.
 - Every run lists the directories it uses again: there is no metadata cache across runs yet.
   From the start of the build, acola pushes every directory listing of the tree to the host in
   the background (the working directory's first, output directories skipped), so the build

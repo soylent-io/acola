@@ -332,6 +332,7 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
                 lane_token,
                 decodes: acola_proto::hello::decodes::<LocalMsg>(),
                 lane_socket: lane_socket.as_deref(),
+                time: Some(acola_proto::wire_time(std::time::SystemTime::now())),
             })));
         }
         LocalMsg::Run(r) => {

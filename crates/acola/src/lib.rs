@@ -826,6 +826,18 @@ impl acola_local::breadth::Named for Pushed {
     }
 }
 
+/// The build host's clock against this machine's (change clock-skew K3).
+fn clock_line(skew: Option<session::Skew>) -> String {
+    match skew {
+        Some(k) => format!(
+            "clock: the build host's {:+.3} s (±{:.3} s)",
+            k.offset as f64 / 1e9,
+            k.bound as f64 / 1e9
+        ),
+        None => "clock: - (not reported by the agent)".into(),
+    }
+}
+
 /// `--stats` (D15), for stderr after the build's output.
 fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
     let stat = |name: &str| o.stat(name);
@@ -840,6 +852,7 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
         .rate
         .map_or("-".into(), |r| format!("{:.0} kB/s", r / 1e3));
     lines.push(format!("rtt {rtt}, rate {rate}"));
+    lines.push(clock_line(o.skew));
     if let Some(r) = &o.lanes {
         lines.extend(r.lines());
     }
@@ -1290,15 +1303,28 @@ pub fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, Instant, agent_candidates, breadth_threads, client_path, drop_outputs_hint,
-        drop_reasons, exit_or_kill, fuse_line, fuse_queues, fuse_requests_line, install_command,
-        overlay_line, pull_line, store_size, tree_outputs,
+        Duration, Instant, agent_candidates, breadth_threads, client_path, clock_line,
+        drop_outputs_hint, drop_reasons, exit_or_kill, fuse_line, fuse_queues, fuse_requests_line,
+        install_command, overlay_line, pull_line, session, store_size, tree_outputs,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
     /// The client path is the one `getcwd` gives for each spelling of the root, on a
     /// case-insensitive volume and on a case-sensitive one (`TMPDIR` on each).
+    #[test]
+    fn clock_line_gives_the_offset() {
+        let k = session::Skew {
+            offset: -2_500_000_000,
+            bound: 60_000_000,
+        };
+        assert_eq!(
+            clock_line(Some(k)),
+            "clock: the build host's -2.500 s (±0.060 s)"
+        );
+        assert_eq!(clock_line(None), "clock: - (not reported by the agent)");
+    }
+
     #[test]
     fn the_client_path_is_the_spelling_on_disk() {
         let t = tempfile::tempdir().unwrap();

@@ -139,7 +139,10 @@ compiled=$(sed -n 's/^ *Compiling \([^ ]*\) .*/\1/p' "$tmp/incr.log" | tr '\n' '
 out=$(tail -1 "$tmp/incr.log")
 if [ "$compiled" = "smoke-app " ] && [ "$out" = "$want!" ]; then
 	ok "incremental build rebuilds only the edited crate"
-else fail "incremental build rebuilds only the edited crate" "compiled: $compiled; output: $out"; fi
+else
+	fail "incremental build rebuilds only the edited crate" "compiled: $compiled; output: $out"
+	sed 's/^/     /' "$tmp/incr.log" | tail -20
+fi
 
 if ! $proto; then
 	run smoke --stats "$host" sh -c "$build" >"$tmp/again.log" 2>&1

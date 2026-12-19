@@ -394,6 +394,9 @@ protocol! {
             2 => decodes: [u8; 32],
             /// Over ssh: the path of the agent's lane socket (D4); absent: no extra lanes.
             3 => lane_socket: &'a [u8],
+            /// The agent's wall clock when it answered (`wire_time`), for the client's clock
+            /// skew check (change clock-skew K1); absent: not sent.
+            4 => time: i64,
         }
         /// `tcp-plain` only: the listener's nonce and signature (D17).
         RemoteAuth {
