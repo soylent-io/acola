@@ -16,6 +16,8 @@
 # `$obj` is obj/<checkout> next to CACHE, on the build host, for build outputs outside the tree,
 # empty at the start of each build;
 # `$jobs` is the build host's CPU count.
+# A field `KEY_OS` (OS: the build host's `uname -s` in lower case, e.g. `build_freebsd`) replaces
+# KEY there; `skip` (or `skip_OS`) names why a row cannot build on that host, and skips it.
 set -u
 via=() c='' fetch=''
 while getopts nr:c: o; do
@@ -38,18 +40,19 @@ env='export CARGO_HOME=$c/cargo GOPATH=$c/go GOCACHE=$c/go-build GOTOOLCHAIN=aut
 export MAVEN_ARGS="-B -Dmaven.repo.local=$c/m2" GRADLE_USER_HOME=$c/gradle
 export npm_config_cache=$c/npm BUN_INSTALL_CACHE_DIR=$c/bun
 export NUGET_PACKAGES=$c/nuget DOTNET_CLI_HOME=$c/dotnet
-export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 obj jobs=$(nproc)'
+export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 obj jobs=$(getconf _NPROCESSORS_ONLN)'
 
 # Runs corpus command $1 in the tree $src, on the build host.
 run() {
 	(cd "$src" && "${via[@]}" bash -c "c=$(printf %q "$c") obj=$(printf %q "$obj"); $env; eval \"\$1\"" bash "$1")
 }
 
-# The value of `key` in section `name` of the corpus.
+# The value of `key` in section `name` of the corpus: `key_$os` if the section has one.
 field() {
-	awk -v s="[$1]" -v k="$2" '
+	awk -v s="[$1]" -v k="$2" -v ko="$2_$os" '
 		/^\[/ { in_s = ($0 == s); next }
-		in_s && $1 == k { sub(/^[^=]*= *"/, ""); sub(/" *$/, ""); print; exit }
+		in_s && ($1 == k || $1 == ko) { f = $1; sub(/^[^=]*= *"/, ""); sub(/" *$/, ""); v[f] = $0 }
+		END { if (ko in v) print v[ko]; else if (k in v) print v[k] }
 	' "$corpus"
 }
 
@@ -74,13 +77,24 @@ config() {
 names=("$@")
 [ ${#names[@]} -gt 0 ] || mapfile -t names < <(sed -n 's/^\[\(.*\)\]$/\1/p' "$corpus")
 
-src=$dir obj=$dir
-# shellcheck disable=SC2016
-[ -n "$fetch" ] || echo "# $(date -u +%FT%TZ) $(run 'echo "$(nproc) CPUs, $(free -g | awk "/^Mem/ {print \$2}") GiB"' 2>&1 | tail -1)"
+src=$dir obj=$dir os=$(uname -s)
+if [ -z "$fetch" ]; then
+	# Memory: hw.memsize on macOS, hw.physmem on FreeBSD, /proc/meminfo on Linux.
+	# shellcheck disable=SC2016
+	host=$(run 'echo "$(uname -s) $(getconf _NPROCESSORS_ONLN) CPUs, $(($({ sysctl -n hw.memsize || sysctl -n hw.physmem || awk "/^MemTotal/ {print \$2 * 1024}" /proc/meminfo; } 2>/dev/null | head -1) >> 30)) GiB"' 2>&1 | tail -1)
+	os=${host%% *} host=${host#* }
+	echo "# $(date -u +%FT%TZ) $host"
+fi
+os=$(printf %s "$os" | tr '[:upper:]' '[:lower:]')
 for n in "${names[@]}"; do
 	tree=$(field "$n" src)
 	tree=${tree:-$n}
 	src=$dir/src/$tree log=$dir/logs/$n
+	skip=$(field "$n" skip)
+	if [ -n "$skip" ]; then
+		echo "$n - skip: $skip"
+		continue
+	fi
 	obj=${c%/*}/obj/$tree
 	[ ${#via[@]} -gt 0 ] || [ -n "$fetch" ] || mkdir -p "$obj"
 	commit=$(field "$n" commit) url=$(field "$n" tarball)
