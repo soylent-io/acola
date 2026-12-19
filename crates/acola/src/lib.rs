@@ -1326,13 +1326,13 @@ mod tests {
     fn an_invalid_acola_names_no_outputs() {
         // Without a plan the agent must leave the host state alone: RUN names no outputs.
         let config = acola_tools::Config::parse("overlay = true").unwrap();
-        let o = tree_outputs(None, &config, false);
+        let o = tree_outputs(None, &config, None, false);
         assert!(!o.known && !o.overlay && o.dirs.is_empty());
         let dir = tempfile::tempdir().unwrap();
         let plan = acola_tools::Plan::without_presets(dir.path(), &config).ok();
-        let o = tree_outputs(plan, &config, false);
+        let o = tree_outputs(plan, &config, None, false);
         assert!(o.known && o.overlay);
-        assert!(!tree_outputs(None, &config, true).overlay);
+        assert!(!tree_outputs(None, &config, None, true).overlay);
     }
 
     #[test]
