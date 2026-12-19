@@ -18,6 +18,8 @@
 # `$jobs` is the build host's CPU count.
 # A field `KEY_OS` (OS: the build host's `uname -s` in lower case, e.g. `build_freebsd`) replaces
 # KEY there; `skip` (or `skip_OS`) names why a row cannot build on that host, and skips it.
+# `patch` names a patch file (relative to CORPUS's directory) applied to the tree for the
+# clean step and the build, and reverted after them.
 set -u
 via=() c='' fetch=''
 while getopts nr:c: o; do
@@ -136,6 +138,14 @@ for n in "${names[@]}"; do
 		echo "$n ${commit:-$(field "$n" sha256)}"
 		continue
 	fi
+	# A patch for this host, applied unless it already is.
+	patch=$(field "$n" patch)
+	patch=${patch:+${corpus%/*}/$patch}
+	if [ -n "$patch" ] && ! git -C "$src" apply --reverse --check "$patch" 2>/dev/null &&
+		! git -C "$src" apply "$patch" 2>"$log.patch"; then
+		echo "$n - patch"
+		continue
+	fi
 	# The clean step, with a fresh $obj: the previous one is moved aside, to $obj.old.<time>.
 	clean=$(field "$n" clean)
 	clean="${clean:-true}"' && { [ ! -e "$obj" ] || mv "$obj" "$obj.old.$(date +%s)"; }'
@@ -168,5 +178,6 @@ for n in "${names[@]}"; do
 	run "$(field "$n" build)" >"$log.build" 2>&1
 	rc=$?
 	end=$EPOCHREALTIME
+	[ -z "$patch" ] || git -C "$src" apply --reverse "$patch"
 	awk -v n="$n" -v s="$start" -v e="$end" -v rc="$rc" 'BEGIN { printf "%s %.1f %d\n", n, e - s, rc }'
 done
