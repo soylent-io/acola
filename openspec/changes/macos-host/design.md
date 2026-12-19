@@ -140,6 +140,10 @@
   kept on the host, the mount namespace, Go and Java (not installed). Output directories named in
   `.acola` were missing on the host, which broke a Makefile that writes into them: the script now
   makes them, as Linux and FreeBSD do.
+- [v] (2026-12-19, a macOS 26.7 VM on emulated x86_64 hardware, macFUSE 5.5.0 kernel extension):
+  the smoke suite from a Mac client over ssh: 0 failed, the same 8 skipped. The extension loaded
+  only after it was allowed in System Settings and the VM restarted; before that the mount timed
+  out and the session ended with the install message.
 
 ## Risks / Trade-offs
 

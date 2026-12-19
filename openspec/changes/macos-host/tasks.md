@@ -16,7 +16,7 @@ host over ssh.
 
 ## 3. End to end
 
-- [x] 3.1 The smoke suite from a Mac client to a macOS build host over ssh, with the kernel backend; verify every check passes or is skipped with its reason, and that no mount or process of a session is left after Ctrl-C, a dropped connection and a killed agent (2026-12-18: 0 failed, 8 skipped with reasons; design.md M7)
+- [x] 3.1 The smoke suite from a Mac client to a macOS build host over ssh, with the kernel backend; verify every check passes or is skipped with its reason, and that no mount or process of a session is left after Ctrl-C, a dropped connection and a killed agent (2026-12-18: 0 failed, 8 skipped with reasons; 2026-12-19 also on a macOS 26 VM; design.md M7)
 - [x] 3.2 Docs: native-protocol design.md D23's macOS column from M1–M5 and the [v] facts, its task 11.3's macOS half pointing here; `docs/usage.md` and README on macOS hosts and macFUSE; verify `openspec validate --all --strict`
 
 ## 4. Later environments
