@@ -275,9 +275,12 @@ overlay_checks() {
 	echo g >"$o/gone/sub/g"
 	echo r >"$o/ren/r"
 	echo j >"$o/junk.txt"
+	echo 'echo hi' >"$o/run.sh"
+	chmod 644 "$o/run.sh"
 	# rmdir of a directory not listed first panics a unionfs without the fix (freebsd-overlay G7).
 	run overlay-c --stats "$host" sh -c "$mk && rm junk.txt && rm -r gone && rmdir empty &&
-		mv ren ren2 && mkdir -p obj/t && : >obj/t/x && rm obj/t/x" >"$tmp/overlay.log" 2>&1
+		mv ren ren2 && mkdir -p obj/t && : >obj/t/x && rm obj/t/x && chmod +x run.sh" \
+		>"$tmp/overlay.log" 2>&1
 	if grep -q 'unionfs can panic on rmdir' "$tmp/overlay.log"; then
 		skip "overlay mode" "$host: overlay = true is not in its config.toml entry"
 		return
@@ -289,6 +292,7 @@ overlay_checks() {
 	check "overlay: the build runs in the mode" grep -q 'overlay: on' "$tmp/overlay.log"
 	check "overlay: results come back" exe "$o/bin/app"
 	check "overlay: host outputs stay remote" test -z "$(ls -A "$o/obj" 2>/dev/null)"
+	check "overlay: a mode change comes back" test -x "$o/run.sh"
 	check "overlay: removals come back" test ! -e "$o/junk.txt" -a ! -e "$o/gone" -a ! -e "$o/empty"
 	if grep -q "ren: the build renamed" "$tmp/overlay.log"; then
 		# A unionfs without the rename fix moves a directory without its entries: the local

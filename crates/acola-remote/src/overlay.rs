@@ -177,13 +177,23 @@ pub struct Entry {
     pub whiteout: bool,
 }
 
-/// A version of a client file, as the agent saw it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A version of a client file, as the agent saw it; equal by kind, size and mtime.
+#[derive(Debug, Clone, Copy)]
 pub struct Seen {
     pub kind: acola_proto::Kind,
+    /// Permission bits; not part of a version, nor in the journal.
+    pub mode: u32,
     pub size: u64,
     pub mtime: i64,
 }
+
+impl PartialEq for Seen {
+    fn eq(&self, o: &Seen) -> bool {
+        (self.kind, self.size, self.mtime) == (o.kind, o.size, o.mtime)
+    }
+}
+
+impl Eq for Seen {}
 
 /// What the client had at a path when the build changed it (V4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,13 +216,15 @@ pub enum Verdict {
 
 /// V6's table.
 pub fn verdict(base: Base, now: Option<Seen>, upper: &Meta) -> Verdict {
-    verdict_of(base, now, same_as_upper(now, upper))
+    verdict_of(base, now, same_as_upper(now, upper), upper)
 }
 
-/// V6's table, with `same` saying whether the client already has the upper entry.
-fn verdict_of(base: Base, now: Option<Seen>, same: bool) -> Verdict {
+/// V6's table, with `same` saying whether the client already has the upper entry's content.
+/// With the content, only a mode the client lacks comes back, whatever the base.
+fn verdict_of(base: Base, now: Option<Seen>, same: bool, upper: &Meta) -> Verdict {
     if same {
-        return Verdict::Drop;
+        let mode = now.is_some_and(|n| upper.kind == Kind::File && n.mode != upper.mode);
+        return if mode { Verdict::Send } else { Verdict::Drop };
     }
     match (base, now) {
         (Base::Absent | Base::Unknown, None) => Verdict::Send,
@@ -283,6 +295,8 @@ pub trait Client {
     fn link_target(&mut self, rel: &[u8]) -> io::Result<Vec<u8>>;
     /// Copies the upper entry at `upper` (a file, a symlink or a whiteout) back to `rel`.
     fn put(&mut self, rel: &[u8], upper: &Path, meta: &Meta) -> io::Result<()>;
+    /// Gives the client's file at `rel` the permission bits `mode`.
+    fn chmod(&mut self, rel: &[u8], mode: u32) -> io::Result<()>;
     /// Gives `rel` the file just sent as `first`: a hard link.
     fn link(&mut self, rel: &[u8], first: &[u8]) -> io::Result<()>;
     /// Makes `rel` a directory with `mode`; with `only`, removes the local entries below it
@@ -382,7 +396,12 @@ fn parse_base(p: &[u8]) -> Option<(Vec<u8>, Base)> {
             let kind = kind_of(*rest.get(1)?)?;
             let size = u64::from_le_bytes(rest.get(2..10)?.try_into().ok()?);
             let mtime = i64::from_le_bytes(rest.get(10..18)?.try_into().ok()?);
-            Base::Present(Seen { kind, size, mtime })
+            Base::Present(Seen {
+                kind,
+                mode: 0,
+                size,
+                mtime,
+            })
         }
         2 => Base::Unknown,
         _ => return None,
@@ -820,7 +839,7 @@ impl<'a, D: Disk> Host<'a, D> {
                     let same = same_as_upper(now, &p.meta)
                         && (p.meta.kind != Kind::Symlink
                             || client.link_target(&p.rel)? == d.read_link(&upper)?);
-                    match verdict_of(bases(&p.rel), now, same) {
+                    match verdict_of(bases(&p.rel), now, same, &p.meta) {
                         Verdict::Drop => {
                             r.dropped += 1;
                             d.remove(&upper)
@@ -831,6 +850,8 @@ impl<'a, D: Disk> Host<'a, D> {
                                 .flatten();
                             let sent = match linked {
                                 Some(f) => client.link(&p.rel, f),
+                                // Only the mode changed: no content goes back.
+                                None if same => client.chmod(&p.rel, p.meta.mode),
                                 None => client.put(&p.rel, &upper, &p.meta),
                             };
                             if sent.is_ok() {

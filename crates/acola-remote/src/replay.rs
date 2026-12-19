@@ -294,6 +294,7 @@ impl overlay::Client for Replay<'_> {
     fn stat(&mut self, rel: &[u8]) -> io::Result<Option<overlay::Seen>> {
         Ok(self.attr(rel)?.map(|a| overlay::Seen {
             kind: a.kind,
+            mode: a.mode,
             size: a.size,
             mtime: a.mtime,
         }))
@@ -317,6 +318,16 @@ impl overlay::Client for Replay<'_> {
             overlay::Kind::File => self.write_file(rel, upper, meta.mode, meta.mtime, true),
             _ => Err(errno(libc::EOPNOTSUPP)),
         }
+    }
+
+    fn chmod(&mut self, rel: &[u8], mode: u32) -> io::Result<()> {
+        let a = self.attr(rel)?.ok_or_else(|| errno(libc::ENOENT))?;
+        let set = SetAttrs {
+            mode: Some(mode),
+            ..SetAttrs::default()
+        };
+        self.call(|done| self.fs.setattr(a.ino, set, done))
+            .map(drop)
     }
 
     fn link(&mut self, rel: &[u8], first: &[u8]) -> io::Result<()> {

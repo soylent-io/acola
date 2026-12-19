@@ -1246,6 +1246,7 @@ impl State {
         n.target = a.target.into();
         n.first = Some(crate::overlay::Seen {
             kind: a.kind,
+            mode: a.mode,
             size: a.size,
             mtime: a.mtime,
         });

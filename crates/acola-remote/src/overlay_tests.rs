@@ -295,6 +295,8 @@ struct FakeClient {
     durable: BTreeMap<Vec<u8>, File>,
     /// Puts before the client dies.
     puts_left: Option<usize>,
+    puts: usize,
+    chmods: usize,
 }
 
 impl FakeClient {
@@ -350,6 +352,7 @@ fn file(data: &[u8], mtime: i64) -> File {
     File {
         seen: Seen {
             kind: K::File,
+            mode: 0o644,
             size: data.len() as u64,
             mtime,
         },
@@ -364,6 +367,7 @@ impl Client for FakeClient {
         Ok(self.files.get(rel).map(|f| f.seen).or_else(|| {
             dir().then_some(Seen {
                 kind: K::Dir,
+                mode: 0o755,
                 size: 0,
                 mtime: 0,
             })
@@ -381,6 +385,7 @@ impl Client for FakeClient {
             }
             *n -= 1;
         }
+        self.puts += 1;
         match meta.kind {
             Kind::Whiteout => {
                 self.remove_tree(rel);
@@ -395,6 +400,7 @@ impl Client for FakeClient {
                 let f = File {
                     seen: Seen {
                         kind,
+                        mode: meta.mode,
                         size: data.len() as u64,
                         mtime: meta.mtime,
                     },
@@ -404,6 +410,16 @@ impl Client for FakeClient {
             }
             _ => unreachable!(),
         }
+        Ok(())
+    }
+
+    fn chmod(&mut self, rel: &[u8], mode: u32) -> io::Result<()> {
+        self.chmods += 1;
+        let f = self
+            .files
+            .get_mut(rel)
+            .ok_or_else(|| io::Error::other("no file"))?;
+        f.seen.mode = mode;
         Ok(())
     }
 
@@ -446,6 +462,7 @@ fn keep() -> Keep {
 fn seen(size: u64, mtime: i64) -> Seen {
     Seen {
         kind: K::File,
+        mode: 0o644,
         size,
         mtime,
     }
@@ -489,6 +506,21 @@ fn the_reconcile_table() {
     assert_eq!(
         verdict(Base::Unknown, Some(seen(3, 50)), &upper),
         Verdict::Drop
+    );
+    // Only the mode changed: back; a mode changed on the client too is not a conflict.
+    let chmod = Meta {
+        mode: 0o755,
+        ..meta(Kind::File, 2, 10)
+    };
+    assert_eq!(verdict(base, Some(seen(2, 10)), &chmod), Verdict::Send);
+    let both = Seen {
+        mode: 0o600,
+        ..seen(2, 10)
+    };
+    assert_eq!(verdict(base, Some(both), &chmod), Verdict::Send);
+    assert_eq!(
+        verdict(Base::Unknown, Some(seen(2, 10)), &chmod),
+        Verdict::Send
     );
     // Deletions.
     let wh = meta(Kind::Whiteout, 0, 0);
@@ -609,6 +641,28 @@ fn a_clean_build_leaves_only_host_outputs() {
             .all(|n| !n.starts_with(b"session-")),
         "the marker goes at a clean end"
     );
+}
+
+/// A build that only changed a client file's mode: the mode comes back, the content does not.
+#[test]
+fn a_mode_change_comes_back_without_content() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[("run.sh", b"#!/bin/sh")]);
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    // The copy-up: the client's content and mtime, the build's mode.
+    d.build_write(&up("run.sh"), b"#!/bin/sh");
+    {
+        let mut s = d.st();
+        let n = s.cur.get_mut(Path::new(&up("run.sh"))).unwrap();
+        (n.mode, n.mtime) = (0o755, 1);
+    }
+    let base = c.base("run.sh");
+    let r = h.copy_back(&mut c, &|_| base).unwrap();
+    assert!(r.conflicts.is_empty() && r.failed.is_empty(), "{r:?}");
+    assert_eq!((r.sent, c.chmods, c.puts), (1, 1, 0));
+    let f = &c.files[&b"run.sh".to_vec()];
+    assert_eq!((f.seen.mode, &f.data[..]), (0o755, &b"#!/bin/sh"[..]));
 }
 
 /// An interrupt after the build (Ctrl-C twice, a lost link): the next session settles every
@@ -999,6 +1053,7 @@ fn a_symlink_is_compared_by_target() {
         File {
             seen: Seen {
                 kind: K::Symlink,
+                mode: 0o777,
                 size: 2,
                 mtime: 1,
             },
@@ -1312,6 +1367,7 @@ fn dirs_client(d: &FakeDisk) -> FakeClient {
 fn dir_base(_: &[u8]) -> Base {
     Base::Present(Seen {
         kind: K::Dir,
+        mode: 0,
         size: 0,
         mtime: 0,
     })
