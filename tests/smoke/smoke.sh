@@ -276,10 +276,11 @@ overlay_checks() {
 	check "overlay: results come back" exe "$o/bin/app"
 	check "overlay: host outputs stay remote" test -z "$(ls -A "$o/obj" 2>/dev/null)"
 	check "overlay: removals come back" test ! -e "$o/junk.txt" -a ! -e "$o/gone" -a ! -e "$o/empty"
-	if [ "$hostos" = FreeBSD ]; then
-		# unionfs renames a directory without its entries: the local one stays.
-		check "overlay: a renamed directory stays (unionfs)" \
-			sh -c 'test -f "$1/ren/r" && grep -q "ren: the build renamed" "$2"' - "$o" "$tmp/overlay.log"
+	if grep -q "ren: the build renamed" "$tmp/overlay.log"; then
+		# A unionfs without the rename fix moves a directory without its entries: the local
+		# one stays.
+		check "overlay: a renamed directory stays (unionfs without the rename fix)" \
+			test "$hostos" = FreeBSD -a -f "$o/ren/r"
 	else
 		check "overlay: a renamed directory comes back" test -f "$o/ren2/r" -a ! -e "$o/ren"
 	fi
