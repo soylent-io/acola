@@ -225,13 +225,17 @@ impl Disk for FakeDisk {
         Ok(())
     }
 
-    fn list(&self, dir: &Path) -> io::Result<Vec<Vec<u8>>> {
+    fn list(&self, dir: &Path) -> io::Result<Vec<Entry>> {
         let s = self.st();
         if s.dead {
             return Err(dead());
         }
+        // A whiteout's kind comes with its name, as on unionfs.
         Ok(children(&s.cur, dir)
-            .map(|k| k.file_name().unwrap().as_bytes().to_vec())
+            .map(|k| Entry {
+                name: k.file_name().unwrap().as_bytes().to_vec(),
+                kind: (s.cur[k].kind == Kind::Whiteout).then_some(Kind::Whiteout),
+            })
             .collect())
     }
 
@@ -599,7 +603,7 @@ fn a_clean_build_leaves_only_host_outputs() {
     assert!(!src.opaque);
     assert!(!d.exists(&format!("{WORK}/overlay/journal")));
     assert!(
-        d.list(&paths().state())
+        d.names(&paths().state())
             .unwrap()
             .iter()
             .all(|n| !n.starts_with(b"session-")),
@@ -654,7 +658,7 @@ fn an_interrupted_copy_back_is_reconciled() {
     c.bye();
     h.confirm().unwrap();
     assert_eq!(
-        d.list(Path::new(&format!("{WORK}/upper"))).unwrap(),
+        d.names(Path::new(&format!("{WORK}/upper"))).unwrap(),
         [b"target".to_vec()]
     );
 }
@@ -1003,7 +1007,7 @@ fn a_joining_plain_session_keeps_the_markers() {
     let mut second = Host::new(&d, paths(), keep());
     let st = second.start(&mut c, false, false).unwrap();
     assert!(!st.power_loss);
-    let markers = d.list(&paths().state()).unwrap();
+    let markers = d.names(&paths().state()).unwrap();
     assert_eq!(
         markers
             .iter()
@@ -1414,7 +1418,7 @@ fn the_real_disk_reads_a_unionfs_upper_layer() {
     umount();
     removed.unwrap();
 
-    let mut names = disk.list(&upper).unwrap();
+    let mut names = disk.names(&upper).unwrap();
     names.sort();
     assert_eq!(names, [&b"a"[..], b"d", b"keep", b"out"]);
     let kind = |rel: &str| disk.meta(&upper.join(rel)).unwrap().map(|m| m.kind);
@@ -1426,6 +1430,19 @@ fn the_real_disk_reads_a_unionfs_upper_layer() {
         "left in an opaque directory"
     );
     assert_eq!(kind("nothing"), None);
+    let mut listed = disk.list(&upper).unwrap();
+    listed.sort_by(|a, b| a.name.cmp(&b.name));
+    let kinds: Vec<_> = listed.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            Some(Kind::Whiteout),
+            Some(Kind::Whiteout),
+            Some(Kind::Dir),
+            Some(Kind::Dir)
+        ],
+        "the listing tells whiteouts and directories apart"
+    );
     let keep = disk.meta(&upper.join("keep")).unwrap().unwrap();
     assert!(
         keep.kind == Kind::Dir && keep.opaque,
@@ -1435,7 +1452,7 @@ fn the_real_disk_reads_a_unionfs_upper_layer() {
     assert!(!disk.meta(&upper.join("keep")).unwrap().unwrap().opaque);
 
     disk.clear_whiteouts(&upper.join("out")).unwrap();
-    assert!(disk.list(&upper.join("out")).unwrap().is_empty());
+    assert!(disk.names(&upper.join("out")).unwrap().is_empty());
     disk.remove(&upper.join("a")).unwrap();
     assert_eq!(kind("a"), None);
     disk.remove(&upper.join("a")).unwrap();

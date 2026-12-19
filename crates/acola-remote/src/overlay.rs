@@ -157,6 +157,26 @@ pub struct Meta {
     pub opaque: bool,
 }
 
+impl Meta {
+    /// A whiteout's: it has no inode, so nothing else to tell.
+    pub const WHITEOUT: Meta = Meta {
+        kind: Kind::Whiteout,
+        mode: 0,
+        size: 0,
+        mtime: 0,
+        id: (0, 0),
+        nlink: 1,
+        opaque: false,
+    };
+}
+
+/// A directory entry, with its kind where the listing gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: Vec<u8>,
+    pub kind: Option<Kind>,
+}
+
 /// A version of a client file, as the agent saw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Seen {
@@ -229,9 +249,21 @@ pub trait Disk {
     fn read_link(&self, p: &Path) -> io::Result<Vec<u8>>;
     /// Removes `p` and everything below it, whatever its modes.
     fn remove_all(&self, p: &Path) -> io::Result<()>;
-    /// Names in `dir`; none for a directory that is not there.
-    fn list(&self, dir: &Path) -> io::Result<Vec<Vec<u8>>>;
+    /// The entries of `dir`; none for a directory that is not there.
+    fn list(&self, dir: &Path) -> io::Result<Vec<Entry>>;
     fn meta(&self, p: &Path) -> io::Result<Option<Meta>>;
+    /// The names in `dir`.
+    fn names(&self, dir: &Path) -> io::Result<Vec<Vec<u8>>> {
+        Ok(self.list(dir)?.into_iter().map(|e| e.name).collect())
+    }
+    /// The metadata of `e`, at `p`: a whiteout the listing named needs no lookup, which on
+    /// unionfs would read its directory again (freebsd-overlay G2).
+    fn entry_meta(&self, p: &Path, e: &Entry) -> io::Result<Option<Meta>> {
+        match e.kind {
+            Some(Kind::Whiteout) => Ok(Some(Meta::WHITEOUT)),
+            _ => self.meta(p),
+        }
+    }
     fn set_opaque(&self, dir: &Path, on: bool) -> io::Result<()>;
     /// Removes every whiteout below `dir`. unionfs leaves one for each removal, also in an
     /// opaque directory, where it hides nothing; overlayfs leaves none there, so on Linux this
@@ -769,7 +801,7 @@ impl<'a, D: Disk> Host<'a, D> {
                         if self.keeps_dir(&p.rel, client.stat(&p.rel)?.as_ref()) {
                             r.dirs_kept.push(p.rel.clone());
                         } else {
-                            only = Some(d.list(&upper)?);
+                            only = Some(d.names(&upper)?);
                         }
                     }
                     client.dir(&p.rel, p.meta.mode, only.as_deref())
@@ -888,10 +920,10 @@ impl<'a, D: Disk> Host<'a, D> {
     /// Walks `dir` for `check_kept`; false at a pending result.
     fn check_dir(&self, client: &mut dyn Client, dir: &[u8], c: &mut Check) -> io::Result<bool> {
         let d = self.disk;
-        let mut names = d.list(&self.paths.in_upper(dir))?;
-        names.sort();
-        for name in names {
-            let rel = join(dir, &name);
+        let mut entries = d.list(&self.paths.in_upper(dir))?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for e in entries {
+            let rel = join(dir, &e.name);
             if self.keep.in_kept_dir(&rel) {
                 continue;
             }
@@ -912,7 +944,10 @@ impl<'a, D: Disk> Host<'a, D> {
                 }
                 continue;
             }
-            match d.meta(&self.paths.in_upper(&rel))?.map(|m| m.kind) {
+            match d
+                .entry_meta(&self.paths.in_upper(&rel), &e)?
+                .map(|m| m.kind)
+            {
                 None => {}
                 Some(Kind::Dir) => {
                     // A parent of an output directory may exist only here: the mode does not
@@ -939,11 +974,11 @@ impl<'a, D: Disk> Host<'a, D> {
     }
 
     fn scan_dir(&self, dir: &[u8], out: &mut Vec<Pending>) -> io::Result<()> {
-        let mut names = self.disk.list(&self.paths.in_upper(dir))?;
-        names.sort();
-        for name in names {
-            let rel = join(dir, &name);
-            let Some(meta) = self.disk.meta(&self.paths.in_upper(&rel))? else {
+        let mut entries = self.disk.list(&self.paths.in_upper(dir))?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for e in entries {
+            let rel = join(dir, &e.name);
+            let Some(meta) = self.disk.entry_meta(&self.paths.in_upper(&rel), &e)? else {
                 continue;
             };
             let kept = match meta.kind {
@@ -974,10 +1009,10 @@ impl<'a, D: Disk> Host<'a, D> {
     /// Whether `dir` is empty afterwards.
     fn tidy_dir(&self, dir: &[u8]) -> io::Result<bool> {
         let mut empty = true;
-        for name in self.disk.list(&self.paths.in_upper(dir))? {
-            let rel = join(dir, &name);
+        for e in self.disk.list(&self.paths.in_upper(dir))? {
+            let rel = join(dir, &e.name);
             let p = self.paths.in_upper(&rel);
-            let Some(meta) = self.disk.meta(&p)? else {
+            let Some(meta) = self.disk.entry_meta(&p, &e)? else {
                 continue;
             };
             if meta.kind != Kind::Dir || self.keep.kept(&rel) {
@@ -1048,6 +1083,8 @@ mod unionfs {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
+    use super::Kind;
+
     pub const OPAQUE: u32 = libc::UF_OPAQUE as u32;
     const DT_WHT: u8 = 14;
 
@@ -1077,6 +1114,17 @@ mod unionfs {
                 n if n < 0 => return Err(io::Error::last_os_error()),
                 n => parse(&buf[..n as usize], &mut out),
             }
+        }
+    }
+
+    /// The kind a `d_type` tells; none where `lstat` must.
+    pub fn kind(t: u8) -> Option<Kind> {
+        match t {
+            DT_WHT => Some(Kind::Whiteout),
+            libc::DT_DIR => Some(Kind::Dir),
+            libc::DT_REG => Some(Kind::File),
+            libc::DT_LNK => Some(Kind::Symlink),
+            _ => None,
         }
     }
 
@@ -1205,21 +1253,49 @@ impl Disk for RealDisk {
         }
         // The overlay leaves `work/work` with mode 000.
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
-        for name in self.list(p)? {
-            self.remove_all(&p.join(OsStr::from_bytes(&name)))?;
+        for e in self.list(p)? {
+            let c = p.join(OsStr::from_bytes(&e.name));
+            match e.kind {
+                Some(Kind::Whiteout) => self.remove(&c)?,
+                Some(Kind::File | Kind::Symlink) => std::fs::remove_file(&c)?,
+                _ => self.remove_all(&c)?,
+            }
         }
         std::fs::remove_dir(p)
     }
 
-    fn list(&self, dir: &Path) -> io::Result<Vec<Vec<u8>>> {
+    fn list(&self, dir: &Path) -> io::Result<Vec<Entry>> {
         #[cfg(target_os = "freebsd")]
-        let names = unionfs::entries(dir).map(|v| v.into_iter().map(|(n, _)| n).collect());
-        #[cfg(not(target_os = "freebsd"))]
-        let names = std::fs::read_dir(dir).and_then(|r| {
-            r.map(|e| e.map(|e| e.file_name().as_bytes().to_vec()))
+        let entries = unionfs::entries(dir).map(|v| {
+            v.into_iter()
+                .map(|(name, t)| Entry {
+                    name,
+                    kind: unionfs::kind(t),
+                })
                 .collect()
         });
-        not_found_ok(names)
+        // An overlayfs whiteout is a device: only its `rdev` tells, so it has no kind here.
+        #[cfg(not(target_os = "freebsd"))]
+        let entries = std::fs::read_dir(dir).and_then(|r| {
+            r.map(|e| {
+                let e = e?;
+                let t = e.file_type()?;
+                Ok(Entry {
+                    name: e.file_name().into_vec(),
+                    kind: if t.is_dir() {
+                        Some(Kind::Dir)
+                    } else if t.is_file() {
+                        Some(Kind::File)
+                    } else if t.is_symlink() {
+                        Some(Kind::Symlink)
+                    } else {
+                        None
+                    },
+                })
+            })
+            .collect()
+        });
+        not_found_ok(entries)
     }
 
     fn meta(&self, p: &Path) -> io::Result<Option<Meta>> {
@@ -1227,15 +1303,7 @@ impl Disk for RealDisk {
         let Some(m) = not_found_ok(std::fs::symlink_metadata(p).map(Some))? else {
             #[cfg(target_os = "freebsd")]
             if unionfs::is_whiteout(p)? {
-                return Ok(Some(Meta {
-                    kind: Kind::Whiteout,
-                    mode: 0,
-                    size: 0,
-                    mtime: 0,
-                    id: (0, 0),
-                    nlink: 1,
-                    opaque: false,
-                }));
+                return Ok(Some(Meta::WHITEOUT));
             }
             return Ok(None);
         };
@@ -1428,7 +1496,7 @@ pub fn drop_outputs(disk: &dyn Disk, paths: &Paths) -> io::Result<bool> {
 fn markers(disk: &dyn Disk, paths: &Paths) -> io::Result<Vec<PathBuf>> {
     let state = paths.state();
     Ok(disk
-        .list(&state)?
+        .names(&state)?
         .into_iter()
         .filter(|n| n.starts_with(b"session-"))
         .map(|n| state.join(OsStr::from_bytes(&n)))
