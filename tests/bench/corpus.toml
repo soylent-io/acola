@@ -150,10 +150,10 @@ build = "swiftly run swift build -c release --swift-sdk x86_64-apple-macosx --di
 # FreeBSD: the swift6 package (Swift 6.4.0) with a Swift SDK `macosx` built from 6.4.0's macOS runtime,
 # and SwiftPM's native build system (swift-build finds no `macosx` platform without Xcode). swift-crypto's
 # manifest builds its own API for every target on a FreeBSD host, so CryptoKit (SecureEnclave) is
-# missing for macOS: the clean step limits that to its non-Apple branch (approved patch).
-clean_freebsd = "git clean -fdxq -e /.build && { [ ! -d .build ] || find .build -mindepth 1 -maxdepth 1 ! -name checkouts ! -name repositories ! -name artifacts ! -name workspace-state.json -exec rm -rf {} +; } && { [ ! -f .build/checkouts/swift-crypto/Package.swift ] || sed -i '' 's/if development || isFreeBSD {/if development {/' .build/checkouts/swift-crypto/Package.swift; }"
+# missing for macOS: the build patches it, after resolving (the forget drops .build), to its
+# non-Apple branch (approved patch).
 warm_freebsd = "/usr/local/swift6/usr/local/bin/swift package resolve"
-build_freebsd = "/usr/local/swift6/usr/local/bin/swift build -c release --swift-sdk x86_64-apple-macosx --disable-get-task-allow-entitlement --build-system native -j $jobs"
+build_freebsd = "/usr/local/swift6/usr/local/bin/swift package resolve && sed -i '' 's/if development || isFreeBSD {/if development {/' .build/checkouts/swift-crypto/Package.swift && /usr/local/swift6/usr/local/bin/swift build -c release --swift-sdk x86_64-apple-macosx --disable-get-task-allow-entitlement --build-system native -j $jobs"
 build_darwin = "swift build -c release --disable-get-task-allow-entitlement -j $jobs"
 
 # Dropped: Bun's install of Mattermost fails, and npm alone gives no Bun comparison.
@@ -204,6 +204,7 @@ skip_darwin = "Linux builds only on a Linux host"
 # another, so the kernel does not need the userland. buildworld and kernel-toolchain start with an
 # empty objdir (the previous one is moved aside); buildkernel's WITH_CLEAN empties its kernel's.
 # On a FreeBSD build host they build natively, with make and the base system's LLVM.
+# On macOS, make.py uses LLVM 21 from swift.org's Swift 6.4.0 toolchain (unpacked in ~/.acola/env).
 [freebsd-world]
 push_files = "**/Makefile* **/*.mk contrib/bmake/** sys/sys/** contrib/llvm-project/llvm/include/**"
 repo = "https://github.com/freebsd/freebsd-src"
@@ -213,7 +214,7 @@ shallow = "true"
 clean = "git clean -fdxq && { [ ! -e $obj-world ] || mv $obj-world $obj-world.old.$(date +%s); }"
 build = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
 build_freebsd = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world make TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
-skip_darwin = "make.py needs LLVM with lld, which has no x86_64 macOS release build"
+build_darwin = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world tools/build/make.py --cross-bindir=$HOME/.acola/env/swift-6.4.0/usr/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
 
 [freebsd-kernel-toolchain]
 push_files = "**/Makefile* **/*.mk contrib/bmake/** sys/sys/** contrib/llvm-project/llvm/include/**"
@@ -224,7 +225,7 @@ shallow = "true"
 clean = "git clean -fdxq && { [ ! -e $obj-GENERIC ] || mv $obj-GENERIC $obj-GENERIC.old.$(date +%s); }"
 build = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
 build_freebsd = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC make TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
-skip_darwin = "make.py needs LLVM with lld, which has no x86_64 macOS release build"
+build_darwin = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=$HOME/.acola/env/swift-6.4.0/usr/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
 
 [freebsd-kernel]
 push_files = "**/Makefile* **/*.mk contrib/bmake/** sys/sys/** contrib/llvm-project/llvm/include/**"
@@ -235,4 +236,4 @@ shallow = "true"
 clean = "git clean -fdxq"
 build = "MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildkernel KERNCONF=GENERIC"
 build_freebsd = "MAKEOBJDIRPREFIX=$obj-GENERIC make TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildkernel KERNCONF=GENERIC"
-skip_darwin = "make.py needs LLVM with lld, which has no x86_64 macOS release build"
+build_darwin = "MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=$HOME/.acola/env/swift-6.4.0/usr/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildkernel KERNCONF=GENERIC"

@@ -208,37 +208,57 @@ the link back to the client. What each writes, from a Local build's tree on the 
     checkouts from its own cache on the builder within the timed build. A run without the
     forget, after the warm-up, took 218.4 s (+1%).
 
-## Second builder
+## Build hosts with 16 CPUs
 
-The corpus on a smaller builder, measured from 2026-12-18 to 2026-12-19: 16 vCPUs (16 cores, one
-thread each) of a Xeon (Granite Rapids) host, one NUMA node; AES-NI, VAES, AVX-512; 31 GiB;
-Ubuntu 26.04.1, kernel 7.0, `enable_uring=Y`; 1 TB virtio-blk. Its toolchains are the first
-builder's, except that Java 21 comes through `JAVA_HOME` (the host's default is 25) and Maven is
-3.9.16 (3.9.12 on the first builder). **Local** builds on the builder's own disk; **LAN acola 26.12.3** builds
-from the client VM above, with release v26.12.3 as client and agent and the corpus of 6d71dbd,
+The corpus on three build hosts of 16 vCPUs each, measured from 2026-12-18 to 2026-12-19, with
 each row cold after `acola --forget` (`buildkernel` reuses `kernel-toolchain`'s). Percentages
-compare with this table's Local column; Linux splits as above.
+compare with the Linux host's Local column; Linux splits as above.
 
-| Project | Build | Local | LAN acola 26.12.3 |
-|---|---|---|---|
-| curl (v8.23.0) | configure, make | 30.0 s | 38.3 s (+28%) |
-| git (v2.56.1) | Meson, ninja | 8.8 s | 13.5 s (+53%) |
-| git (v2.56.1, release tarball) | Meson, ninja | 8.4 s | 10.2 s (+21%) |
-| Protocol Buffers (v36.2) | CMake | 72.5 s | 90.0 s (+24%) |
-| Nushell (v0.117.0) | Cargo | 150.9 s | 176.1 s (+17%) |
-| Prometheus (v3.16.0) | `go build` | 71.2 s | 97.9 s (+38%) |
-| pydantic-core (v2.41.5) | maturin wheel | 61.9 s | 81.8 s (+32%) |
-| TypeScript (v6.0.3) | npm, hereby | 20.5 s | 22.9 s (+12%) |
-| TypeScript (v6.0.3) | Bun, hereby | 17.8 s | 19.5 s (+10%) |
-| Containerization (0.60.1), cross-built for macOS x86_64 | SwiftPM, Swift SDK `macosx` | 263.1 s | 265.9 s (+1%) |
-| Apache Maven (v3.10.2) | Maven, `-T 1C` | 30.1 s | 37.4 s (+24%) |
-| JUnit 5 (v5.14.5) | Gradle, `--parallel` | 138.6 s | 144.9 s (+5%) |
-| Jellyfin (v12.4) | .NET SDK 11 | 40.1 s | 44.3 s (+10%) |
-| Linux (v7.3.7) | `defconfig` | 167.5 s<br>9 + 159 | 166.6 s (-1%)<br>8 + 159 |
-| Linux (v7.3.7) | `allmodconfig` | 2495.2 s<br>9 + 2486 | 2323.3 s (-7%)<br>9 + 2314 |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `kernel-toolchain` through `make.py`, objdir `obj-GENERIC` | 496.9 s | 511.1 s (+3%) |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildkernel` GENERIC through `make.py`, objdir `obj-GENERIC` | 152.3 s | 146.4 s (-4%) |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildworld` through `make.py`, objdir `obj-world` | 2151.6 s | 2183.9 s (+2%) |
+- **Linux**: 16 vCPUs (16 cores, one thread each) of a Xeon (Granite Rapids) host, one NUMA node;
+  AES-NI, VAES, AVX-512; 31 GiB; Ubuntu 26.04.1, kernel 7.0, `enable_uring=Y`; 1 TB virtio-blk. Its
+  toolchains are the first builder's, except that Java 21 comes through `JAVA_HOME` (the host's
+  default is 25) and Maven is 3.9.16 (3.9.12 on the first builder). **Local** builds on its own
+  disk; **LAN acola 26.12.3** from the client VM above, with release v26.12.3 as client and agent
+  and the corpus of 6d71dbd.
+- **FreeBSD**: the same kind of VM (16 vCPUs of a Granite Rapids host, 31 GiB), FreeBSD
+  15.2-RELEASE, 483 GB disk. Toolchains from packages (Java 21, Node 24.24.0, Python 3.11, CMake
+  3.31, Meson 1.12) and in `~/.acola/env` (Rust, Go, Maven 3.9.16). The FreeBSD rows build
+  natively with `make` instead of `make.py`; Containerization cross-builds with the `swift6`
+  package (Swift 6.4.0). The client, the agent and the corpus are those of the macOS column.
+- **macOS**: a macOS 26 VM, 16 vCPUs (Skylake), 32 GiB, 500 GB disk; Command Line Tools 26.6
+  (Apple clang 21, Swift 6.3.3), and in `~/.acola/env`: Rust, Go, Java 21, Maven 3.9.16, Node
+  24.11.1, Bun 1.4.5, .NET SDK 11.0.101, Python 3.9 (the system's) with Meson, CMake and maturin,
+  and curl's autotools, OpenSSL 3.5.4 and libpsl 0.21.5, built from source.
+- **LAN acola 26.12.4** (FreeBSD and macOS): the tree on a client VM on the same pod network,
+  with release v26.12.4 as client and agent and the corpus of this commit's `corpus.toml`, whose
+  `_freebsd` and `_darwin` fields adapt rows to the host.
+
+| Project | Build | Linux: Local | Linux: LAN acola 26.12.3 | FreeBSD: LAN acola 26.12.4 | macOS: LAN acola 26.12.4 |
+|---|---|---|---|---|---|
+| curl (v8.23.0) | configure, make | 30.0 s | 38.3 s (+28%) | 26.3 s (-12%) | 80.4 s (+168%) |
+| git (v2.56.1) | Meson, ninja | 8.8 s | 13.5 s (+53%) | 14.5 s (+65%) | 53.5 s (+508%) |
+| git (v2.56.1, release tarball) | Meson, ninja | 8.4 s | 10.2 s (+21%) | 10.9 s (+30%) | 48.4 s (+476%) |
+| Protocol Buffers (v36.2) | CMake | 72.5 s | 90.0 s (+24%) | 73.6 s (+2%) | 94.3 s (+30%) |
+| Nushell (v0.117.0) | Cargo | 150.9 s | 176.1 s (+17%) | 157.4 s (+4%) | 247.1 s (+64%) |
+| Prometheus (v3.16.0) | `go build` | 71.2 s | 97.9 s (+38%) | 108.3 s (+52%) | 115.8 s (+63%) |
+| pydantic-core (v2.41.5) | maturin wheel | 61.9 s | 81.8 s (+32%) | 82.1 s (+33%) | 105.4 s (+70%) |
+| TypeScript (v6.0.3) | npm, hereby | 20.5 s | 22.9 s (+12%) | 22.5 s (+10%) | 33.0 s (+61%) |
+| TypeScript (v6.0.3) | Bun, hereby | 17.8 s | 19.5 s (+10%) | —¹ | 31.0 s (+74%) |
+| Containerization (0.60.1), cross-built for macOS x86_64 | SwiftPM, Swift SDK `macosx` | 263.1 s | 265.9 s (+1%) | … | 338.0 s (+28%)⁵ |
+| Apache Maven (v3.10.2) | Maven, `-T 1C` | 30.1 s | 37.4 s (+24%) | 25.2 s (-16%) | 46.3 s (+54%) |
+| JUnit 5 (v5.14.5) | Gradle, `--parallel` | 138.6 s | 144.9 s (+5%) | —² | 202.6 s (+46%) |
+| Jellyfin (v12.4) | .NET SDK 11 | 40.1 s | 44.3 s (+10%) | —³ | 77.7 s (+94%) |
+| Linux (v7.3.7) | `defconfig` | 167.5 s<br>9 + 159 | 166.6 s (-1%)<br>8 + 159 | —⁴ | —⁴ |
+| Linux (v7.3.7) | `allmodconfig` | 2495.2 s<br>9 + 2486 | 2323.3 s (-7%)<br>9 + 2314 | —⁴ | —⁴ |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `kernel-toolchain` through `make.py`, objdir `obj-GENERIC` | 496.9 s | 511.1 s (+3%) | 666.6 s (+34%) | — |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildkernel` GENERIC through `make.py`, objdir `obj-GENERIC` | 152.3 s | 146.4 s (-4%) | 139.0 s (-9%) | — |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildworld` through `make.py`, objdir `obj-world` | 2151.6 s | 2183.9 s (+2%) | 2022.3 s (-6%) | — |
+
+1. No Bun build for FreeBSD.
+2. The Kotlin Gradle plugin stops on an unknown host OS ("Unknown operating system: FreeBSD").
+3. FreeBSD's .NET port is SDK 9; the row needs SDK 11.
+4. Linux builds only on a Linux host.
+5. Built natively for macOS with the host's Swift 6.3.3, not cross-built.
 
 ## FUSE requests
 
