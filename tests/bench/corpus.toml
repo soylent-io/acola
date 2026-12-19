@@ -150,17 +150,6 @@ build = "swiftly run swift build -c release --swift-sdk x86_64-apple-macosx --di
 skip_freebsd = "no Swift toolchain with the Swift SDK `macosx` for FreeBSD"
 build_darwin = "swift build -c release --disable-get-task-allow-entitlement -j $jobs"
 
-# acola's own Rust workspace. The commit is not public yet: its tree is cloned into place
-# from a bundle of this repository. The target directory is on the build host. At that commit the
-# workspace is still in native/.
-[acola]
-src = "acola"
-commit = "7cbc3a2d54bd64d46a046678bb205047833dca45"
-warm = "cd native && cargo fetch"
-clean = "git clean -fdxq && cd native && CARGO_TARGET_DIR=$c/target/acola cargo clean"
-build = "cd native && CARGO_TARGET_DIR=$c/target/acola cargo build --release --workspace"
-skip_freebsd = "this commit has no FreeBSD support (its `platform` module)"
-
 # Dropped: Bun's install of Mattermost fails, and npm alone gives no Bun comparison.
 # Mattermost's webapp (npm workspaces; postinstall builds the platform packages, then webpack),
 # built two ways in one shallow checkout. npm installs from its warmed cache; Bun's cache is

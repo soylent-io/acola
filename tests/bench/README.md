@@ -30,7 +30,7 @@ How the corpus in [corpus.toml](corpus.toml) is built, queued, re-run and record
 
 ## Columns
 
-Mac, Local, LAN reverse sshfs, WAN reverse sshfs, LAN acola PoC, WAN acola PoC. Local, the tree
+Local, LAN reverse sshfs, WAN reverse sshfs, LAN acola PoC, WAN acola PoC. Local, the tree
 on the builder's own disk, is the baseline.
 
 ## The queue
@@ -57,8 +57,7 @@ on the builder's own disk, is the baseline.
 
 ## Recording
 
-- A measured cell is "N s (+P%)" against Local, using the midpoint for a Local range. Mac cells
-  are seconds only.
+- A measured cell is "N s (+P%)" against Local, using the midpoint for a Local range.
 - ❓ marks an acola time slower than reverse sshfs over the same link. A cell is marked once both
   times are in.
 - "❌ failed" carries a footnote with the cause; "⚠️ N s" is a pass on a second attempt, also
