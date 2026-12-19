@@ -6,19 +6,23 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use acola_local::platform::{self as p, Stat, rename_flags};
 use acola_proto::Kind;
 
 use crate::fs::{Attr, DirItem, Done, Errno, Fs, Ino, SetAttrs, io_errno as errno};
+use crate::outdirs::{attr, open_at};
 use crate::xattr;
 
 /// Nodes from the root down, each with its name.
 type Branch = Vec<(Ino, Box<[u8]>)>;
+
+/// An entry's upper directory and its name there.
+type Place = (OwnedFd, Box<[u8]>);
 
 /// The root's inode number, FUSE's and `Fs`'s.
 pub const ROOT: Ino = crate::fs::ROOT;
@@ -36,8 +40,8 @@ pub trait Lower: Send + Sync {
     fn forget(&self, ino: Ino, n: u64);
     fn getattr(&self, ino: Ino) -> Result<Attr, Errno>;
     fn readlink(&self, ino: Ino) -> Result<Vec<u8>, Errno>;
-    /// A directory's entries, without `.` and `..`.
-    fn list(&self, ino: Ino) -> Result<Vec<DirItem>, Errno>;
+    /// A directory's entries; `.` and `..` may be among them.
+    fn list(&self, ino: Ino) -> Result<Arc<Vec<DirItem>>, Errno>;
     fn read(&self, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>, Errno>;
 }
 
@@ -67,16 +71,11 @@ impl Lower for Fs {
         Fs::readlink(self, ino)
     }
 
-    fn list(&self, ino: Ino) -> Result<Vec<DirItem>, Errno> {
+    fn list(&self, ino: Ino) -> Result<Arc<Vec<DirItem>>, Errno> {
         let fh = wait(|d| Fs::opendir(self, ino, d))?;
         let items = Fs::readdir(self, fh);
         Fs::releasedir(self, fh);
-        let items = items.ok_or(libc::EBADF)?;
-        Ok(items
-            .iter()
-            .filter(|i| !matches!(&*i.name, b"." | b".."))
-            .cloned()
-            .collect())
+        items.ok_or(libc::EBADF)
     }
 
     fn read(&self, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
@@ -84,19 +83,15 @@ impl Lower for Fs {
     }
 }
 
+/// The names of a lower listing but `.` and `..`.
+fn listed(items: &[DirItem]) -> impl Iterator<Item = &DirItem> {
+    items.iter().filter(|i| !matches!(&*i.name, b"." | b".."))
+}
+
 /// A lookup of the lower layer, given back when dropped.
 struct Held<'a> {
     lower: &'a dyn Lower,
     attr: Attr,
-}
-
-impl Held<'_> {
-    /// The lookup, now the caller's to give back.
-    fn keep(self) -> Ino {
-        let ino = self.attr.ino;
-        std::mem::forget(self);
-        ino
-    }
 }
 
 impl Drop for Held<'_> {
@@ -149,6 +144,14 @@ impl Probe<'_> {
     }
 }
 
+/// Where a node is now.
+enum Where {
+    /// In the upper layer: its directory there and its name, none for the root.
+    Upper(Stat, Option<Place>),
+    Lower(Ino),
+    Gone,
+}
+
 struct Node {
     /// [`GONE`] once unlinked or replaced; the root is its own parent.
     parent: Ino,
@@ -158,6 +161,14 @@ struct Node {
     lower_refs: u64,
     /// The kernel's lookups.
     nlookup: u64,
+}
+
+impl Node {
+    /// The lower node and the lookups of it held, now the caller's to give back.
+    fn take_lower(&mut self) -> Option<(Ino, u64)> {
+        let refs = std::mem::take(&mut self.lower_refs);
+        self.lower.take().filter(|_| refs > 0).map(|l| (l, refs))
+    }
 }
 
 enum Handle {
@@ -218,106 +229,95 @@ pub struct Union {
     mount: u64,
     path: PathBuf,
     state: Mutex<State>,
-    /// One copy-up at a time: two of one file would each rename their copy over the other's.
-    copying: Mutex<()>,
+    /// Nodes being copied up: a second copy of one would rename over the first's.
+    copying: Mutex<HashSet<Ino>>,
+    copied: Condvar,
 }
 
-/// Attributes as the build sees them; the platform layer keeps no access time.
-fn attr(ino: Ino, st: &Stat) -> Attr {
-    Attr {
-        ino,
-        kind: st.kind,
-        mode: st.mode,
-        size: st.size,
-        atime: st.mtime,
-        mtime: st.mtime,
-        ctime: st.ctime,
-        nlink: st.nlink,
+/// Opens the directory `name` in `dir`, or `dir` itself for an empty name.
+fn open_dir(dir: BorrowedFd, name: &[u8]) -> Result<OwnedFd, Errno> {
+    match name {
+        b"" => dir.try_clone_to_owned().map_err(errno),
+        name => Ok(open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?.into()),
     }
-}
-
-/// Opens `name` in `dir` without following a symlink.
-fn open_at(dir: BorrowedFd, name: &[u8], flags: i32, mode: u32) -> Result<File, Errno> {
-    if !p::valid_name(name) {
-        return Err(libc::EINVAL);
-    }
-    let c = std::ffi::CString::new(name).map_err(|_| libc::EINVAL)?;
-    let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: a valid descriptor and a NUL-terminated name.
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags, mode as libc::c_uint) };
-    if fd < 0 {
-        return Err(errno(io::Error::last_os_error()));
-    }
-    // SAFETY: a descriptor just opened and owned by nobody else.
-    Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
 
 /// Whether the directory `name` in `dir` (or `dir` itself, for an empty name) is opaque.
 fn opaque_at(dir: &OwnedFd, name: &[u8]) -> bool {
-    let v = match name {
-        b"" => xattr::get(dir.as_fd(), xattr::OPAQUE),
-        name => match open_at(dir.as_fd(), name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
-            Ok(d) => xattr::get(d.as_fd(), xattr::OPAQUE),
-            Err(_) => return false,
-        },
-    };
-    matches!(v, Ok(Some(v)) if v == b"y")
+    open_dir(dir.as_fd(), name).is_ok_and(|d| xattr::is_opaque(d.as_fd()))
 }
 
-/// Whether `name` in `dir`, an empty regular file, is a whiteout.
-fn is_whiteout(dir: BorrowedFd, name: &[u8]) -> bool {
-    open_at(dir, name, libc::O_RDONLY, 0)
-        .is_ok_and(|f| matches!(xattr::get(f.as_fd(), xattr::WHITEOUT), Ok(Some(_))))
+/// Marks the directory `name` in `dir` opaque.
+fn make_opaque(dir: &OwnedFd, name: &[u8]) -> Result<(), Errno> {
+    xattr::set_opaque(open_dir(dir.as_fd(), name)?.as_fd(), true).map_err(errno)
+}
+
+/// Whether `name` in `dir`, with `st` its attributes, is a whiteout.
+fn whiteout(dir: BorrowedFd, name: &[u8], st: &Stat) -> bool {
+    st.kind == Kind::File
+        && st.size == 0
+        && open_at(dir, name, libc::O_RDONLY, 0).is_ok_and(|f| xattr::is_whiteout(f.as_fd()))
 }
 
 fn up_at(dir: &OwnedFd, name: &[u8]) -> Result<Up, Errno> {
     match p::stat_at(dir.as_fd(), name) {
-        Ok(st) if st.kind == Kind::File && st.size == 0 && is_whiteout(dir.as_fd(), name) => {
-            Ok(Up::Whiteout)
-        }
+        Ok(st) if whiteout(dir.as_fd(), name, &st) => Ok(Up::Whiteout),
         Ok(st) => Ok(Up::Entry(st)),
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(Up::Missing),
         Err(e) => Err(errno(e)),
     }
 }
 
-/// A fresh name for a temporary file of the union.
-fn temp_name() -> Vec<u8> {
+/// Writes `name` in `dir` whole or not at all: `fill` writes a temporary file renamed over it.
+fn put_atomic(
+    dir: &OwnedFd,
+    name: &[u8],
+    fill: impl FnOnce(&File, &[u8]) -> Result<(), Errno>,
+) -> Result<(), Errno> {
     let mut r = [0u8; 8];
     crate::staging::random(&mut r);
-    [TEMP, acola_proto::hex(&r).as_bytes()].concat()
-}
-
-/// Puts a whiteout at `name` in `dir`, whole or not at all.
-fn put_whiteout(dir: &OwnedFd, name: &[u8]) -> Result<(), Errno> {
-    let tmp = temp_name();
-    let made = (|| {
-        let f = open_at(
-            dir.as_fd(),
-            &tmp,
-            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
-            0o600,
-        )?;
-        xattr::set(f.as_fd(), xattr::WHITEOUT, b"y").map_err(errno)?;
+    let tmp = [TEMP, acola_proto::hex(&r).as_bytes()].concat();
+    let done = (|| {
+        let f = p::create_excl_at(dir.as_fd(), &tmp, 0o600).map_err(errno)?;
+        fill(&f, &tmp)?;
         p::rename_at(dir.as_fd(), &tmp, dir.as_fd(), name, 0).map_err(errno)
     })();
-    if made.is_err() {
+    if done.is_err() {
         let _ = p::unlink_at(dir.as_fd(), &tmp, false);
     }
-    made
+    done
 }
 
-/// Removes every whiteout in the upper directory `dir`; ENOTEMPTY if it holds anything else.
-fn clear_dir(dir: &OwnedFd, mount: u64) -> Result<Vec<Vec<u8>>, Errno> {
-    let mut gone = Vec::new();
+fn put_whiteout(dir: &OwnedFd, name: &[u8]) -> Result<(), Errno> {
+    put_atomic(dir, name, |f, _| {
+        xattr::set(f.as_fd(), xattr::WHITEOUT, b"y").map_err(errno)
+    })
+}
+
+/// The whiteouts in the upper directory `dir`; ENOTEMPTY if it holds anything else.
+fn whiteouts_only(dir: &OwnedFd, mount: u64) -> Result<Vec<Vec<u8>>, Errno> {
+    let mut found = Vec::new();
     for e in p::list_portable(dir.as_fd(), mount).map_err(errno)? {
-        let wh = e.stat.kind == Kind::File && e.stat.size == 0 && is_whiteout(dir.as_fd(), &e.name);
-        if !wh {
+        if !whiteout(dir.as_fd(), &e.name, &e.stat) {
             return Err(libc::ENOTEMPTY);
         }
-        gone.push(e.name);
+        found.push(e.name);
     }
-    Ok(gone)
+    Ok(found)
+}
+
+/// A time for `futimens`: none leaves it.
+fn timespec(ns: Option<i64>) -> libc::timespec {
+    match ns {
+        Some(ns) => libc::timespec {
+            tv_sec: ns.div_euclid(1_000_000_000) as libc::time_t,
+            tv_nsec: ns.rem_euclid(1_000_000_000) as _,
+        },
+        None => libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT as _,
+        },
+    }
 }
 
 impl Union {
@@ -335,7 +335,7 @@ impl Union {
             Node {
                 parent: ROOT,
                 name: Box::default(),
-                lower: Some(crate::fs::ROOT),
+                lower: Some(ROOT),
                 lower_refs: 0,
                 nlookup: 1,
             },
@@ -346,7 +346,8 @@ impl Union {
             mount,
             path: upper.to_path_buf(),
             state: Mutex::new(st),
-            copying: Mutex::new(()),
+            copying: Mutex::default(),
+            copied: Condvar::new(),
         })
     }
 
@@ -394,6 +395,13 @@ impl Union {
         self.lock().nodes.get(&ino).and_then(|n| n.lower)
     }
 
+    /// Gives back lookups of the lower layer.
+    fn give_back(&self, held: Option<(Ino, u64)>) {
+        if let Some((l, refs)) = held {
+            self.lower.forget(l, refs);
+        }
+    }
+
     /// `name` in the directory node `parent`, in both layers.
     fn probe(&self, parent: Ino, name: &[u8]) -> Result<Probe<'_>, Errno> {
         let dir = self.upper_dir(&self.path(parent)?)?;
@@ -433,38 +441,51 @@ impl Union {
                 if n.lower == Some(l) {
                     n.lower_refs += 1;
                 } else {
-                    old = n.lower.zip(Some(n.lower_refs));
+                    old = n.take_lower();
                     (n.lower, n.lower_refs) = (Some(l), 1);
                 }
             }
             ino
         };
-        if let Some((l, refs)) = old.filter(|(_, r)| *r > 0) {
-            self.lower.forget(l, refs);
-        }
+        self.give_back(old);
         ino
     }
 
+    /// LOOKUP: the lower layer is asked only where the upper one leaves the answer to it, or
+    /// for the lower half of a merged directory.
     pub fn lookup(&self, parent: Ino, name: &[u8]) -> Result<Option<Attr>, Errno> {
-        let pr = self.probe(parent, name)?;
-        match pr.up {
+        let dir = self.upper_dir(&self.path(parent)?)?;
+        let up = match &dir {
+            Some(d) => up_at(d, name)?,
+            None => Up::Missing,
+        };
+        let lower = |hidden: bool| match self.lower_of(parent).filter(|_| !hidden) {
+            Some(l) => self.lower.lookup(l, name),
+            None => Ok(None),
+        };
+        match up {
             Up::Whiteout => Ok(None),
             Up::Missing => {
-                let Some(l) = pr.lower else {
+                let Some(a) = lower(dir.as_ref().is_some_and(|d| opaque_at(d, b"")))? else {
                     return Ok(None);
                 };
-                let a = l.attr.clone();
-                let ino = self.learned(parent, name, Some(l.keep()));
+                let ino = self.learned(parent, name, Some(a.ino));
                 Ok(Some(Attr { ino, ..a }))
             }
             Up::Entry(st) => {
-                // A directory in both layers is merged: its lower entries are listed through
-                // the lower node it keeps.
-                let merged = st.kind == Kind::Dir && !pr.up_opaque;
-                let l = pr
-                    .lower
-                    .filter(|l| merged && l.attr.kind == Kind::Dir)
-                    .map(Held::keep);
+                let d = dir.as_ref().unwrap();
+                let merged = st.kind == Kind::Dir && !opaque_at(d, name) && !opaque_at(d, b"");
+                let l = match merged {
+                    true => match lower(false)? {
+                        Some(a) if a.kind == Kind::Dir => Some(a.ino),
+                        Some(a) => {
+                            self.lower.forget(a.ino, 1);
+                            None
+                        }
+                        None => None,
+                    },
+                    false => None,
+                };
                 Ok(Some(attr(self.learned(parent, name, l), &st)))
             }
         }
@@ -478,70 +499,90 @@ impl Union {
                 return;
             };
             node.nlookup = node.nlookup.saturating_sub(n);
-            if node.nlookup > 0 || node.lower_refs == 0 {
-                return;
+            match node.nlookup {
+                0 => node.take_lower(),
+                _ => None,
             }
-            let refs = std::mem::take(&mut node.lower_refs);
-            node.lower.take().map(|l| (l, refs))
         };
-        if let Some((l, refs)) = held {
-            self.lower.forget(l, refs);
-        }
+        self.give_back(held);
     }
 
-    /// Where the node is now: its upper entry, its lower node, or neither.
-    fn at(&self, ino: Ino) -> Result<Result<Stat, Option<Ino>>, Errno> {
+    /// Where the node is now.
+    fn at(&self, ino: Ino) -> Result<Where, Errno> {
         if ino == ROOT {
-            return p::fstat(self.upper.as_fd()).map(Ok).map_err(errno);
+            return Ok(Where::Upper(
+                p::fstat(self.upper.as_fd()).map_err(errno)?,
+                None,
+            ));
         }
         let mut path = self.path(ino)?;
         let (_, name) = path.pop().unwrap();
         let Some(dir) = self.upper_dir(&path)? else {
-            return Ok(Err(self.lower_of(ino)));
+            return Ok(self.lower_of(ino).map_or(Where::Gone, Where::Lower));
         };
-        match up_at(&dir, &name)? {
-            Up::Entry(st) => Ok(Ok(st)),
-            Up::Whiteout => Ok(Err(None)),
-            Up::Missing if opaque_at(&dir, b"") => Ok(Err(None)),
-            Up::Missing => Ok(Err(self.lower_of(ino))),
-        }
+        Ok(match up_at(&dir, &name)? {
+            Up::Entry(st) => Where::Upper(st, Some((dir, name))),
+            Up::Whiteout => Where::Gone,
+            Up::Missing if opaque_at(&dir, b"") => Where::Gone,
+            Up::Missing => self.lower_of(ino).map_or(Where::Gone, Where::Lower),
+        })
     }
 
-    /// The node's upper directory and name there; ENOENT without an upper entry.
-    fn place(&self, ino: Ino) -> Result<(OwnedFd, Box<[u8]>), Errno> {
-        let mut path = self.path(ino)?;
-        let (_, name) = path.pop().ok_or(libc::EISDIR)?;
-        Ok((self.upper_dir(&path)?.ok_or(libc::ENOENT)?, name))
+    /// The node's upper directory and name there, after a copy-up; none for the root.
+    fn upper_place(&self, ino: Ino) -> Result<Option<Place>, Errno> {
+        self.copy_up(ino)?;
+        match self.at(ino)? {
+            Where::Upper(_, place) => Ok(place),
+            _ => Err(libc::ENOENT),
+        }
     }
 
     fn handle(&self, fh: u64) -> Option<Arc<Handle>> {
         self.lock().files.get(&fh).cloned()
     }
 
+    /// The handle's file in the upper layer, if it is one.
+    fn upper_file(&self, fh: u64) -> Option<Arc<Handle>> {
+        self.handle(fh).filter(|h| matches!(**h, Handle::Upper(_)))
+    }
+
     pub fn getattr(&self, ino: Ino, fh: Option<u64>) -> Result<Attr, Errno> {
-        if let Some(h) = fh.and_then(|fh| self.handle(fh))
+        if let Some(h) = fh.and_then(|fh| self.upper_file(fh))
             && let Handle::Upper(f) = &*h
         {
             return Ok(attr(ino, &p::fstat(f.as_fd()).map_err(errno)?));
         }
         match self.at(ino)? {
-            Ok(st) => Ok(attr(ino, &st)),
-            Err(Some(l)) => Ok(Attr {
+            Where::Upper(st, _) => Ok(attr(ino, &st)),
+            Where::Lower(l) => Ok(Attr {
                 ino,
                 ..self.lower.getattr(l)?
             }),
-            Err(None) => Err(libc::ENOENT),
+            Where::Gone => Err(libc::ENOENT),
         }
+    }
+
+    /// Waits until no other copy-up holds `ino`, then holds it.
+    fn claim(&self, ino: Ino) -> CopyClaim<'_> {
+        let mut c = self.copying.lock().unwrap();
+        while c.contains(&ino) {
+            c = self.copied.wait(c).unwrap();
+        }
+        c.insert(ino);
+        CopyClaim { u: self, ino }
     }
 
     /// Copies the node, and the directories above it, from the lower layer to the upper one
     /// unless the upper layer has it (U4).
     fn copy_up(&self, ino: Ino) -> Result<(), Errno> {
+        if matches!(self.at(ino)?, Where::Upper(..)) {
+            return Ok(());
+        }
         let path = self.path(ino)?;
-        let _one = self.copying.lock().unwrap();
         let mut dir = self.upper.try_clone().map_err(errno)?;
         for (i, (node, name)) in path.iter().enumerate() {
             let last = i + 1 == path.len();
+            let _claim = self.claim(*node);
             match up_at(&dir, name)? {
                 Up::Entry(_) if last => return Ok(()),
                 Up::Entry(st) if st.kind == Kind::Dir => {}
@@ -567,21 +608,14 @@ impl Union {
                     }
                 }
             }
-            dir = open_at(dir.as_fd(), name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?.into();
+            dir = open_dir(dir.as_fd(), name)?;
         }
         Ok(())
     }
 
     /// Copies the lower file `l` whole to `name` in `dir`, with its mode and mtime.
     fn copy_file(&self, dir: &OwnedFd, name: &[u8], l: Ino, a: &Attr) -> Result<(), Errno> {
-        let tmp = temp_name();
-        let done = (|| {
-            let f = open_at(
-                dir.as_fd(),
-                &tmp,
-                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
-                0o600,
-            )?;
+        put_atomic(dir, name, |f, tmp| {
             let mut at = 0;
             loop {
                 let b = self.lower.read(l, at, CHUNK)?;
@@ -591,14 +625,9 @@ impl Union {
                 f.write_all_at(&b, at).map_err(errno)?;
                 at += b.len() as u64;
             }
-            p::set_mode_at(dir.as_fd(), &tmp, a.mode & 0o7777).map_err(errno)?;
-            p::set_times_at(dir.as_fd(), &tmp, Some(a.atime), Some(a.mtime)).map_err(errno)?;
-            p::rename_at(dir.as_fd(), &tmp, dir.as_fd(), name, 0).map_err(errno)
-        })();
-        if done.is_err() {
-            let _ = p::unlink_at(dir.as_fd(), &tmp, false);
-        }
-        done
+            p::set_mode_at(dir.as_fd(), tmp, a.mode & 0o7777).map_err(errno)?;
+            p::set_times_at(dir.as_fd(), tmp, Some(a.atime), Some(a.mtime)).map_err(errno)
+        })
     }
 
     fn keep(&self, h: Handle) -> u64 {
@@ -615,40 +644,50 @@ impl Union {
             self.copy_up(ino)?;
         }
         match self.at(ino)? {
-            Ok(_) => {
-                let (dir, name) = self.place(ino)?;
+            Where::Upper(_, Some((dir, name))) => {
                 let flags = flags & (libc::O_ACCMODE | libc::O_TRUNC);
-                Ok(self.keep(Handle::Upper(Arc::new(open_at(
-                    dir.as_fd(),
-                    &name,
-                    flags,
-                    0,
-                )?))))
+                let f = open_at(dir.as_fd(), &name, flags, 0)?;
+                Ok(self.keep(Handle::Upper(Arc::new(f))))
             }
-            Err(Some(l)) => Ok(self.keep(Handle::Lower(l))),
-            Err(None) => Err(libc::ENOENT),
+            Where::Upper(_, None) => Err(libc::EISDIR),
+            Where::Lower(l) => Ok(self.keep(Handle::Lower(l))),
+            Where::Gone => Err(libc::ENOENT),
         }
     }
 
-    pub fn read(&self, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
-        match &*self.handle(fh).ok_or(libc::EBADF)? {
-            Handle::Upper(f) => {
-                let mut buf = vec![0u8; size as usize];
-                let n = crate::fs::read_at(f, &mut buf, offset).map_err(errno)?;
+    /// READ of a handle in the upper layer, which waits for nothing; none for another handle.
+    pub fn read_upper(&self, fh: u64, offset: u64, size: u32) -> Option<Result<Vec<u8>, Errno>> {
+        let h = self.upper_file(fh)?;
+        let Handle::Upper(f) = &*h else {
+            return None;
+        };
+        let mut buf = vec![0u8; size as usize];
+        Some(match crate::fs::read_at(f, &mut buf, offset) {
+            Ok(n) => {
                 buf.truncate(n);
                 Ok(buf)
             }
+            Err(e) => Err(errno(e)),
+        })
+    }
+
+    pub fn read(&self, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
+        if let Some(r) = self.read_upper(fh, offset, size) {
+            return r;
+        }
+        match &*self.handle(fh).ok_or(libc::EBADF)? {
             Handle::Lower(l) => self.lower.read(*l, offset, size),
+            Handle::Upper(_) => unreachable!(),
         }
     }
 
     pub fn write(&self, fh: u64, offset: u64, data: &[u8]) -> Result<u32, Errno> {
-        match &*self.handle(fh).ok_or(libc::EBADF)? {
-            Handle::Upper(f) => {
+        match self.upper_file(fh).as_deref() {
+            Some(Handle::Upper(f)) => {
                 f.write_all_at(data, offset).map_err(errno)?;
                 Ok(data.len() as u32)
             }
-            Handle::Lower(_) => Err(libc::EBADF),
+            _ => Err(libc::EBADF),
         }
     }
 
@@ -657,48 +696,49 @@ impl Union {
     }
 
     pub fn fsync(&self, fh: u64) -> Result<(), Errno> {
-        match self.handle(fh).as_deref() {
+        match self.upper_file(fh).as_deref() {
             Some(Handle::Upper(f)) => f.sync_all().map_err(errno),
             _ => Ok(()),
         }
     }
 
     pub fn setattr(&self, ino: Ino, fh: Option<u64>, set: &SetAttrs) -> Result<Attr, Errno> {
-        self.copy_up(ino)?;
+        // The root's attributes are the upper directory's own.
+        let place = self.upper_place(ino)?;
         if let Some(size) = set.size {
-            match fh.and_then(|fh| self.handle(fh)).as_deref() {
+            match fh.and_then(|fh| self.upper_file(fh)).as_deref() {
                 Some(Handle::Upper(f)) => f.set_len(size).map_err(errno)?,
                 _ => {
-                    let (dir, name) = self.place(ino)?;
-                    open_at(dir.as_fd(), &name, libc::O_WRONLY, 0)?
+                    let (dir, name) = place.as_ref().ok_or(libc::EISDIR)?;
+                    open_at(dir.as_fd(), name, libc::O_WRONLY, 0)?
                         .set_len(size)
                         .map_err(errno)?;
                 }
             }
         }
         let times = set.atime.is_some() || set.mtime.is_some();
-        if set.mode.is_some() || times {
-            match self.place(ino) {
-                Ok((dir, name)) => {
-                    if let Some(mode) = set.mode {
-                        p::set_mode_at(dir.as_fd(), &name, mode & 0o7777).map_err(errno)?;
-                    }
-                    if times {
-                        p::set_times_at(dir.as_fd(), &name, set.atime, set.mtime).map_err(errno)?;
-                    }
+        match &place {
+            Some((dir, name)) => {
+                if let Some(mode) = set.mode {
+                    p::set_mode_at(dir.as_fd(), name, mode & 0o7777).map_err(errno)?;
                 }
-                // The root: the upper directory itself.
-                Err(libc::EISDIR) => {
-                    if let Some(mode) = set.mode {
-                        let c = crate::platform::c(&self.path).map_err(errno)?;
-                        // SAFETY: a valid C string.
-                        crate::platform::cvt(unsafe {
-                            libc::chmod(c.as_ptr(), (mode & 0o7777) as libc::mode_t)
-                        })
-                        .map_err(errno)?;
-                    }
+                if times {
+                    p::set_times_at(dir.as_fd(), name, set.atime, set.mtime).map_err(errno)?;
                 }
-                Err(e) => return Err(e),
+            }
+            None => {
+                let fd = self.upper.as_raw_fd();
+                if let Some(mode) = set.mode {
+                    // SAFETY: a valid descriptor.
+                    let r = unsafe { libc::fchmod(fd, (mode & 0o7777) as libc::mode_t) };
+                    crate::platform::cvt(r).map_err(errno)?;
+                }
+                if times {
+                    let ts = [timespec(set.atime), timespec(set.mtime)];
+                    // SAFETY: a valid descriptor and two timespecs.
+                    let r = unsafe { libc::futimens(fd, ts.as_ptr()) };
+                    crate::platform::cvt(r).map_err(errno)?;
+                }
             }
         }
         self.getattr(ino, fh)
@@ -706,12 +746,12 @@ impl Union {
 
     pub fn readlink(&self, ino: Ino) -> Result<Vec<u8>, Errno> {
         match self.at(ino)? {
-            Ok(_) => {
-                let (dir, name) = self.place(ino)?;
+            Where::Upper(_, Some((dir, name))) => {
                 p::read_link_at(dir.as_fd(), &name).map_err(errno)
             }
-            Err(Some(l)) => self.lower.readlink(l),
-            Err(None) => Err(libc::ENOENT),
+            Where::Upper(_, None) => Err(libc::EINVAL),
+            Where::Lower(l) => self.lower.readlink(l),
+            Where::Gone => Err(libc::ENOENT),
         }
     }
 
@@ -722,15 +762,22 @@ impl Union {
             return Err(libc::EINVAL);
         }
         let dir = self.dir_of(parent)?;
-        let pr = self.probe(parent, name)?;
-        match pr.up {
+        match up_at(&dir, name)? {
             Up::Entry(_) => Err(libc::EEXIST),
             Up::Whiteout => {
                 p::unlink_at(dir.as_fd(), name, false).map_err(errno)?;
                 Ok((dir, true))
             }
-            Up::Missing if pr.lower.is_some() => Err(libc::EEXIST),
-            Up::Missing => Ok((dir, false)),
+            Up::Missing => {
+                let hidden = opaque_at(&dir, b"");
+                if let Some(l) = self.lower_of(parent).filter(|_| !hidden)
+                    && let Some(a) = self.lower.lookup(l, name)?
+                {
+                    self.lower.forget(a.ino, 1);
+                    return Err(libc::EEXIST);
+                }
+                Ok((dir, false))
+            }
         }
     }
 
@@ -740,21 +787,9 @@ impl Union {
         Ok(attr(self.learned(parent, name, None), &st))
     }
 
-    pub fn create(
-        &self,
-        parent: Ino,
-        name: &[u8],
-        mode: u32,
-        flags: i32,
-    ) -> Result<(Attr, u64), Errno> {
+    pub fn create(&self, parent: Ino, name: &[u8], mode: u32) -> Result<(Attr, u64), Errno> {
         let (dir, _) = self.prepare(parent, name)?;
-        let _ = flags;
-        let f = open_at(
-            dir.as_fd(),
-            name,
-            libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
-            mode,
-        )?;
+        let f = p::create_excl_at(dir.as_fd(), name, mode).map_err(errno)?;
         let a = self.made(parent, &dir, name)?;
         Ok((a, self.keep(Handle::Upper(Arc::new(f)))))
     }
@@ -764,8 +799,7 @@ impl Union {
         let (dir, covers) = self.prepare(parent, name)?;
         p::mkdir_at(dir.as_fd(), name, mode).map_err(errno)?;
         if covers {
-            let d = open_at(dir.as_fd(), name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-            xattr::set(d.as_fd(), xattr::OPAQUE, b"y").map_err(errno)?;
+            make_opaque(&dir, name)?;
         }
         self.made(parent, &dir, name)
     }
@@ -777,9 +811,8 @@ impl Union {
     }
 
     pub fn link(&self, ino: Ino, parent: Ino, name: &[u8]) -> Result<Attr, Errno> {
-        self.copy_up(ino)?;
+        let (from, old) = self.upper_place(ino)?.ok_or(libc::EPERM)?;
         let (dir, _) = self.prepare(parent, name)?;
-        let (from, old) = self.place(ino)?;
         p::link_at(from.as_fd(), &old, dir.as_fd(), name).map_err(errno)?;
         self.made(parent, &dir, name)
     }
@@ -794,37 +827,28 @@ impl Union {
             _ => {}
         }
         // A directory goes only when neither layer has an entry left in it.
-        let mut whiteouts = Vec::new();
         if is_dir {
-            let mut opaque = false;
             if let (Up::Entry(_), Some(d)) = (&pr.up, &pr.dir) {
-                let child = open_at(d.as_fd(), name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-                let child = OwnedFd::from(child);
-                opaque = opaque_at(&child, b"");
-                whiteouts = clear_dir(&child, self.mount)?;
-            }
-            if let Some(l) = pr.lower.as_ref().filter(|_| !opaque) {
-                let hidden: HashSet<&[u8]> = whiteouts.iter().map(|n| &**n).collect();
-                if self
-                    .lower
-                    .list(l.attr.ino)?
-                    .iter()
-                    .any(|i| !hidden.contains(&*i.name))
-                {
-                    return Err(libc::ENOTEMPTY);
+                let child = open_dir(d.as_fd(), name)?;
+                let gone = whiteouts_only(&child, self.mount)?;
+                if let Some(l) = pr.lower.as_ref().filter(|_| !pr.up_opaque) {
+                    let hidden: HashSet<&[u8]> = gone.iter().map(|n| &**n).collect();
+                    if listed(&self.lower.list(l.attr.ino)?).any(|i| !hidden.contains(&*i.name)) {
+                        return Err(libc::ENOTEMPTY);
+                    }
                 }
+                for w in &gone {
+                    p::unlink_at(child.as_fd(), w, false).map_err(errno)?;
+                }
+            } else if let Some(l) = &pr.lower
+                && listed(&self.lower.list(l.attr.ino)?).next().is_some()
+            {
+                return Err(libc::ENOTEMPTY);
             }
         }
         let lower = pr.lower.is_some();
         let dir = match (&pr.up, pr.dir) {
             (Up::Entry(_), Some(d)) => {
-                if is_dir {
-                    let child: OwnedFd =
-                        open_at(d.as_fd(), name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?.into();
-                    for w in &whiteouts {
-                        p::unlink_at(child.as_fd(), w, false).map_err(errno)?;
-                    }
-                }
                 p::unlink_at(d.as_fd(), name, is_dir).map_err(errno)?;
                 Some(d)
             }
@@ -851,10 +875,7 @@ impl Union {
         to_name: &[u8],
         flags: u32,
     ) -> Result<(), Errno> {
-        if flags & !rename_flags::NOREPLACE != 0 {
-            return Err(libc::EINVAL);
-        }
-        if !p::valid_name(to_name) {
+        if flags & !rename_flags::NOREPLACE != 0 || !p::valid_name(to_name) {
             return Err(libc::EINVAL);
         }
         if (parent, name) == (to_parent, to_name) {
@@ -881,8 +902,7 @@ impl Union {
         // The kernel looked the source up before renaming it.
         let ino = self.lock().names.get(&(parent, name.into())).copied();
         let ino = ino.ok_or(libc::ENOENT)?;
-        self.copy_up(ino)?;
-        let from = self.dir_of(parent)?;
+        let (from, _) = self.upper_place(ino)?.ok_or(libc::EBUSY)?;
         let into = self.dir_of(to_parent)?;
         if to_whiteout {
             p::unlink_at(into.as_fd(), to_name, false).map_err(errno)?;
@@ -890,8 +910,7 @@ impl Union {
         p::rename_at(from.as_fd(), name, into.as_fd(), to_name, flags).map_err(errno)?;
         // A directory over a name the lower layer has hides what is there.
         if kind == Kind::Dir && to_lower {
-            let d = open_at(into.as_fd(), to_name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-            xattr::set(d.as_fd(), xattr::OPAQUE, b"y").map_err(errno)?;
+            make_opaque(&into, to_name)?;
         }
         if src_lower {
             put_whiteout(&from, name)?;
@@ -905,43 +924,53 @@ impl Union {
             let n = st.nodes.get_mut(&ino).unwrap();
             (n.parent, n.name) = (to_parent, to_name);
             // Its old path's lower node no longer shows through it.
-            let refs = std::mem::take(&mut n.lower_refs);
-            n.lower.take().map(|l| (l, refs))
+            n.take_lower()
         };
-        if let Some((l, refs)) = old.filter(|(_, r)| *r > 0) {
-            self.lower.forget(l, refs);
-        }
+        self.give_back(old);
         Ok(())
     }
 
     /// OPENDIR (U6): the upper directory without whiteouts, then the lower one's other names
     /// unless the upper one is opaque.
     pub fn opendir(&self, ino: Ino) -> Result<u64, Errno> {
-        let own = self.getattr(ino, None)?;
+        let (own, dir) = match self.at(ino)? {
+            Where::Upper(st, place) => {
+                let dir = match place {
+                    Some((d, name)) => open_dir(d.as_fd(), &name)?,
+                    None => self.upper.try_clone().map_err(errno)?,
+                };
+                (attr(ino, &st), Some(dir))
+            }
+            Where::Lower(l) => (
+                Attr {
+                    ino,
+                    ..self.lower.getattr(l)?
+                },
+                None,
+            ),
+            Where::Gone => return Err(libc::ENOENT),
+        };
         if own.kind != Kind::Dir {
             return Err(libc::ENOTDIR);
         }
-        let dir = self.upper_dir(&self.path(ino)?)?;
         let mut upper = Vec::new();
         let mut seen = HashSet::new();
         let mut opaque = false;
         if let Some(d) = &dir {
-            opaque = opaque_at(d, b"");
+            opaque = xattr::is_opaque(d.as_fd());
             for e in p::list_portable(d.as_fd(), self.mount).map_err(errno)? {
                 if e.name.starts_with(TEMP) {
                     continue;
                 }
                 seen.insert(e.name.clone());
-                if e.stat.kind == Kind::File && e.stat.size == 0 && is_whiteout(d.as_fd(), &e.name)
-                {
-                    continue;
+                if !whiteout(d.as_fd(), &e.name, &e.stat) {
+                    upper.push((e.name, e.stat));
                 }
-                upper.push((e.name, e.stat));
             }
         }
         let lower = match self.lower_of(ino).filter(|_| !opaque) {
             Some(l) => self.lower.list(l)?,
-            None => Vec::new(),
+            None => Arc::default(),
         };
         let mut st = self.lock();
         let mut items = Vec::with_capacity(upper.len() + lower.len() + 2);
@@ -958,13 +987,13 @@ impl Union {
                 attr: a,
             });
         }
-        for it in lower.into_iter().filter(|i| !seen.contains(&*i.name)) {
+        for it in listed(&lower).filter(|i| !seen.contains(&*i.name)) {
             let a = Attr {
                 ino: st.node(ino, &it.name),
-                ..it.attr
+                ..it.attr.clone()
             };
             items.push(DirItem {
-                name: it.name,
+                name: it.name.clone(),
                 attr: a,
             });
         }
@@ -984,6 +1013,19 @@ impl Union {
     /// The upper directory, for STATFS.
     pub fn disk(&self) -> &Path {
         &self.path
+    }
+}
+
+/// A node held by one copy-up until dropped.
+struct CopyClaim<'a> {
+    u: &'a Union,
+    ino: Ino,
+}
+
+impl Drop for CopyClaim<'_> {
+    fn drop(&mut self) {
+        self.u.copying.lock().unwrap().remove(&self.ino);
+        self.u.copied.notify_all();
     }
 }
 

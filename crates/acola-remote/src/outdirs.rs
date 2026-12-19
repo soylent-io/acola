@@ -100,7 +100,7 @@ pub struct OutDirs {
 }
 
 /// Attributes as the build sees them; the platform layer keeps no access time.
-fn attr(ino: Ino, st: &Stat) -> Attr {
+pub(crate) fn attr(ino: Ino, st: &Stat) -> Attr {
     Attr {
         ino,
         kind: st.kind,
@@ -114,7 +114,7 @@ fn attr(ino: Ino, st: &Stat) -> Attr {
 }
 
 /// Opens `name` in `dir` without following a symlink, with OPEN's or CREATE's flags.
-fn open_at(dir: BorrowedFd, name: &[u8], flags: i32, mode: u32) -> Result<File, Errno> {
+pub(crate) fn open_at(dir: BorrowedFd, name: &[u8], flags: i32, mode: u32) -> Result<File, Errno> {
     if !p::valid_name(name) {
         return Err(libc::EINVAL);
     }

@@ -1043,33 +1043,18 @@ fn not_found_ok<T: Default>(r: io::Result<T>) -> io::Result<T> {
     }
 }
 
-#[cfg(target_os = "linux")]
-const OPAQUE: &std::ffi::CStr = c"user.overlay.opaque";
-
 /// Whether the directory `p`, with `m` its metadata, is opaque.
 fn is_opaque(p: &Path, m: &std::fs::Metadata) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let _ = m;
-        let Ok(c) = crate::platform::c(p) else {
-            return false;
-        };
-        let mut v = [0u8; 4];
-        // SAFETY: valid C strings and a buffer of the length given.
-        let n =
-            unsafe { libc::lgetxattr(c.as_ptr(), OPAQUE.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
-        n == 1 && v[0] == b'y'
+        crate::xattr::opaque_path(p)
     }
     #[cfg(target_os = "freebsd")]
     {
         use std::os::freebsd::fs::MetadataExt;
         let _ = p;
         m.st_flags() & unionfs::OPAQUE != 0
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = m;
-        matches!(crate::xattr::get_path(p, crate::xattr::OPAQUE), Ok(Some(v)) if v == b"y")
     }
     #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
     {
@@ -1081,10 +1066,7 @@ fn is_opaque(p: &Path, m: &std::fs::Metadata) -> bool {
 /// Whether the empty file `p` is a whiteout of the agent's union (change macos-overlay U2).
 fn is_union_whiteout(p: &Path) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    return matches!(
-        crate::xattr::get_path(p, crate::xattr::WHITEOUT),
-        Ok(Some(_))
-    );
+    return crate::xattr::whiteout_path(p);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = p;
@@ -1325,24 +1307,10 @@ impl Disk for RealDisk {
     }
 
     fn set_opaque(&self, dir: &Path, on: bool) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let c = crate::platform::c(dir)?;
-            // SAFETY: valid C strings and a buffer of the length given.
-            let r = unsafe {
-                if on {
-                    libc::lsetxattr(c.as_ptr(), OPAQUE.as_ptr(), b"y".as_ptr().cast(), 1, 0)
-                } else {
-                    libc::lremovexattr(c.as_ptr(), OPAQUE.as_ptr())
-                }
-            };
-            if r != 0 {
-                let e = io::Error::last_os_error();
-                if on || e.raw_os_error() != Some(libc::ENODATA) {
-                    return Err(e);
-                }
-            }
-            Ok(())
+            use std::os::fd::AsFd;
+            crate::xattr::set_opaque(std::fs::File::open(dir)?.as_fd(), on)
         }
         #[cfg(target_os = "freebsd")]
         {
@@ -1356,15 +1324,6 @@ impl Disk for RealDisk {
             let c = crate::platform::c(dir)?;
             // SAFETY: a valid C string.
             crate::platform::cvt(unsafe { libc::lchflags(c.as_ptr(), flags.into()) }).map(drop)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::fd::AsFd;
-            let d = std::fs::File::open(dir)?;
-            match on {
-                true => crate::xattr::set(d.as_fd(), crate::xattr::OPAQUE, b"y"),
-                false => crate::xattr::remove(d.as_fd(), crate::xattr::OPAQUE),
-            }
         }
         #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
         {

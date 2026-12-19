@@ -531,21 +531,16 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         config.io_uring = cfg!(target_os = "linux");
     }
     let fd = build.fuse.try_clone()?;
-    let served = match union {
-        true => serve_union(&fs, &paths.upper(), fd, config)?,
-        false => {
-            let f = crate::fuse::Fuse::new(fs.clone(), host_outputs);
-            let (skipped, meter) = (f.skipped.clone(), f.meter.clone());
-            serve(f, fd, config, skipped, meter)?
-        }
-    };
     let Served {
         skipped: fuse_skipped,
         meter: fuse_meter,
         rings,
         notifier,
         thread: fuse,
-    } = served;
+    } = match union {
+        true => serve_union(&fs, &paths.upper(), fd, config)?,
+        false => serve(crate::fuse::Fuse::new(fs.clone(), host_outputs), fd, config)?,
+    };
     let got = Arc::new(OnceLock::<bool>::new());
     // Invalidations leave from a thread of their own: the kernel may hold the pages they drop
     // until a request is answered (fuse-no-open N5). The union's nodes are not `Fs`'s, and the
@@ -901,7 +896,6 @@ fn fuse_queues(asked: Option<u32>, cpus: usize) -> usize {
     }
 }
 
-/// Why the FUSE session ended, if not cleanly: its error, or its panic's message.
 /// A FUSE session being served.
 struct Served {
     skipped: Arc<std::sync::Mutex<Vec<String>>>,
@@ -920,9 +914,7 @@ fn serve_union(
     config: fuser::Config,
 ) -> io::Result<Served> {
     let u = crate::union::Union::new(fs.clone(), upper)?;
-    let f = crate::fuse::UnionFuse::new(Arc::new(u))?;
-    let (skipped, meter) = (f.skipped.clone(), f.meter.clone());
-    serve(f, fd, config, skipped, meter)
+    serve(crate::fuse::UnionFuse::new(Arc::new(u))?, fd, config)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -936,13 +928,12 @@ fn serve_union(
 }
 
 /// Serves the kernel's requests on `fd` with `f`, on a thread of its own.
-fn serve<F: fuser::Filesystem + Send + 'static>(
+fn serve<F: fuser::Filesystem + crate::fuse::Counted + Send + 'static>(
     f: F,
     fd: std::os::fd::OwnedFd,
     config: fuser::Config,
-    skipped: Arc<std::sync::Mutex<Vec<String>>>,
-    meter: Arc<crate::meter::Meter>,
 ) -> io::Result<Served> {
+    let (skipped, meter) = f.counters();
     let session = fuser::Session::from_fd(f, fd, fuser::SessionACL::All, config)?;
     #[cfg(acola_fuse_uring)]
     let rings = session.io_uring_rings();
@@ -961,6 +952,7 @@ fn serve<F: fuser::Filesystem + Send + 'static>(
     })
 }
 
+/// Why the FUSE session ended, if not cleanly: its error, or its panic's message.
 fn fuse_end(r: thread::Result<io::Result<()>>) -> Option<String> {
     match r {
         Ok(Ok(())) => None,

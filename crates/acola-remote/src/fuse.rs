@@ -39,6 +39,18 @@ const OPTIONS: InitFlags = InitFlags::FUSE_ASYNC_READ
     // Shared mmap of a direct-I/O handle (an append at a stale size); ENODEV without it.
     .union(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP);
 
+/// An adapter's counters for `--stats`: the options the kernel did not offer, and requests per
+/// opcode.
+pub trait Counted {
+    fn counters(&self) -> (Arc<std::sync::Mutex<Vec<String>>>, Arc<Meter>);
+}
+
+impl Counted for Fuse {
+    fn counters(&self) -> (Arc<std::sync::Mutex<Vec<String>>>, Arc<Meter>) {
+        (self.skipped.clone(), self.meter.clone())
+    }
+}
+
 pub struct Fuse {
     fs: Arc<Fs>,
     /// Output directories this file system serves from the host's disk (fuse-outputs O3).
@@ -174,6 +186,21 @@ fn wanted(no_open: bool) -> InitFlags {
     }
 }
 
+/// Asks the kernel for `wanted` and D10's limits; what it did not get, for `--stats`.
+fn negotiate(cfg: &mut KernelConfig, wanted: InitFlags) -> Vec<String> {
+    let mut ask = wanted & cfg.capabilities();
+    if let Err(refused) = cfg.add_capabilities(ask) {
+        ask -= refused;
+        let _ = cfg.add_capabilities(ask);
+    }
+    let limits = [
+        ("max_write", cfg.set_max_write(1 << 20).err()),
+        ("max_readahead", cfg.set_max_readahead(1 << 20).err()),
+    ];
+    let _ = cfg.set_max_background(64);
+    skipped(wanted, ask, &limits)
+}
+
 /// What `init` asked for and did not get: the `wanted` options missing from `granted`, and each
 /// limit the kernel capped, as `(name, the kernel's limit)`.
 fn skipped(wanted: InitFlags, granted: InitFlags, limits: &[(&str, Option<u32>)]) -> Vec<String> {
@@ -195,19 +222,8 @@ impl Filesystem for Fuse {
         // Linux only: the mode's kernel behaviour is verified there (fuse-no-open N1).
         let no_open =
             cfg!(target_os = "linux") && offered.contains(InitFlags::FUSE_NO_OPEN_SUPPORT);
-        let wanted = wanted(no_open);
         self.fs.set_no_open(no_open);
-        let mut ask = wanted & offered;
-        if let Err(refused) = cfg.add_capabilities(ask) {
-            ask -= refused;
-            let _ = cfg.add_capabilities(ask);
-        }
-        let limits = [
-            ("max_write", cfg.set_max_write(1 << 20).err()),
-            ("max_readahead", cfg.set_max_readahead(1 << 20).err()),
-        ];
-        let _ = cfg.set_max_background(64);
-        *self.skipped.lock().unwrap() = skipped(wanted, ask, &limits);
+        *self.skipped.lock().unwrap() = negotiate(cfg, wanted(no_open));
         Ok(())
     }
 

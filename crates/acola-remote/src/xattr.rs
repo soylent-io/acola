@@ -77,3 +77,30 @@ pub fn remove(fd: BorrowedFd, name: &CStr) -> io::Result<()> {
         r => r.map(drop),
     }
 }
+
+/// Whether the open directory `fd` is opaque.
+pub fn is_opaque(fd: BorrowedFd) -> bool {
+    matches!(get(fd, OPAQUE), Ok(Some(v)) if v == b"y")
+}
+
+pub fn set_opaque(fd: BorrowedFd, on: bool) -> io::Result<()> {
+    match on {
+        true => set(fd, OPAQUE, b"y"),
+        false => remove(fd, OPAQUE),
+    }
+}
+
+/// Whether the open file `fd`, an empty regular file, is a whiteout.
+pub fn is_whiteout(fd: BorrowedFd) -> bool {
+    matches!(get(fd, WHITEOUT), Ok(Some(_)))
+}
+
+/// [`is_opaque`] of the directory `p`.
+pub fn opaque_path(p: &Path) -> bool {
+    matches!(get_path(p, OPAQUE), Ok(Some(v)) if v == b"y")
+}
+
+/// [`is_whiteout`] of the file `p`.
+pub fn whiteout_path(p: &Path) -> bool {
+    matches!(get_path(p, WHITEOUT), Ok(Some(_)))
+}

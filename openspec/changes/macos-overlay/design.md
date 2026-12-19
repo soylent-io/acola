@@ -93,3 +93,8 @@
 - [Every request crosses the agent, reads from the lower layer too] → as in plain mode; writes
   stay on the host's disk. [?] task 2.3 measures a corpus build against plain mode.
 - [A large file copied up blocks its request] → as the read of it would.
+- [16 workers wait on the client] → reads, writes and fsyncs of upper files are answered on the
+  FUSE thread; only requests that may reach the lower layer go to the workers. Callback-style
+  `Union`, a cache of each node's upper state and directory, READDIRPLUS with lookups, and
+  dropping forgotten nodes are later work, if task 2.3 shows the cost.
+- [Copy-ups of one node] → wait for each other; copy-ups of different nodes run at once.

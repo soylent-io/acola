@@ -56,14 +56,6 @@ impl UnionFuse {
     }
 }
 
-fn reply_entry(reply: ReplyEntry, r: Result<Option<Attr>, Errno>) {
-    match r {
-        Ok(Some(a)) => reply.entry(&TTL, &file_attr(&a), Generation(0)),
-        Ok(None) => reply.error(FuseErrno::ENOENT),
-        Err(e) => reply.error(errno(e)),
-    }
-}
-
 fn reply_open(reply: ReplyOpen, r: Result<u64, Errno>, flags: FopenFlags) {
     match r {
         Ok(fh) => reply.opened(FileHandle(fh), flags),
@@ -71,28 +63,27 @@ fn reply_open(reply: ReplyOpen, r: Result<u64, Errno>, flags: FopenFlags) {
     }
 }
 
+impl Counted for UnionFuse {
+    fn counters(&self) -> (Arc<Mutex<Vec<String>>>, Arc<Meter>) {
+        (self.skipped.clone(), self.meter.clone())
+    }
+}
+
 impl Filesystem for UnionFuse {
     fn init(&mut self, _req: &Request, cfg: &mut KernelConfig) -> std::io::Result<()> {
         // Listings carry no lookups here: READDIRPLUS is not asked for.
-        let wanted = OPTIONS - InitFlags::FUSE_DO_READDIRPLUS;
-        let mut ask = wanted & cfg.capabilities();
-        if let Err(refused) = cfg.add_capabilities(ask) {
-            ask -= refused;
-            let _ = cfg.add_capabilities(ask);
-        }
-        let limits = [
-            ("max_write", cfg.set_max_write(1 << 20).err()),
-            ("max_readahead", cfg.set_max_readahead(1 << 20).err()),
-        ];
-        let _ = cfg.set_max_background(64);
-        *self.skipped.lock().unwrap() = skipped(wanted, ask, &limits);
+        *self.skipped.lock().unwrap() = negotiate(cfg, OPTIONS - InitFlags::FUSE_DO_READDIRPLUS);
         Ok(())
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let name = name.as_bytes().to_vec();
         self.run(Op::Lookup, move |u| {
-            reply_entry(reply, u.lookup(parent.0, &name))
+            entry(
+                reply,
+                u.lookup(parent.0, &name)
+                    .and_then(|a| a.ok_or(libc::ENOENT)),
+            )
         });
     }
 
@@ -246,6 +237,14 @@ impl Filesystem for UnionFuse {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        // Reads and writes of the upper layer wait for nothing: answered here.
+        if let Some(r) = self.u.read_upper(fh.0, offset, size) {
+            let _t = self.meter.start(Op::Read);
+            return match r {
+                Ok(b) => reply.data(&b),
+                Err(e) => reply.error(errno(e)),
+            };
+        }
         self.run(Op::Read, move |u| match u.read(fh.0, offset, size) {
             Ok(b) => reply.data(&b),
             Err(e) => reply.error(errno(e)),
@@ -264,11 +263,11 @@ impl Filesystem for UnionFuse {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let data = data.to_vec();
-        self.run(Op::Write, move |u| match u.write(fh.0, offset, &data) {
+        let _t = self.meter.start(Op::Write);
+        match self.u.write(fh.0, offset, data) {
             Ok(n) => reply.written(n),
             Err(e) => reply.error(errno(e)),
-        });
+        }
     }
 
     fn flush(
@@ -306,7 +305,8 @@ impl Filesystem for UnionFuse {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        self.run(Op::Fsync, move |u| reply_empty(reply, u.fsync(fh.0)));
+        let _t = self.meter.start(Op::Fsync);
+        reply_empty(reply, self.u.fsync(fh.0));
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
@@ -352,14 +352,14 @@ impl Filesystem for UnionFuse {
         name: &OsStr,
         mode: u32,
         umask: u32,
-        flags: i32,
+        _flags: i32,
         _kill_suid_gid: bool,
         _owner: fuser::Owner,
         reply: ReplyCreate,
     ) {
         let name = name.as_bytes().to_vec();
         self.run(Op::Create, move |u| {
-            match u.create(parent.0, &name, mode & !umask, flags) {
+            match u.create(parent.0, &name, mode & !umask) {
                 Ok((a, fh)) => reply.created(
                     &TTL,
                     &file_attr(&a),

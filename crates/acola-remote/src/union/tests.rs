@@ -128,16 +128,18 @@ impl Lower for FakeLower {
         Ok(self.nodes.lock().unwrap()[&ino].data.clone())
     }
 
-    fn list(&self, ino: Ino) -> Result<Vec<DirItem>, Errno> {
+    fn list(&self, ino: Ino) -> Result<Arc<Vec<DirItem>>, Errno> {
         let nodes = self.nodes.lock().unwrap();
-        Ok(nodes[&ino]
-            .children
-            .iter()
-            .map(|(name, &c)| DirItem {
-                name: name.clone().into(),
-                attr: FakeLower::attr_of(c, &nodes[&c]),
-            })
-            .collect())
+        Ok(Arc::new(
+            nodes[&ino]
+                .children
+                .iter()
+                .map(|(name, &c)| DirItem {
+                    name: name.clone().into(),
+                    attr: FakeLower::attr_of(c, &nodes[&c]),
+                })
+                .collect(),
+        ))
     }
 
     fn read(&self, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
@@ -227,7 +229,7 @@ fn reads_come_from_the_lower_layer_until_a_write_copies_up() {
 
 #[test]
 fn removals_leave_whiteouts_and_a_new_directory_over_one_is_opaque() {
-    let (t, lower, u) = setup(&["d/x=1", "d/y=2", "e/"]);
+    let (t, _lower, u) = setup(&["d/x=1", "d/y=2", "e/"]);
     let d = walk(&u, "d").unwrap();
     assert_eq!(u.unlink(ROOT, b"d", true), Err(libc::ENOTEMPTY));
     u.unlink(d.ino, b"x", false).unwrap();
@@ -252,19 +254,15 @@ fn removals_leave_whiteouts_and_a_new_directory_over_one_is_opaque() {
 
     // A new file over a whiteout is a file.
     let e = walk(&u, "e").unwrap();
-    let (f, fh) = u.create(e.ino, b"n", 0o600, libc::O_WRONLY).unwrap();
+    let (_, fh) = u.create(e.ino, b"n", 0o600).unwrap();
     u.release(fh);
-    assert_eq!(
-        u.create(e.ino, b"n", 0o600, 0).map(|_| ()),
-        Err(libc::EEXIST)
-    );
+    assert_eq!(u.create(e.ino, b"n", 0o600).map(|_| ()), Err(libc::EEXIST));
     u.unlink(e.ino, b"n", false).unwrap();
     assert_eq!(
         up_kind(&t, "e/n"),
         None,
         "an upper-only file leaves no whiteout"
     );
-    let _ = (f, lower);
 }
 
 #[test]
