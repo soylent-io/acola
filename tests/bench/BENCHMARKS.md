@@ -210,7 +210,7 @@ the link back to the client. What each writes, from a Local build's tree on the 
 
 ## Build hosts with 16 CPUs
 
-The corpus on three build hosts of 16 vCPUs each, measured from 2026-12-18 to 2026-12-19, with
+The corpus on three build hosts of 16 vCPUs each, measured from 2026-12-18 to 2026-12-20, with
 each row cold after `acola --forget` (`buildkernel` reuses `kernel-toolchain`'s). Percentages
 compare with the Linux host's Local column; Linux splits as above.
 
@@ -228,7 +228,8 @@ compare with the Linux host's Local column; Linux splits as above.
 - **macOS**: a macOS 26 VM, 16 vCPUs (Skylake), 32 GiB, 500 GB disk; Command Line Tools 26.6
   (Apple clang 21, Swift 6.3.3), and in `~/.acola/env`: Rust, Go, Java 21, Maven 3.9.16, Node
   24.11.1, Bun 1.4.5, .NET SDK 11.0.101, Python 3.9 (the system's) with Meson, CMake and maturin,
-  and curl's autotools, OpenSSL 3.5.4 and libpsl 0.21.5, built from source.
+  curl's autotools, OpenSSL 3.5.4 and libpsl 0.21.5, built from source, and swift.org's Swift
+  6.4.0 toolchain, whose LLVM 21 `make.py` uses; xz from MacPorts.
 - **LAN acola 26.12.4** (FreeBSD and macOS): the tree on a client VM on the same pod network,
   with release v26.12.4 as client and agent and the corpus of this commit's `corpus.toml`, whose
   `_freebsd` and `_darwin` fields adapt rows to the host.
@@ -243,22 +244,30 @@ compare with the Linux host's Local column; Linux splits as above.
 | Prometheus (v3.16.0) | `go build` | 71.2 s | 97.9 s (+38%) | 108.3 s (+52%) | 115.8 s (+63%) |
 | pydantic-core (v2.41.5) | maturin wheel | 61.9 s | 81.8 s (+32%) | 82.1 s (+33%) | 105.4 s (+70%) |
 | TypeScript (v6.0.3) | npm, hereby | 20.5 s | 22.9 s (+12%) | 22.5 s (+10%) | 33.0 s (+61%) |
-| TypeScript (v6.0.3) | Bun, hereby | 17.8 s | 19.5 s (+10%) | —¹ | 31.0 s (+74%) |
-| Containerization (0.60.1), cross-built for macOS x86_64 | SwiftPM, Swift SDK `macosx` | 263.1 s | 265.9 s (+1%) | … | 338.0 s (+28%)⁵ |
+| TypeScript (v6.0.3) | Bun, hereby | 17.8 s | 19.5 s (+10%) | 15.0 s (-16%)¹ | 31.0 s (+74%) |
+| Containerization (0.60.1), cross-built for macOS x86_64 | SwiftPM, Swift SDK `macosx` | 263.1 s | 265.9 s (+1%) | 264.7 s (+1%)⁶ | 338.0 s (+28%)⁵ |
 | Apache Maven (v3.10.2) | Maven, `-T 1C` | 30.1 s | 37.4 s (+24%) | 25.2 s (-16%) | 46.3 s (+54%) |
-| JUnit 5 (v5.14.5) | Gradle, `--parallel` | 138.6 s | 144.9 s (+5%) | —² | 202.6 s (+46%) |
+| JUnit 5 (v5.14.5) | Gradle, `--parallel` | 138.6 s | 144.9 s (+5%) | 111.3 s (-20%)² | 202.6 s (+46%) |
 | Jellyfin (v12.4) | .NET SDK 11 | 40.1 s | 44.3 s (+10%) | —³ | 77.7 s (+94%) |
 | Linux (v7.3.7) | `defconfig` | 167.5 s<br>9 + 159 | 166.6 s (-1%)<br>8 + 159 | —⁴ | —⁴ |
 | Linux (v7.3.7) | `allmodconfig` | 2495.2 s<br>9 + 2486 | 2323.3 s (-7%)<br>9 + 2314 | —⁴ | —⁴ |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `kernel-toolchain` through `make.py`, objdir `obj-GENERIC` | 496.9 s | 511.1 s (+3%) | 666.6 s (+34%) | — |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildkernel` GENERIC through `make.py`, objdir `obj-GENERIC` | 152.3 s | 146.4 s (-4%) | 139.0 s (-9%) | — |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildworld` through `make.py`, objdir `obj-world` | 2151.6 s | 2183.9 s (+2%) | 2022.3 s (-6%) | — |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `kernel-toolchain` through `make.py`, objdir `obj-GENERIC` | 496.9 s | 511.1 s (+3%) | 666.6 s (+34%) | 599.2 s (+21%)⁷ |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildkernel` GENERIC through `make.py`, objdir `obj-GENERIC` | 152.3 s | 146.4 s (-4%) | 139.0 s (-9%) | —⁸ |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildworld` through `make.py`, objdir `obj-world` | 2151.6 s | 2183.9 s (+2%) | 2022.3 s (-6%) | 2940.2 s (+37%)⁷ |
 
-1. No Bun build for FreeBSD.
-2. The Kotlin Gradle plugin stops on an unknown host OS ("Unknown operating system: FreeBSD").
+1. With Bun's FreeBSD build 1.4.5 and `bun install --ignore-scripts`, as the row now runs: dprint's
+   postinstall has no FreeBSD binary. The other columns ran that postinstall.
+2. With `patches/junit5-kotlin-2.2.21.patch`: Kotlin 2.2.21 (2.1.21 stops on an unknown host OS),
+   language and API version 1.8, and the ported JDK 8. A different workload from the other columns.
 3. FreeBSD's .NET port is SDK 9; the row needs SDK 11.
 4. Linux builds only on a Linux host.
 5. Built natively for macOS with the host's Swift 6.3.3, not cross-built.
+6. With the native build system (SwiftPM 6.4's default finds no `macosx` platform), swift-crypto's
+   FreeBSD switch to its BoringSSL build turned off, and LLVM 21's `ld64.lld` and `dsymutil`.
+7. With `patches/freebsd-libcrypto-bootstrap.patch`. `buildworld` shared the client for its first
+   5 minutes with another build.
+8. The Swift toolchain's clang stops on iwlwifi's `__typeof__` of a `__counted_by` array ("not
+   yet supported").
 
 ## FUSE requests
 
