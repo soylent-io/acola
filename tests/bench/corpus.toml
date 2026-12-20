@@ -104,6 +104,7 @@ output_dirs = "node_modules built"
 build = "npm ci --prefer-offline && npx hereby local"
 
 # TypeScript with Bun: the npm row's checkout; Bun's cache is emptied for every run.
+# --ignore-scripts, as npm runs none: dprint's postinstall fails where it has no binary (FreeBSD).
 [typescript-bun]
 repo = "https://github.com/microsoft/TypeScript"
 src = "typescript"
@@ -111,8 +112,7 @@ tag = "v6.0.3"
 commit = "050880ce59e30b356b686bd3144efe24f875ebc8"
 clean = "git clean -fdxq -e /node_modules -e /built && for d in node_modules built; do [ ! -d $d ] || find $d -mindepth 1 -delete; done && bun pm cache rm"
 output_dirs = "node_modules built"
-build = "bun install && bun run hereby local"
-skip_freebsd = "Bun has no FreeBSD build"
+build = "bun install --ignore-scripts && bun run hereby local"
 
 [jellyfin]
 repo = "https://github.com/jellyfin/jellyfin"
