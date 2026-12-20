@@ -210,7 +210,7 @@ skip_darwin = "Linux builds only on a Linux host"
 # another, so the kernel does not need the userland. buildworld and kernel-toolchain start with an
 # empty objdir (the previous one is moved aside); buildkernel's WITH_CLEAN empties its kernel's.
 # On a FreeBSD build host they build natively, with make and the base system's LLVM.
-# On macOS, make.py uses LLVM 21 from swift.org's Swift 6.4.0 toolchain (unpacked in ~/.acola/env).
+# On macOS, make.py uses MacPorts' LLVM 21 (ports llvm-21, which has ld.lld, and clang-21), stock as on Linux.
 # There they need patches/freebsd-libcrypto-bootstrap.patch (approved): bootstrapping certctl
 # builds the tree's libcrypto for the host, which MACHINE_ABI does not describe, so the EC NISTP
 # sources were left out while configuration.h enables them for a 64-bit little-endian host.
@@ -224,7 +224,7 @@ clean = "git clean -fdxq && { [ ! -e $obj-world ] || mv $obj-world $obj-world.ol
 patch_darwin = "patches/freebsd-libcrypto-bootstrap.patch"
 build = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
 build_freebsd = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world make TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
-build_darwin = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world tools/build/make.py --cross-bindir=$HOME/.acola/env/swift-6.4.0/usr/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
+build_darwin = "mkdir -p $obj-world && MAKEOBJDIRPREFIX=$obj-world tools/build/make.py --cross-bindir=/opt/local/libexec/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildworld"
 
 [freebsd-kernel-toolchain]
 push_files = "**/Makefile* **/*.mk contrib/bmake/** sys/sys/** contrib/llvm-project/llvm/include/**"
@@ -236,7 +236,7 @@ clean = "git clean -fdxq && { [ ! -e $obj-GENERIC ] || mv $obj-GENERIC $obj-GENE
 patch_darwin = "patches/freebsd-libcrypto-bootstrap.patch"
 build = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
 build_freebsd = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC make TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
-build_darwin = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=$HOME/.acola/env/swift-6.4.0/usr/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
+build_darwin = "mkdir -p $obj-GENERIC && MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=/opt/local/libexec/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN kernel-toolchain"
 
 [freebsd-kernel]
 push_files = "**/Makefile* **/*.mk contrib/bmake/** sys/sys/** contrib/llvm-project/llvm/include/**"
@@ -248,4 +248,4 @@ clean = "git clean -fdxq"
 patch_darwin = "patches/freebsd-libcrypto-bootstrap.patch"
 build = "MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=/usr/lib/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildkernel KERNCONF=GENERIC"
 build_freebsd = "MAKEOBJDIRPREFIX=$obj-GENERIC make TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildkernel KERNCONF=GENERIC"
-build_darwin = "MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=$HOME/.acola/env/swift-6.4.0/usr/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildkernel KERNCONF=GENERIC"
+build_darwin = "MAKEOBJDIRPREFIX=$obj-GENERIC tools/build/make.py --cross-bindir=/opt/local/libexec/llvm-21/bin TARGET=amd64 TARGET_ARCH=amd64 -j$jobs -DWITH_CLEAN buildkernel KERNCONF=GENERIC"

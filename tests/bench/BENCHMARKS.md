@@ -228,8 +228,8 @@ compare with the Linux host's Local column; Linux splits as above.
 - **macOS**: a macOS 26 VM, 16 vCPUs (Skylake), 32 GiB, 500 GB disk; Command Line Tools 26.6
   (Apple clang 21, Swift 6.3.3), and in `~/.acola/env`: Rust, Go, Java 21, Maven 3.9.16, Node
   24.11.1, Bun 1.4.5, .NET SDK 11.0.101, Python 3.9 (the system's) with Meson, CMake and maturin,
-  curl's autotools, OpenSSL 3.5.4 and libpsl 0.21.5, built from source, and swift.org's Swift
-  6.4.0 toolchain, whose LLVM 21 `make.py` uses; xz from MacPorts.
+  curl's autotools, OpenSSL 3.5.4 and libpsl 0.21.5, built from source; from MacPorts, LLVM 21.1.8
+  (`make.py`'s cross compiler) and xz.
 - **LAN acola 26.12.4** (FreeBSD and macOS): the tree on a client VM on the same pod network,
   with release v26.12.4 as client and agent and the corpus of this commit's `corpus.toml`, whose
   `_freebsd` and `_darwin` fields adapt rows to the host.
@@ -251,9 +251,9 @@ compare with the Linux host's Local column; Linux splits as above.
 | Jellyfin (v12.4) | .NET SDK 11 | 40.1 s | 44.3 s (+10%) | —³ | 77.7 s (+94%) |
 | Linux (v7.3.7) | `defconfig` | 167.5 s<br>9 + 159 | 166.6 s (-1%)<br>8 + 159 | —⁴ | —⁴ |
 | Linux (v7.3.7) | `allmodconfig` | 2495.2 s<br>9 + 2486 | 2323.3 s (-7%)<br>9 + 2314 | —⁴ | —⁴ |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `kernel-toolchain` through `make.py`, objdir `obj-GENERIC` | 496.9 s | 511.1 s (+3%) | 666.6 s (+34%) | 599.2 s (+21%)⁷ |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildkernel` GENERIC through `make.py`, objdir `obj-GENERIC` | 152.3 s | 146.4 s (-4%) | 139.0 s (-9%) | —⁸ |
-| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildworld` through `make.py`, objdir `obj-world` | 2151.6 s | 2183.9 s (+2%) | 2022.3 s (-6%) | 2940.2 s (+37%)⁷ |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `kernel-toolchain` through `make.py`, objdir `obj-GENERIC` | 496.9 s | 511.1 s (+3%) | 666.6 s (+34%) | 588.7 s (+18%)⁷ |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildkernel` GENERIC through `make.py`, objdir `obj-GENERIC` | 152.3 s | 146.4 s (-4%) | 139.0 s (-9%) | 342.7 s (+125%)⁷ |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildworld` through `make.py`, objdir `obj-world` | 2151.6 s | 2183.9 s (+2%) | 2022.3 s (-6%) | 3509.7 s (+63%)⁷ |
 
 1. With Bun's FreeBSD build 1.4.5 and `bun install --ignore-scripts`, as the row now runs: dprint's
    postinstall has no FreeBSD binary. The other columns ran that postinstall.
@@ -264,10 +264,9 @@ compare with the Linux host's Local column; Linux splits as above.
 5. Built natively for macOS with the host's Swift 6.3.3, not cross-built.
 6. With the native build system (SwiftPM 6.4's default finds no `macosx` platform), swift-crypto's
    FreeBSD switch to its BoringSSL build turned off, and LLVM 21's `ld64.lld` and `dsymutil`.
-7. With `patches/freebsd-libcrypto-bootstrap.patch`. `buildworld` shared the client for its first
-   5 minutes with another build.
-8. The Swift toolchain's clang stops on iwlwifi's `__typeof__` of a `__counted_by` array ("not
-   yet supported").
+7. With MacPorts' stock LLVM 21 as cross compiler, as Linux uses Ubuntu's (the clang of swift.org's
+   Swift 6.4.0 toolchain stops on iwlwifi's `__typeof__` of a `__counted_by` array), and
+   `patches/freebsd-libcrypto-bootstrap.patch`.
 
 ## FUSE requests
 
