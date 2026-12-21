@@ -1289,12 +1289,18 @@ impl Applier {
 
     fn close_write(&mut self, object: NodeRef, content: Content, hash: Option<[u8; 32]>) -> Step {
         let r = self.take_content(object, content, hash);
-        // A hashed upload waits for its answer: one that cannot be applied is not wanted.
-        if r.is_err() && hash.is_some() {
-            self.hashed.push(HashAnswer {
-                content: content.id,
-                have: true,
-            });
+        if r.is_err() {
+            // Nothing will place its data: what came is removed, and what comes is ignored
+            // rather than held open in a temporary file until the session ends.
+            self.discard(content.id);
+            self.dropped.insert(content.id);
+            // A hashed upload waits for its answer: one that cannot be applied is not wanted.
+            if hash.is_some() {
+                self.hashed.push(HashAnswer {
+                    content: content.id,
+                    have: true,
+                });
+            }
         }
         r
     }

@@ -3224,6 +3224,24 @@ fn failed_upload_is_reported_with_its_close_write() {
 }
 
 #[test]
+fn data_of_a_file_that_cannot_be_applied_is_not_kept() {
+    let t = TempDir::new();
+    let (_, mut a) = applier(&t);
+    // Its directory was never made: the CLOSE_WRITE fails. Data before and after it leaves no
+    // temporary file open until the session ends.
+    a.data(5, 0, b"ab");
+    a.journal(create(1, NodeRef(R | 9), "f", 1));
+    a.journal(close(2, NodeRef(R | 1), 5, 4));
+    a.data(5, 2, b"cd");
+    a.data(6, 0, b"x");
+    a.journal(create(3, NodeRef(R | 9), "g", 2));
+    a.journal(close(4, NodeRef(R | 2), 6, 1));
+    assert_eq!(names(t.path()), Vec::<String>::new());
+    assert!(!a.failures().is_empty());
+    a.finish();
+}
+
+#[test]
 fn a_hashed_output_that_cannot_be_applied_is_answered() {
     let t = TempDir::new();
     let (_, mut a) = applier(&t);
