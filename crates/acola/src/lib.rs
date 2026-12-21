@@ -449,6 +449,10 @@ pub fn run_on(host: &str, argv: &[OsString]) -> ExitCode {
 }
 
 fn build(host: &str, reach: &Reach, argv: &[OsString], opts: RunOptions) -> ExitCode {
+    // Copy-back and pulls write many files at once; a shell may start at 256.
+    if let Err(e) = acola_remote::platform::raise_nofile() {
+        eprintln!("acola: open files limit: {e}");
+    }
     let Some(home) = home() else {
         return fail("acola", "HOME is not set");
     };

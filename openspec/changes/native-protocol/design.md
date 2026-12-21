@@ -999,6 +999,12 @@ Scheduling:
     `RLIMIT_NOFILE` of 1024, every create failed with EMFILE: `git checkout .` of Jellyfin could
     not recreate 1,639 files, and git, Maven and JUnit 5 builds failed. Test: 320 files written
     and read back through the file system keep at most 8 open (`acola-remote` tests).
+  - [v] Fixed 2026-12-21: a returned file the client could not apply kept its upload's temporary
+    file and directory open until the session ended; thousands of failures ran the client out of
+    descriptors. Its data is now dropped. The agent and the client also raise their soft
+    `RLIMIT_NOFILE` to the hard limit, at most 65,536, on every platform. Tests: data of a file
+    that cannot be applied leaves no temporary file (`acola-local`); the limit is the hard one,
+    capped (`acola-remote`).
 - A file changed here during the build is kept, with no change to the protocol: the client records
   each regular file's (mtime, size) when it first shows it to the agent (DIR, ENTRY, ATTR, DATA),
   and whenever the applier writes its content or changes a file that had not changed. A later

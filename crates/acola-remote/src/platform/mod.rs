@@ -57,10 +57,14 @@ pub fn clear_mounts(_work: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Raises the soft limit of open files to the most the host allows, and returns it: the agent
-/// holds descriptors for the build's open files and, in the overlay mode, its union's, and an ssh
-/// session on macOS starts at 256. The build inherits the limit. Elsewhere the session's limit
-/// stays.
+/// Most open files the agent raises its soft limit to: some programs walk every descriptor up
+/// to the limit.
+const NOFILE_MAX: libc::rlim_t = 1 << 16;
+
+/// Raises the soft limit of open files to the most the host allows, up to [`NOFILE_MAX`], and
+/// returns it: the agent holds descriptors for the build's open files and, in the overlay mode
+/// on macOS, its union's, and an ssh session starts at 1024 on Linux and 256 on macOS. The
+/// build inherits the limit.
 #[cfg(target_os = "macos")]
 pub fn raise_nofile() -> io::Result<libc::rlim_t> {
     let mut l = libc::rlimit {
@@ -81,7 +85,10 @@ pub fn raise_nofile() -> io::Result<libc::rlim_t> {
             0,
         )
     })?;
-    let want = l.rlim_max.min(per_proc.max(0) as libc::rlim_t);
+    let want = l
+        .rlim_max
+        .min(per_proc.max(0) as libc::rlim_t)
+        .min(NOFILE_MAX);
     if want > l.rlim_cur {
         l.rlim_cur = want;
         // SAFETY: a valid rlimit.
@@ -98,6 +105,12 @@ pub fn raise_nofile() -> io::Result<libc::rlim_t> {
     };
     // SAFETY: a valid rlimit.
     cvt(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) })?;
+    let want = l.rlim_max.min(NOFILE_MAX);
+    if want > l.rlim_cur {
+        l.rlim_cur = want;
+        // SAFETY: a valid rlimit.
+        cvt(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) })?;
+    }
     Ok(l.rlim_cur)
 }
 
@@ -401,6 +414,17 @@ mod tests {
         assert!(super::raise_nofile().unwrap() >= before);
         #[cfg(target_os = "macos")]
         assert!(before > 256, "raised past an ssh session's 256: {before}");
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut l = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: a valid rlimit.
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) };
+            let want = l.rlim_max.min(super::NOFILE_MAX);
+            assert!(before >= want, "raised to {want}, not lowered: {before}");
+        }
     }
 
     use super::*;
