@@ -79,9 +79,20 @@
   only after the command ends, so reads and bulk never overlapped: every session's RTT stayed at
   100–104 ms and its serial wait at 202 s (2000 × one round trip) with 1, 2 or 3 sessions; wall
   time grew only by the copy-backs (+26 s, +50 s, +75 s at ~5.8 MB/s). The build host's sshd
-  buffers reached about 1 MB of Send-Q and 208 ms rtt only in that tail. [?] A load where bulk
-  overlaps reads: bulk toward the host during reads, and one session's copy-back during
-  another's reads (task 1.1, second load).
+  buffers reached about 1 MB of Send-Q and 208 ms rtt only in that tail. 
+- [v] Task 1.1, second load, 2026-12-21 (same link and release; waits per read from `--trace-out`,
+  measured on the build host; 3 rounds):
+  - Bulk toward the host (one session reads a 150 MB file while one or two others do 2000 serial
+    4 KiB reads): the client's ssh socket holds up to 2 MB (Send-Q) and its TCP rtt reaches
+    360 ms. The reads issued during the 27 s of bulk wait 230–370 ms (p95 356–368 ms) against
+    101 ms idle; each demand session loses 17–19 s. The bulk session's own `--stats` rtt is
+    407–413 ms; the demand sessions' stays at 106 ms, as they send nothing bulk.
+  - Results toward the client (one session's 150 MB copy-back during the others' reads): sshd
+    holds up to 620 KB and rtt reaches 110 ms; reads wait 104–107 ms (p95 108–111, max 255).
+  - So the queue sits in the sending ssh socket, behind one channel's 2 MiB window, and the
+    pacer does not keep it down in the direction toward the host. A second channel on the same
+    connection (F2 alone) would queue in the same socket; what bounds the wait is the bulk
+    sender's in-flight data (F3), or a separate TCP connection for control.
 - [v] Simulator, task 1.2, 2026-12-21 (`acola-link` `sim` `shared_bottleneck_variants`, release
   build): 3 sessions start 5 s apart on one 6 MB/s, 121 ms path with a 1,000-segment bottleneck
   queue and 2 MiB of send buffers per connection; each uploads incompressible result data and

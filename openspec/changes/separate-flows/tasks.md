@@ -5,7 +5,7 @@ measurements over a WAN link between the client VM and the builder VM.
 
 ## 1. Measurements
 
-- [ ] 1.1 The queue today (design.md Context): 1, 2 and 3 concurrent sessions over a WAN link, each with result data and reads, counters `--stats` RTT, data stall and serial wait per session; also the bytes in the ends' buffers (`ss -tmi` on the build host, `netstat` on the client) during the run; record in design.md
+- [x] 1.1 The queue today (design.md Context): 1, 2 and 3 concurrent sessions over a WAN link, each with result data and reads, counters `--stats` RTT, data stall and serial wait per session; also the bytes in the ends' buffers (`ss -tmi` on the build host, `netstat` on the client) during the run; record in design.md
 - [x] 1.2 In the link simulator, 3 sessions over one 6 MB/s, 121 ms path with a shared bottleneck buffer: demand round trips with one flow per session as now, with F2's separate control flow, with F3's target delay and with F4's shared base RTT; choose the target; record in design.md
 - [ ] 1.3 Start time over ssh with a cold slot, a warm slot and two connections opened in parallel (Start time); record in design.md
 
