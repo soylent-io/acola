@@ -174,6 +174,10 @@ impl Outbound {
         &self.pacer
     }
 
+    pub fn pacer_mut(&mut self) -> &mut Pacer {
+        &mut self.pacer
+    }
+
     pub fn stats(&self) -> &Stats {
         &self.stats
     }

@@ -62,6 +62,38 @@
 
 ## Start time
 
-- [?] Opening two connections in parallel over ssh with a cold slot: about 1.8 s (task 1.3); with a
-  warm idle slot for lane 0 and a cold one for bulk, lane 0's start stays about 275 ms and the
-  bulk lane comes up during the build.
+- [v] Task 1.3, 2026-12-21, the development Mac to the general Linux build host over hotel Wi-Fi
+  and a port-forward, medians of 5: `acola HOST -- true` takes 3.06 s with a cold slot and 0.73 s
+  with a warm one; a plain `ssh HOST true` on a new connection 1.72 s, two opened in parallel
+  1.77 s. Opening the bulk connection beside lane 0 adds no start time; a cold slot costs about
+  2.3 s over a warm one on this link. [?] The same between the client VM and the builder VM
+  (task 1.3 stays open for it).
+
+## Measurement
+
+- Task 1.1 records the queue with 1, 2 and 3 concurrent sessions over the WAN link, before any
+  change, from `--stats` RTT and the chained-read wait.
+- [v] Simulator, task 1.2, 2026-12-21 (`acola-link` `sim` `shared_bottleneck_variants`, release
+  build): 3 sessions start 5 s apart on one 6 MB/s, 121 ms path with a 1,000-segment bottleneck
+  queue and 2 MiB of send buffers per connection; each uploads incompressible result data and
+  sends a GETATTR every 100 ms; 15–45 s counted. F3's prototype: above the target the delay
+  window is cut once per round trip by up to half; below it, it grows by up to one bulk frame
+  per round trip.
+
+| Variant | Demand RTT p50 / p95 / max (ms) | Upload MB/s per session | Total MB/s |
+|---|---|---|---|
+| one lane per session (now) | 127 / 131 / 133 | 3.82, 0.99, 1.17 | 5.98 |
+| control apart (F2) | 128 / 133 / 136 | 3.31, 1.41, 1.27 | 5.99 |
+| F2 + base RTT (F4) | 126 / 130 / 133 | 3.60, 1.65, 0.74 | 5.98 |
+| F2 + F4 + target 10 ms | 123 / 127 / 129 | 2.50, 2.24, 0.76 | 5.50 |
+| F2 + F4 + target 25 ms | 126 / 130 / 134 | 3.12, 2.40, 0.47 | 5.98 |
+| F2 + F4 + target 50 ms | 126 / 130 / 132 | 3.53, 1.67, 0.78 | 5.98 |
+
+- On a path whose only traffic is acola's own paced sessions, today's per-session pacing keeps
+  the queue within about 12 ms with 3 sessions; F2, F3 and F4 change it by a few ms. The 2.27 s
+  RTT of 2026-12-21 came from a queue outside this model: a slow shared client uplink (hotel
+  Wi-Fi, 0.35–0.4 MB/s up) with its own buffer, or traffic acola does not pace. Task 1.1
+  measures the real path. Shares are unfair in every variant: the first session keeps up to 5×
+  the last one's rate.
+- Target: 25 ms. It costs no throughput here and bounds the queue when something else builds
+  it; 10 ms trims 3–4 ms off p95 at 8% of the rate.

@@ -235,6 +235,207 @@ impl<L: App, R: App> Sim<L, R> {
     }
 }
 
+/// A connection's send buffers (ssh's channel window and TCP's) for one direction.
+#[derive(Default)]
+struct Buffer {
+    queue: VecDeque<Vec<u8>>,
+    head: usize,
+    queued: usize,
+}
+
+impl Buffer {
+    fn take(&mut self, n: usize) -> Vec<u8> {
+        let mut seg = Vec::with_capacity(n);
+        while seg.len() < n {
+            let front = &self.queue[0];
+            let k = (n - seg.len()).min(front.len() - self.head);
+            seg.extend_from_slice(&front[self.head..self.head + k]);
+            self.head += k;
+            if self.head == front.len() {
+                self.queue.pop_front();
+                self.head = 0;
+            }
+        }
+        self.queued -= n;
+        seg
+    }
+}
+
+/// One direction of a path several connections share: a bottleneck queue of at most `limit`
+/// bytes, fed from the connections' send buffers in turn, sent at `rate` and delivered `delay`
+/// later.
+struct Bottleneck {
+    rate: f64,
+    delay: Duration,
+    limit: usize,
+    queue: VecDeque<(usize, Vec<u8>)>,
+    queued: usize,
+    budget: f64,
+    flight: VecDeque<(Duration, usize, Vec<u8>)>,
+}
+
+impl Bottleneck {
+    fn feed(&mut self, bufs: &mut [Buffer], next: &mut usize) {
+        let n = bufs.len();
+        let mut idle = 0;
+        while idle < n {
+            let i = *next % n;
+            *next = (*next + 1) % n;
+            let b = &mut bufs[i];
+            let len = SEGMENT.min(b.queued);
+            if len == 0 || self.queued + len > self.limit {
+                idle += 1;
+                continue;
+            }
+            idle = 0;
+            self.queued += len;
+            self.queue.push_back((i, b.take(len)));
+        }
+    }
+
+    fn transmit(&mut self, now: Duration, dt: Duration) {
+        self.budget = (self.budget + self.rate * dt.as_secs_f64())
+            .min(self.rate * dt.as_secs_f64() + SEGMENT as f64);
+        while let Some((_, seg)) = self.queue.front() {
+            if self.budget < seg.len() as f64 {
+                break;
+            }
+            let (i, seg) = self.queue.pop_front().unwrap();
+            self.budget -= seg.len() as f64;
+            self.queued -= seg.len();
+            self.flight.push_back((now + self.delay, i, seg));
+        }
+        if self.queue.is_empty() {
+            self.budget = self.budget.min(SEGMENT as f64);
+        }
+    }
+}
+
+/// A lane of the shared path: both ends, and when it starts.
+pub struct NetLane<L, R> {
+    pub local: Side<L>,
+    pub remote: Side<R>,
+    pub start: Duration,
+}
+
+/// Several lanes, each a connection of its own with its own send buffers, sharing one
+/// bottleneck per direction (separate-flows task 1.2).
+pub struct Net<L, R> {
+    pub now: Duration,
+    pub step: Duration,
+    pub lanes: Vec<NetLane<L, R>>,
+    buffer: usize,
+    up_bufs: Vec<Buffer>,
+    down_bufs: Vec<Buffer>,
+    up: Bottleneck,
+    down: Bottleneck,
+    next: (usize, usize),
+    buf: Vec<u8>,
+}
+
+impl<L: App, R: App> Net<L, R> {
+    /// A path of `rate` bytes/s each way, round trip `rtt`, a bottleneck queue of `limit` bytes
+    /// and `buffer` bytes of send buffers per connection and direction.
+    pub fn new(rate: f64, rtt: Duration, limit: usize, buffer: usize) -> Self {
+        let b = || Bottleneck {
+            rate,
+            delay: rtt / 2,
+            limit,
+            queue: VecDeque::new(),
+            queued: 0,
+            budget: 0.0,
+            flight: VecDeque::new(),
+        };
+        Net {
+            now: Duration::ZERO,
+            step: Duration::from_micros(100),
+            lanes: Vec::new(),
+            buffer,
+            up_bufs: Vec::new(),
+            down_bufs: Vec::new(),
+            up: b(),
+            down: b(),
+            next: (0, 0),
+            buf: Vec::new(),
+        }
+    }
+
+    pub fn add(
+        &mut self,
+        codec: crate::codec::Config,
+        local: L,
+        remote: R,
+        start: Duration,
+    ) -> Result<usize> {
+        self.lanes.push(NetLane {
+            local: Side::new(Config::new(true, codec), local)?,
+            remote: Side::new(Config::new(false, codec), remote)?,
+            start,
+        });
+        self.up_bufs.push(Buffer::default());
+        self.down_bufs.push(Buffer::default());
+        Ok(self.lanes.len() - 1)
+    }
+
+    fn write<A: App>(
+        now: Duration,
+        side: &mut Side<A>,
+        b: &mut Buffer,
+        cap: usize,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        side.app.tick(now, &mut side.out);
+        if b.queued < cap {
+            buf.clear();
+            side.out.poll(&mut side.enc, now, buf)?;
+            if !buf.is_empty() {
+                b.queued += buf.len();
+                b.queue.push_back(buf.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run_until(&mut self, end: Duration) -> Result<()> {
+        while self.now < end {
+            let now = self.now;
+            for (i, l) in self.lanes.iter_mut().enumerate() {
+                if now < l.start {
+                    continue;
+                }
+                Self::write(
+                    now,
+                    &mut l.local,
+                    &mut self.up_bufs[i],
+                    self.buffer,
+                    &mut self.buf,
+                )?;
+                Self::write(
+                    now,
+                    &mut l.remote,
+                    &mut self.down_bufs[i],
+                    self.buffer,
+                    &mut self.buf,
+                )?;
+            }
+            self.up.feed(&mut self.up_bufs, &mut self.next.0);
+            self.down.feed(&mut self.down_bufs, &mut self.next.1);
+            self.up.transmit(now, self.step);
+            self.down.transmit(now, self.step);
+            while self.up.flight.front().is_some_and(|f| f.0 <= now) {
+                let (_, i, seg) = self.up.flight.pop_front().unwrap();
+                self.lanes[i].remote.deliver(now, &seg)?;
+            }
+            while self.down.flight.front().is_some_and(|f| f.0 <= now) {
+                let (_, i, seg) = self.down.flight.pop_front().unwrap();
+                self.lanes[i].local.deliver(now, &seg)?;
+            }
+            self.now += self.step;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +514,8 @@ mod tests {
         upload: bool,
         content: u64,
         checked: Vec<u8>,
+        /// What uploads carry: zeros unless set.
+        payload: Vec<u8>,
     }
 
     impl Remote {
@@ -329,6 +532,7 @@ mod tests {
                 upload: false,
                 content: 0,
                 checked: vec![],
+                payload: vec![0; CHUNK],
             }
         }
     }
@@ -367,7 +571,7 @@ mod tests {
                 out.send(Job::wdata(WDataOut {
                     content: self.content,
                     offset: 0,
-                    bytes: vec![0; CHUNK],
+                    bytes: self.payload.clone(),
                 }));
             }
         }
@@ -546,5 +750,83 @@ mod tests {
             raw > 30 * compressed,
             "fast link: {compressed} compressed, {raw} raw"
         );
+    }
+
+    /// separate-flows task 1.2: three sessions start 5 s apart on one 6 MB/s, 121 ms path, each
+    /// uploading result data and sending a GETATTR every 100 ms. Prints demand round trips per
+    /// variant. Run with `cargo test --release -p acola-link -- --ignored --nocapture shared`.
+    #[test]
+    #[ignore]
+    fn shared_bottleneck_variants() {
+        let rtt = 121 * MS;
+        let rate = 6e6;
+        let warm = Duration::from_secs(15);
+        let end = Duration::from_secs(45);
+        // (name, separate control lane, delay target, shared base RTT)
+        let mut variants: Vec<(String, bool, Option<Duration>, bool)> = vec![
+            ("one lane per session (now)".into(), false, None, false),
+            ("control apart (F2)".into(), true, None, false),
+            ("F2 + base (F4)".into(), true, None, true),
+        ];
+        for t in [10, 25, 50] {
+            variants.push((format!("F2 + F4 + target {t} ms"), true, Some(t * MS), true));
+        }
+        let mut rng = Rng(0x5eed);
+        let noise: Vec<u8> = (0..CHUNK).map(|_| rng.next_u64() as u8).collect();
+        for (name, apart, target, base) in variants {
+            let mut net: Net<Local, Remote> = Net::new(rate, rtt, 1000 * SEGMENT, 2 << 20);
+            let mut demand = vec![];
+            let mut bulk = vec![];
+            for s in 0..3u32 {
+                let start = Duration::from_secs(5) * s;
+                let mut r = Remote::new(100 * MS, start);
+                r.payload = noise.clone();
+                if apart {
+                    demand.push(net.add(fixed(), local(false), r, start).unwrap());
+                    let mut b = Remote::new(Duration::from_secs(1000), start);
+                    b.upload = true;
+                    b.payload = noise.clone();
+                    bulk.push(net.add(fixed(), local(false), b, start).unwrap());
+                } else {
+                    r.upload = true;
+                    let i = net.add(fixed(), local(false), r, start).unwrap();
+                    demand.push(i);
+                    bulk.push(i);
+                }
+            }
+            for l in &mut net.lanes {
+                let p = l.remote.out.pacer_mut();
+                p.set_target(target);
+                if base {
+                    p.set_base_rtt(Some(rtt));
+                }
+            }
+            net.run_until(warm).unwrap();
+            let before: Vec<u64> = bulk.iter().map(|&i| net.lanes[i].local.app.wdata).collect();
+            let skip: Vec<usize> = demand
+                .iter()
+                .map(|&i| net.lanes[i].remote.app.rtts.len())
+                .collect();
+            net.run_until(end).unwrap();
+            let secs = (end - warm).as_secs_f64();
+            let mut line = format!("{name:32}");
+            let mut total = 0.0;
+            for (k, &i) in demand.iter().enumerate() {
+                let mut v: Vec<Duration> = net.lanes[i].remote.app.rtts[skip[k]..].to_vec();
+                v.sort();
+                let p = |q: f64| v[((v.len() - 1) as f64 * q) as usize].as_millis();
+                let got = (net.lanes[bulk[k]].local.app.wdata - before[k]) as f64 / secs;
+                total += got;
+                line += &format!(
+                    " | s{k}: p50 {} p95 {} max {} ms, {:.2} MB/s",
+                    p(0.5),
+                    p(0.95),
+                    p(1.0),
+                    got / 1e6
+                );
+            }
+            line += &format!(" | total {:.2} MB/s", total / 1e6);
+            println!("{line}");
+        }
     }
 }

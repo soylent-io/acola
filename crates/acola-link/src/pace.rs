@@ -135,6 +135,14 @@ pub struct Pacer {
     cycle_start: Duration,
     /// The last RTT sample: when it came, and the RTT.
     last_rtt: Option<(Duration, Duration)>,
+    /// The empty path's RTT other sessions to the host measured (F4), if known.
+    base_rtt: Option<Duration>,
+    /// Queueing delay above the base RTT that bulk data may cause (F3), if limited.
+    target: Option<Duration>,
+    /// The bulk window F3 allows: unlimited until the queue first exceeds the target.
+    delay_window: f64,
+    /// No second cut of `delay_window` before this time: one per round trip.
+    cut_until: Duration,
 }
 
 impl Default for Pacer {
@@ -163,12 +171,29 @@ impl Pacer {
             full_rounds: 0,
             cycle_start: Duration::ZERO,
             last_rtt: None,
+            base_rtt: None,
+            target: None,
+            delay_window: f64::INFINITY,
+            cut_until: Duration::ZERO,
         }
     }
 
-    /// The minimum RTT seen in the last 10 s.
+    /// The empty path's RTT measured by other sessions to the same host (F4).
+    pub fn set_base_rtt(&mut self, rtt: Option<Duration>) {
+        self.base_rtt = rtt;
+    }
+
+    /// Limits the queueing delay bulk data causes above the base RTT (F3).
+    pub fn set_target(&mut self, target: Option<Duration>) {
+        self.target = target;
+    }
+
+    /// The minimum RTT seen in the last 10 s, or the shared base RTT if lower (F4).
     pub fn rtt(&self) -> Option<Duration> {
-        self.min_rtt.peek()
+        match (self.min_rtt.peek(), self.base_rtt) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The delivery rate in bytes per second: the maximum over the last 10 round trips.
@@ -194,10 +219,31 @@ impl Pacer {
         Some(self.rate()? * self.rtt()?.as_secs_f64())
     }
 
-    /// The bulk window: 2 × BDP, at least 64 KiB.
+    /// The bulk window: 2 × BDP, at most what the delay target allows (F3), at least 64 KiB.
     pub fn window(&self) -> u64 {
-        self.bdp()
-            .map_or(MIN_WINDOW, |b| ((CWND_GAIN * b) as u64).max(MIN_WINDOW))
+        let w = self.bdp().map_or(MIN_WINDOW as f64, |b| CWND_GAIN * b);
+        (w.min(self.delay_window) as u64).max(MIN_WINDOW)
+    }
+
+    /// F3: a queue above the target cuts the delay window once per round trip, by up to half;
+    /// below it the window grows by up to one bulk frame per round trip.
+    fn on_delay(&mut self, now: Duration, sample: Duration, acked: u64) {
+        let (Some(target), Some(base)) = (self.target, self.rtt()) else {
+            return;
+        };
+        let queue = sample.saturating_sub(base).as_secs_f64();
+        let t = target.as_secs_f64();
+        if queue > t {
+            if now >= self.cut_until {
+                let over = ((queue - t) / t).min(1.0);
+                let from = self.delay_window.min(self.in_flight() as f64);
+                self.delay_window = (from * (1.0 - 0.5 * over)).max(MIN_WINDOW as f64);
+                self.cut_until = now + sample;
+            }
+        } else if self.delay_window.is_finite() {
+            let grow = (t - queue) / t * acked as f64 * self.cut() as f64 / self.delay_window;
+            self.delay_window += grow;
+        }
     }
 
     fn gain(&self, now: Duration) -> f64 {
@@ -351,6 +397,7 @@ impl Pacer {
         if received <= self.acked {
             return;
         }
+        let newly = received - self.acked;
         self.acked = received;
         while let Some(front) = self.acks.front_mut() {
             if front.0 <= received {
@@ -373,7 +420,9 @@ impl Pacer {
         let Some(r) = newest else {
             return;
         };
-        self.on_rtt(now, now.saturating_sub(r.at));
+        let sample = now.saturating_sub(r.at);
+        self.on_rtt(now, sample);
+        self.on_delay(now, sample, newly);
         let span = now.saturating_sub(r.delivered_at).as_secs_f64();
         if span > 0.0 {
             let rate = (received - r.delivered) as f64 / span;
