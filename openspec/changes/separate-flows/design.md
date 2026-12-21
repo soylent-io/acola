@@ -73,6 +73,15 @@
 
 - Task 1.1 records the queue with 1, 2 and 3 concurrent sessions over the WAN link, before any
   change, from `--stats` RTT and the chained-read wait.
+- [v] Task 1.1, first load, 2026-12-21 (client VM to builder VM over the isolated link, netem
+  50 ms and 48 Mbit/s each way, 26.12.6, one shared master; 3 rounds): each session did 2000
+  serial 4 KiB reads and wrote a 150 MB result. With the overlay mode the result is copied back
+  only after the command ends, so reads and bulk never overlapped: every session's RTT stayed at
+  100–104 ms and its serial wait at 202 s (2000 × one round trip) with 1, 2 or 3 sessions; wall
+  time grew only by the copy-backs (+26 s, +50 s, +75 s at ~5.8 MB/s). The build host's sshd
+  buffers reached about 1 MB of Send-Q and 208 ms rtt only in that tail. [?] A load where bulk
+  overlaps reads: bulk toward the host during reads, and one session's copy-back during
+  another's reads (task 1.1, second load).
 - [v] Simulator, task 1.2, 2026-12-21 (`acola-link` `sim` `shared_bottleneck_variants`, release
   build): 3 sessions start 5 s apart on one 6 MB/s, 121 ms path with a 1,000-segment bottleneck
   queue and 2 MiB of send buffers per connection; each uploads incompressible result data and
