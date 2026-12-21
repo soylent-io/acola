@@ -29,8 +29,8 @@ system, content store, staging) and `acola` (the binary). Threads and channels, 
 
 A run:
 
-1. The client finds the tree root (the nearest directory up with a regular file `.acola`, else
-   the top of the git work tree, else the current directory) and its tree id, a random 128-bit id
+1. The client finds the tree root (the nearest directory up with a regular file `.acola` or
+   with `.git`, else the current directory) and its tree id, a random 128-bit id
    kept in the client's registry by the root's volume and file id, so a moved tree keeps it
    (D24). Nothing is written into the tree.
 2. It starts `ssh -T HOST .acola/bin/acola-agent` over its own ssh master (`ControlPersist=10m`,

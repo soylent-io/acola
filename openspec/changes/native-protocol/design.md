@@ -1545,8 +1545,10 @@ has is a fast path behind this layer, never something the protocol depends on.
   root. The client's tree registry (in its data directory) maps the root's (volume id, file id) to
   the tree id, the tree key (D11) and the root's last path. Nothing is written into the tree.
 - Tree root: the nearest ancestor of the working directory with a regular file `.acola` (a
-  directory of that name, such as `~/.acola`, does not count), else the top of the git work
-  tree, else the working directory. A build
+  directory of that name, such as `~/.acola`, does not count) or with `.git`, else the working
+  directory. An `.acola` above the git work tree does not count: a git worktree or submodule
+  inside another tree is a tree of its own (2026-12-21: four worktrees of one checkout with an
+  untracked `.acola` built as one tree, each copying back into the others). A build
   started in a subdirectory belongs to the same tree and runs in that subdirectory.
 - A tree moved or renamed within its volume keeps its id (its file id stays). A copy or a new clone
   gets a new id. A root with an unknown file id whose path matches a registry entry whose own root

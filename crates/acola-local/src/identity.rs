@@ -17,14 +17,14 @@ use acola_proto::{Secret, hex, unhex};
 /// does not.
 const MARKER: &str = ".acola";
 
-/// The root of the tree `cwd` belongs to: the nearest ancestor with [`MARKER`], else the top
-/// of the git work tree, else `cwd` itself.
+/// The root of the tree `cwd` belongs to: the nearest ancestor with [`MARKER`] or `.git`, else
+/// `cwd` itself. A marker above the git work tree does not count, so a work tree nested in
+/// another tree (a git worktree, a submodule) is a tree of its own.
 pub fn tree_root(cwd: &Path) -> PathBuf {
     cwd.ancestors()
-        .find(|a| fs::metadata(a.join(MARKER)).is_ok_and(|m| m.is_file()))
-        .or_else(|| {
-            cwd.ancestors()
-                .find(|a| fs::symlink_metadata(a.join(".git")).is_ok())
+        .find(|a| {
+            fs::metadata(a.join(MARKER)).is_ok_and(|m| m.is_file())
+                || fs::symlink_metadata(a.join(".git")).is_ok()
         })
         .unwrap_or(cwd)
         .to_path_buf()

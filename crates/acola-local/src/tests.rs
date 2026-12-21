@@ -3283,6 +3283,35 @@ fn tree_root_rule() {
     fs::create_dir_all(p.join("home/.acola")).unwrap();
     fs::create_dir(p.join("home/proj")).unwrap();
     assert_eq!(tree_root(&p.join("home/proj")), p.join("home/proj"));
+    // Without git, the nearest marker up.
+    write(&p.join("plain/.acola"), "");
+    fs::create_dir_all(p.join("plain/a/b")).unwrap();
+    assert_eq!(tree_root(&p.join("plain/a/b")), p.join("plain"));
+}
+
+#[test]
+fn a_nested_work_tree_is_its_own_tree() {
+    let t = TempDir::new();
+    let p = t.path();
+    // A main checkout with an untracked marker and a git worktree inside it: its `.git` is a
+    // file, and it has no marker of its own.
+    fs::create_dir_all(p.join("main/.git")).unwrap();
+    write(&p.join("main/.acola"), "");
+    fs::create_dir_all(p.join("main/wt/one/src")).unwrap();
+    write(
+        &p.join("main/wt/one/.git"),
+        "gitdir: ../../.git/worktrees/one\n",
+    );
+    assert_eq!(tree_root(&p.join("main/wt/one/src")), p.join("main/wt/one"));
+    // Its own marker still marks a subtree.
+    write(&p.join("main/wt/one/src/.acola"), "");
+    assert_eq!(
+        tree_root(&p.join("main/wt/one/src")),
+        p.join("main/wt/one/src")
+    );
+    // Outside the worktree the main checkout's marker counts.
+    fs::create_dir_all(p.join("main/docs")).unwrap();
+    assert_eq!(tree_root(&p.join("main/docs")), p.join("main"));
 }
 
 #[test]

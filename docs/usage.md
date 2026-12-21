@@ -121,8 +121,9 @@ acola [--stats] [--trace-out FILE] [-R] [--keep-setid] [--ssh CMD | --connect CM
 
 - CMD runs in the same directory below the tree root as acola, with standard input from
   `/dev/null`. The tree root is the nearest directory up with a regular file
-  `.acola` (a directory of that name, such as `~/.acola`, does not count), else the top of the
-  git work tree, else the current directory.
+  `.acola` (a directory of that name, such as `~/.acola`, does not count) or with `.git`, else
+  the current directory. An `.acola` above the git work tree does not count, so a git worktree
+  or submodule inside another tree is a tree of its own.
 - acola's exit status is the build's, 128 + N when signal N ended it or stopped the copy-back
   or the pull after it (255 for N of 127 or more), 70 when a result or the build's output could
   not be written locally (what failed goes to standard error; a closed pipe, as in
