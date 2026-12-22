@@ -12,6 +12,7 @@ use acola_proto::fuzz::Rng;
 use crate::Result;
 use crate::codec::Encoder;
 use crate::lane::{Config, Event, Inbound, Outbound};
+use crate::pace::Delay;
 
 /// TCP segment size of the simulated path.
 const SEGMENT: usize = 1448;
@@ -235,20 +236,25 @@ impl<L: App, R: App> Sim<L, R> {
     }
 }
 
-/// A connection's send buffers (ssh's channel window and TCP's) for one direction.
+/// A connection's send buffers (ssh's channel window and TCP's) for one direction, holding the
+/// bytes of the lanes it carries in the order they were written.
 #[derive(Default)]
 struct Buffer {
-    queue: VecDeque<Vec<u8>>,
+    queue: VecDeque<(usize, Vec<u8>)>,
     head: usize,
     queued: usize,
 }
 
 impl Buffer {
-    fn take(&mut self, n: usize) -> Vec<u8> {
-        let mut seg = Vec::with_capacity(n);
-        while seg.len() < n {
-            let front = &self.queue[0];
-            let k = (n - seg.len()).min(front.len() - self.head);
+    /// The next segment: up to `SEGMENT` bytes of one lane.
+    fn take(&mut self) -> (usize, Vec<u8>) {
+        let lane = self.queue[0].0;
+        let mut seg = Vec::with_capacity(SEGMENT);
+        while seg.len() < SEGMENT {
+            let Some((_, front)) = self.queue.front().filter(|f| f.0 == lane) else {
+                break;
+            };
+            let k = (SEGMENT - seg.len()).min(front.len() - self.head);
             seg.extend_from_slice(&front[self.head..self.head + k]);
             self.head += k;
             if self.head == front.len() {
@@ -256,10 +262,22 @@ impl Buffer {
                 self.head = 0;
             }
         }
-        self.queued -= n;
-        seg
+        self.queued -= seg.len();
+        (lane, seg)
     }
 }
+
+/// A Reno flow that is not acola's, always with data to send: its window and bytes in flight.
+struct Cross {
+    window: f64,
+    slow_start: bool,
+    in_flight: usize,
+    /// No second halving before this time.
+    cut_until: Duration,
+}
+
+/// The lane number of a [`Cross`] flow's segments.
+const CROSS: usize = usize::MAX;
 
 /// One direction of a path several connections share: a bottleneck queue of at most `limit`
 /// bytes, fed from the connections' send buffers in turn, sent at `rate` and delivered `delay`
@@ -272,9 +290,40 @@ struct Bottleneck {
     queued: usize,
     budget: f64,
     flight: VecDeque<(Duration, usize, Vec<u8>)>,
+    cross: Option<Cross>,
+    /// Acknowledgements on their way back to the [`Cross`] flow.
+    cross_acks: VecDeque<Duration>,
 }
 
 impl Bottleneck {
+    fn feed_cross(&mut self, now: Duration) {
+        let Some(c) = &mut self.cross else { return };
+        while self.cross_acks.front().is_some_and(|&t| t <= now) {
+            self.cross_acks.pop_front();
+            c.in_flight -= SEGMENT;
+            let seg = SEGMENT as f64;
+            c.window += if c.slow_start {
+                seg
+            } else {
+                seg * seg / c.window
+            };
+        }
+        while c.in_flight + SEGMENT <= c.window as usize {
+            if self.queued + SEGMENT > self.limit {
+                if now >= c.cut_until {
+                    c.slow_start = false;
+                    c.window = (c.window / 2.0).max(2.0 * SEGMENT as f64);
+                    let queue = Duration::from_secs_f64(self.queued as f64 / self.rate);
+                    c.cut_until = now + 2 * self.delay + queue;
+                }
+                break;
+            }
+            c.in_flight += SEGMENT;
+            self.queued += SEGMENT;
+            self.queue.push_back((CROSS, vec![0; SEGMENT]));
+        }
+    }
+
     fn feed(&mut self, bufs: &mut [Buffer], next: &mut usize) {
         let n = bufs.len();
         let mut idle = 0;
@@ -288,8 +337,9 @@ impl Bottleneck {
                 continue;
             }
             idle = 0;
-            self.queued += len;
-            self.queue.push_back((i, b.take(len)));
+            let (lane, seg) = b.take();
+            self.queued += seg.len();
+            self.queue.push_back((lane, seg));
         }
     }
 
@@ -303,7 +353,11 @@ impl Bottleneck {
             let (i, seg) = self.queue.pop_front().unwrap();
             self.budget -= seg.len() as f64;
             self.queued -= seg.len();
-            self.flight.push_back((now + self.delay, i, seg));
+            if i == CROSS {
+                self.cross_acks.push_back(now + 2 * self.delay);
+            } else {
+                self.flight.push_back((now + self.delay, i, seg));
+            }
         }
         if self.queue.is_empty() {
             self.budget = self.budget.min(SEGMENT as f64);
@@ -316,10 +370,58 @@ pub struct NetLane<L, R> {
     pub local: Side<L>,
     pub remote: Side<R>,
     pub start: Duration,
+    /// The connection it uses: an index into the send buffers.
+    conn: usize,
 }
 
-/// Several lanes, each a connection of its own with its own send buffers, sharing one
-/// bottleneck per direction (separate-flows task 1.2).
+/// A session's lane 0 and bulk lane, with delay control of its bulk data per direction.
+struct Paced {
+    lanes: [usize; 2],
+    up: Delay,
+    down: Delay,
+    /// Per direction and lane: the last RTT sample's time; per direction: bulk bytes acknowledged.
+    seen: [[Option<Duration>; 2]; 2],
+    acked: [u64; 2],
+}
+
+fn control(
+    now: Duration,
+    d: &mut Delay,
+    zero: &mut Outbound,
+    bulk: &mut Outbound,
+    seen: &mut [Option<Duration>; 2],
+    acked: &mut u64,
+) {
+    for lane in 0..2 {
+        let p = if lane == 0 {
+            zero.pacer()
+        } else {
+            bulk.pacer()
+        };
+        let Some((at, rtt)) = p.last_rtt() else {
+            continue;
+        };
+        if seen[lane] == Some(at) {
+            continue;
+        }
+        seen[lane] = Some(at);
+        let new = if lane == 1 {
+            bulk.pacer().acked() - *acked
+        } else {
+            0
+        };
+        *acked += new;
+        d.on_sample(now, lane, rtt, new, bulk.pacer());
+    }
+    zero.pacer_mut().set_delay(d, false);
+    bulk.pacer_mut().set_delay(d, true);
+    if let Some(b) = d.base() {
+        zero.set_ping_every(b);
+    }
+}
+
+/// Several lanes, each a connection of its own with its own send buffers unless added with
+/// [`Net::add_shared`], sharing one bottleneck per direction (separate-flows tasks 1.2, 1.4).
 pub struct Net<L, R> {
     pub now: Duration,
     pub step: Duration,
@@ -330,6 +432,7 @@ pub struct Net<L, R> {
     up: Bottleneck,
     down: Bottleneck,
     next: (usize, usize),
+    paced: Vec<Paced>,
     buf: Vec<u8>,
 }
 
@@ -345,6 +448,8 @@ impl<L: App, R: App> Net<L, R> {
             queued: 0,
             budget: 0.0,
             flight: VecDeque::new(),
+            cross: None,
+            cross_acks: VecDeque::new(),
         };
         Net {
             now: Duration::ZERO,
@@ -356,8 +461,37 @@ impl<L: App, R: App> Net<L, R> {
             up: b(),
             down: b(),
             next: (0, 0),
+            paced: Vec::new(),
             buf: Vec::new(),
         }
+    }
+
+    /// Adds a Reno flow that is not acola's, local → remote.
+    pub fn add_cross(&mut self) {
+        self.up.cross = Some(Cross {
+            window: 10.0 * SEGMENT as f64,
+            slow_start: true,
+            in_flight: 0,
+            cut_until: Duration::ZERO,
+        });
+    }
+
+    /// The path's round trip from now on.
+    pub fn set_rtt(&mut self, rtt: Duration) {
+        self.up.delay = rtt / 2;
+        self.down.delay = rtt / 2;
+    }
+
+    /// Controls the bulk data of the session with these lanes by delay (F3, F4), with `base` the
+    /// empty path's RTT if other sessions measured it.
+    pub fn pace(&mut self, zero: usize, bulk: usize, base: Option<Duration>) {
+        self.paced.push(Paced {
+            lanes: [zero, bulk],
+            up: Delay::new(base),
+            down: Delay::new(base),
+            seen: [[None; 2]; 2],
+            acked: [0; 2],
+        });
     }
 
     pub fn add(
@@ -367,30 +501,45 @@ impl<L: App, R: App> Net<L, R> {
         remote: R,
         start: Duration,
     ) -> Result<usize> {
+        self.up_bufs.push(Buffer::default());
+        self.down_bufs.push(Buffer::default());
+        self.add_shared(codec, local, remote, start, self.up_bufs.len() - 1)
+    }
+
+    /// Adds a lane on the connection `conn`: a channel of a shared ssh master.
+    pub fn add_shared(
+        &mut self,
+        codec: crate::codec::Config,
+        local: L,
+        remote: R,
+        start: Duration,
+        conn: usize,
+    ) -> Result<usize> {
         self.lanes.push(NetLane {
             local: Side::new(Config::new(true, codec), local)?,
             remote: Side::new(Config::new(false, codec), remote)?,
             start,
+            conn,
         });
-        self.up_bufs.push(Buffer::default());
-        self.down_bufs.push(Buffer::default());
         Ok(self.lanes.len() - 1)
     }
 
     fn write<A: App>(
         now: Duration,
-        side: &mut Side<A>,
+        (i, side): (usize, &mut Side<A>),
         b: &mut Buffer,
         cap: usize,
         buf: &mut Vec<u8>,
     ) -> Result<()> {
         side.app.tick(now, &mut side.out);
-        if b.queued < cap {
+        // ssh gives each channel its own window.
+        let mine: usize = b.queue.iter().filter(|q| q.0 == i).map(|q| q.1.len()).sum();
+        if mine < cap {
             buf.clear();
             side.out.poll(&mut side.enc, now, buf)?;
             if !buf.is_empty() {
                 b.queued += buf.len();
-                b.queue.push_back(buf.clone());
+                b.queue.push_back((i, buf.clone()));
             }
         }
         Ok(())
@@ -405,19 +554,20 @@ impl<L: App, R: App> Net<L, R> {
                 }
                 Self::write(
                     now,
-                    &mut l.local,
-                    &mut self.up_bufs[i],
+                    (i, &mut l.local),
+                    &mut self.up_bufs[l.conn],
                     self.buffer,
                     &mut self.buf,
                 )?;
                 Self::write(
                     now,
-                    &mut l.remote,
-                    &mut self.down_bufs[i],
+                    (i, &mut l.remote),
+                    &mut self.down_bufs[l.conn],
                     self.buffer,
                     &mut self.buf,
                 )?;
             }
+            self.up.feed_cross(now);
             self.up.feed(&mut self.up_bufs, &mut self.next.0);
             self.down.feed(&mut self.down_bufs, &mut self.next.1);
             self.up.transmit(now, self.step);
@@ -429,6 +579,18 @@ impl<L: App, R: App> Net<L, R> {
             while self.down.flight.front().is_some_and(|f| f.0 <= now) {
                 let (_, i, seg) = self.down.flight.pop_front().unwrap();
                 self.lanes[i].local.deliver(now, &seg)?;
+            }
+            for p in &mut self.paced {
+                let [z, b] = self
+                    .lanes
+                    .get_disjoint_mut(p.lanes)
+                    .expect("two lanes of one session");
+                let [up, down] = &mut p.seen;
+                let [up_acked, down_acked] = &mut p.acked;
+                let (zl, bl) = (&mut z.local.out, &mut b.local.out);
+                control(now, &mut p.up, zl, bl, up, up_acked);
+                let (zr, br) = (&mut z.remote.out, &mut b.remote.out);
+                control(now, &mut p.down, zr, br, down, down_acked);
             }
             self.now += self.step;
         }
@@ -763,17 +925,14 @@ mod tests {
         let warm = Duration::from_secs(15);
         let end = Duration::from_secs(45);
         // (name, separate control lane, delay target, shared base RTT)
-        let mut variants: Vec<(String, bool, Option<Duration>, bool)> = vec![
-            ("one lane per session (now)".into(), false, None, false),
-            ("control apart (F2)".into(), true, None, false),
-            ("F2 + base (F4)".into(), true, None, true),
+        let variants: Vec<(&str, bool, bool)> = vec![
+            ("one lane per session (now)", false, false),
+            ("control apart (F2)", true, false),
+            ("F2 + F3 + F4", true, true),
         ];
-        for t in [10, 25, 50] {
-            variants.push((format!("F2 + F4 + target {t} ms"), true, Some(t * MS), true));
-        }
         let mut rng = Rng(0x5eed);
         let noise: Vec<u8> = (0..CHUNK).map(|_| rng.next_u64() as u8).collect();
-        for (name, apart, target, base) in variants {
+        for (name, apart, paced) in variants {
             let mut net: Net<Local, Remote> = Net::new(rate, rtt, 1000 * SEGMENT, 2 << 20);
             let mut demand = vec![];
             let mut bulk = vec![];
@@ -787,18 +946,15 @@ mod tests {
                     b.upload = true;
                     b.payload = noise.clone();
                     bulk.push(net.add(fixed(), local(false), b, start).unwrap());
+                    if paced {
+                        let base = (s > 0).then_some(rtt);
+                        net.pace(demand[s as usize], bulk[s as usize], base);
+                    }
                 } else {
                     r.upload = true;
                     let i = net.add(fixed(), local(false), r, start).unwrap();
                     demand.push(i);
                     bulk.push(i);
-                }
-            }
-            for l in &mut net.lanes {
-                let p = l.remote.out.pacer_mut();
-                p.set_target(target);
-                if base {
-                    p.set_base_rtt(Some(rtt));
                 }
             }
             net.run_until(warm).unwrap();
@@ -827,6 +983,304 @@ mod tests {
             }
             line += &format!(" | total {:.2} MB/s", total / 1e6);
             println!("{line}");
+        }
+    }
+
+    /// What a session of the 1.4 load shares between its two lanes: the reader's state on the
+    /// remote side, and replies the local side sends on the bulk lane.
+    #[derive(Default)]
+    struct Reading {
+        /// The session reads a large file with read-ahead, small files one after another.
+        large: bool,
+        small: bool,
+        /// Large replies are bulk: cut, and sent by the lane that has `bulk` (F5).
+        apart: bool,
+        /// The session has a bulk lane for them (F2).
+        lanes: bool,
+        /// Bytes of a small read.
+        size: u64,
+        req: u64,
+        small_req: Option<(u64, Duration)>,
+        small_got: u64,
+        next_small: Duration,
+        waits: Vec<Duration>,
+        /// Bytes of the large file received; chunks asked for; the read-ahead window.
+        got: u64,
+        asked: u64,
+        window: u64,
+        replies: Vec<Job>,
+    }
+
+    type Shared = std::rc::Rc<std::cell::RefCell<Reading>>;
+
+    /// One lane's end of a session of the 1.4 load.
+    struct End {
+        s: Shared,
+        bulk: bool,
+        content: Vec<u8>,
+    }
+
+    const FILE_CHUNK: u64 = 256 << 10;
+    /// Replies above this are bulk (F5).
+    const LIMIT: u64 = 64 << 10;
+
+    impl App for End {
+        fn frame(&mut self, now: Duration, ty: u8, body: &[u8], out: &mut Outbound) -> Result<()> {
+            let mut s = self.s.borrow_mut();
+            if ty == RemoteMsg::Read(read(0, 0, 0)).ty() {
+                let RemoteMsg::Read(r) = RemoteMsg::decode(ty, body)? else {
+                    unreachable!()
+                };
+                let mut at = r.offset;
+                while at < r.offset + r.length {
+                    let n = (r.offset + r.length - at).min(FILE_CHUNK) as usize;
+                    let d = |bytes| acola_proto::Data {
+                        req: Some(r.req),
+                        node: r.node,
+                        version: 1,
+                        offset: at,
+                        eof: false,
+                        raw: true,
+                        bytes,
+                    };
+                    if n as u64 > LIMIT && s.apart {
+                        s.replies.push(
+                            Job::data(DataOut {
+                                req: Some(r.req),
+                                node: r.node,
+                                version: 1,
+                                offset: at,
+                                eof: false,
+                                raw: true,
+                                bytes: self.content[..n].to_vec(),
+                            })
+                            .with_class(Class::C4),
+                        );
+                    } else {
+                        out.send(Job::ordered(&LocalMsg::Data(d(&self.content[..n])), r.req));
+                    }
+                    at += n as u64;
+                }
+                return Ok(());
+            }
+            let LocalMsg::Data(d) = LocalMsg::decode(ty, body)? else {
+                panic!("frame {ty}");
+            };
+            match s.small_req {
+                Some((req, at)) if d.req == Some(req) => {
+                    s.small_got += d.bytes.len() as u64;
+                    if s.small_got == s.size {
+                        s.waits.push(now - at);
+                        s.small_req = None;
+                        s.small_got = 0;
+                        s.next_small = now + 5 * MS;
+                    }
+                }
+                None if !s.large => {}
+                _ => {
+                    let before = s.got / FILE_CHUNK;
+                    s.got += d.bytes.len() as u64;
+                    for _ in before..s.got / FILE_CHUNK {
+                        s.window = (s.window * 2).min(32);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn tick(&mut self, now: Duration, out: &mut Outbound) {
+            let mut s = self.s.borrow_mut();
+            if !self.content.is_empty() {
+                if self.bulk || !s.lanes {
+                    s.replies.drain(..).for_each(|j| out.send(j));
+                }
+                return;
+            }
+            if self.bulk {
+                return;
+            }
+            if s.small && s.small_req.is_none() && now >= s.next_small {
+                s.req += 1;
+                s.small_req = Some((s.req, now));
+                out.send(Job::message(&RemoteMsg::Read(read(s.req, 0, s.size))));
+            }
+            let want = s.got / FILE_CHUNK + 1 + s.window;
+            if s.large && want > s.asked {
+                s.req += 1;
+                let (at, n) = (s.asked * FILE_CHUNK, (want - s.asked) * FILE_CHUNK);
+                out.send(Job::message(&RemoteMsg::Read(read(s.req, at, n))));
+                s.asked = want;
+            }
+        }
+    }
+
+    fn read(req: u64, offset: u64, length: u64) -> acola_proto::Read {
+        acola_proto::Read {
+            req,
+            node: NodeRef(1 + req % 2),
+            version: 1,
+            offset,
+            length,
+            whole: false,
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Variant {
+        /// One master for all sessions, one lane each, large replies as C2.
+        Now,
+        /// F5 alone: large replies cut and paced, on today's shared master and one lane.
+        Paced,
+        /// F1, F2 and F5: own connections, large replies cut and on a bulk lane, today's pacer.
+        Lanes,
+        /// And today's pacer with a slow path's frame time and window floor.
+        Tuned,
+        /// And the empty path's RTT, never forgotten.
+        Base,
+        /// `Lanes` with delay-based pacing and its base RTT.
+        Full,
+    }
+
+    /// separate-flows task 1.4: small serial reads beside large reads with read-ahead. Run with
+    /// `cargo test --release -p acola-link -- --ignored --nocapture large_reads`.
+    #[test]
+    #[ignore]
+    fn large_reads_variants() {
+        let mut rng = Rng(0x5eed);
+        let noise: Vec<u8> = (0..FILE_CHUNK).map(|_| rng.next_u64() as u8).collect();
+        let sec = Duration::from_secs;
+        // Name, sessions as (large, small), a competing flow, the path's RTT rising by half.
+        type Load = (&'static str, &'static [(bool, bool)], &'static str);
+        const LARGE: (bool, bool) = (true, false);
+        const SMALL: (bool, bool) = (false, true);
+        let loads: [Load; 12] = [
+            ("small alone", &[SMALL], ""),
+            ("large alone", &[LARGE], ""),
+            ("large + small", &[LARGE, SMALL], ""),
+            ("2 large + small", &[LARGE, LARGE, SMALL], ""),
+            ("4 large + small", &[LARGE, LARGE, LARGE, LARGE, SMALL], ""),
+            ("64 KiB reads + small", &[SMALL, SMALL], "64"),
+            ("256 KiB reads + small", &[SMALL, SMALL], "256"),
+            ("256 KiB reads", &[SMALL], "256"),
+            ("one session both", &[(true, true)], ""),
+            ("large + small, TCP", &[LARGE, SMALL], "tcp"),
+            ("large + small, RTT x1.5", &[LARGE, SMALL], "longer"),
+            ("large + small, rate varies", &[LARGE, SMALL], "varies"),
+        ];
+        // The bottleneck's queue and the send buffers give the waits measured in task 1.1.
+        let paths = [
+            (0.37e6, 135 * MS, 64 << 10, 64 << 10),
+            (6e6, 121 * MS, 256 << 10, 512 << 10),
+        ];
+        for (rate, rtt, limit, buffer) in paths {
+            println!("path {:.2} MB/s, {} ms", rate / 1e6, rtt.as_millis());
+            for (name, sessions, event) in loads {
+                for v in [
+                    Variant::Now,
+                    Variant::Paced,
+                    Variant::Lanes,
+                    Variant::Tuned,
+                    Variant::Base,
+                    Variant::Full,
+                ] {
+                    let mut net: Net<End, End> = Net::new(rate, rtt, limit, buffer);
+                    if event == "tcp" {
+                        net.add_cross();
+                    }
+                    let mut all = vec![];
+                    for (k, &(large, small)) in sessions.iter().enumerate() {
+                        let start = sec(2) * k as u32;
+                        let s: Shared = Default::default();
+                        *s.borrow_mut() = Reading {
+                            large,
+                            small,
+                            apart: v != Variant::Now,
+                            lanes: !matches!(v, Variant::Now | Variant::Paced),
+                            // The first session's reads, in KiB.
+                            size: match event.parse::<u64>() {
+                                Ok(kib) if k == 0 => kib << 10,
+                                _ => 4 << 10,
+                            },
+                            window: 1,
+                            ..Default::default()
+                        };
+                        let end = |bulk, content: &[u8]| End {
+                            s: s.clone(),
+                            bulk,
+                            content: content.to_vec(),
+                        };
+                        let (l, r) = (end(false, &noise), end(false, &[]));
+                        let shared = matches!(v, Variant::Now | Variant::Paced);
+                        if shared && k > 0 {
+                            net.add_shared(fixed(), l, r, start, 0).unwrap();
+                        } else {
+                            let zero = net.add(fixed(), l, r, start).unwrap();
+                            if !shared {
+                                let (l, r) = (end(true, &noise), end(true, &[]));
+                                let bulk = net.add(fixed(), l, r, start).unwrap();
+                                if v == Variant::Full {
+                                    net.pace(zero, bulk, (k > 0).then_some(rtt));
+                                }
+                            }
+                        }
+                        all.push(s);
+                    }
+                    for l in &mut net.lanes {
+                        for o in [&mut l.local.out, &mut l.remote.out] {
+                            if matches!(v, Variant::Tuned | Variant::Base) {
+                                o.pacer_mut().set_slow_path();
+                            }
+                            if v == Variant::Base {
+                                o.pacer_mut().set_base_rtt(rtt);
+                            }
+                        }
+                    }
+                    let (from, to) = (sec(15), sec(75));
+                    net.run_until(from).unwrap();
+                    let before: Vec<_> = all
+                        .iter()
+                        .map(|s| (s.borrow().got, s.borrow().waits.len()))
+                        .collect();
+                    if event == "longer" {
+                        net.set_rtt(rtt * 3 / 2);
+                    }
+                    while event == "varies" && net.now < to {
+                        let fast = net.now.as_millis() / 500 % 2 == 0;
+                        net.up.rate = rate * if fast { 1.5 } else { 0.5 };
+                        net.run_until(net.now + 500 * MS).unwrap();
+                    }
+                    net.run_until(to).unwrap();
+                    let mut line = format!("{name:24} {:6}", format!("{v:?}"));
+                    for (s, (got, n)) in all.iter().zip(before) {
+                        let s = s.borrow();
+                        if s.large {
+                            let r = (s.got - got) as f64 / (to - from).as_secs_f64() / 1e6;
+                            line += &format!(" | large {r:.3} MB/s");
+                        }
+                        if s.small {
+                            let mut w = s.waits[n..].to_vec();
+                            w.sort();
+                            if w.is_empty() {
+                                line += " | no small read ended";
+                                continue;
+                            }
+                            let p = |q: f64| w[((w.len() - 1) as f64 * q) as usize].as_millis();
+                            line += &format!(
+                                " | small p50 {} p95 {} max {} ms, {} reads",
+                                p(0.5),
+                                p(0.95),
+                                p(1.0),
+                                w.len()
+                            );
+                        }
+                    }
+                    for p in &net.paced {
+                        let ms = p.up.base().unwrap_or_default().as_millis();
+                        line += &format!(" | base {ms} ms, {} probes", p.up.probes);
+                    }
+                    println!("{line}");
+                }
+            }
         }
     }
 }

@@ -135,14 +135,14 @@ pub struct Pacer {
     cycle_start: Duration,
     /// The last RTT sample: when it came, and the RTT.
     last_rtt: Option<(Duration, Duration)>,
-    /// The empty path's RTT other sessions to the host measured (F4), if known.
+    /// The empty path's RTT from [`Delay`], in place of the 10 s minimum (separate-flows F4).
     base_rtt: Option<Duration>,
-    /// Queueing delay above the base RTT that bulk data may cause (F3), if limited.
-    target: Option<Duration>,
-    /// The bulk window F3 allows: unlimited until the queue first exceeds the target.
-    delay_window: f64,
-    /// No second cut of `delay_window` before this time: one per round trip.
-    cut_until: Duration,
+    /// The bulk window [`Delay`] allows (F3).
+    limit_window: Option<f64>,
+    /// [`Delay`] probes the empty path: no bulk frame may go.
+    hold: bool,
+    /// Slow-path constants (separate-flows F3): a frame's real time, and a lower window floor.
+    slow_path: bool,
 }
 
 impl Default for Pacer {
@@ -172,28 +172,44 @@ impl Pacer {
             cycle_start: Duration::ZERO,
             last_rtt: None,
             base_rtt: None,
-            target: None,
-            delay_window: f64::INFINITY,
-            cut_until: Duration::ZERO,
+            limit_window: None,
+            hold: false,
+            slow_path: false,
         }
     }
 
-    /// The empty path's RTT measured by other sessions to the same host (F4).
-    pub fn set_base_rtt(&mut self, rtt: Option<Duration>) {
-        self.base_rtt = rtt;
+    /// Uses the constants for slow paths (separate-flows F3).
+    pub fn set_slow_path(&mut self) {
+        self.slow_path = true;
     }
 
-    /// Limits the queueing delay bulk data causes above the base RTT (F3).
-    pub fn set_target(&mut self, target: Option<Duration>) {
-        self.target = target;
+    /// The base RTT without a [`Delay`] (F4).
+    pub fn set_base_rtt(&mut self, rtt: Duration) {
+        self.base_rtt = Some(rtt);
     }
 
-    /// The minimum RTT seen in the last 10 s, or the shared base RTT if lower (F4).
+    /// A bulk frame's time: the smallest frame takes longer than D5's 4 ms on a slow path.
+    fn frame_time(&self, rtt: Duration) -> Duration {
+        match self.rate() {
+            Some(rate) if self.slow_path => {
+                cut_time(rtt).max(Duration::from_secs_f64(self.cut() as f64 / rate))
+            }
+            _ => cut_time(rtt),
+        }
+    }
+
+    /// What the session's [`Delay`] allows this lane.
+    pub fn set_delay(&mut self, d: &Delay, bulk: bool) {
+        self.base_rtt = d.base;
+        if bulk {
+            self.limit_window = Some(d.window);
+            self.hold = d.probe.is_some();
+        }
+    }
+
+    /// The minimum RTT seen in the last 10 s, or the base RTT when there is one (F4).
     pub fn rtt(&self) -> Option<Duration> {
-        match (self.min_rtt.peek(), self.base_rtt) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        self.base_rtt.or(self.min_rtt.peek())
     }
 
     /// The delivery rate in bytes per second: the maximum over the last 10 round trips.
@@ -204,6 +220,16 @@ impl Pacer {
     /// When the last RTT sample came.
     pub fn last_sample(&self) -> Option<Duration> {
         self.last_rtt.map(|(at, _)| at)
+    }
+
+    /// The last RTT sample: when it came, and the RTT.
+    pub fn last_rtt(&self) -> Option<(Duration, Duration)> {
+        self.last_rtt
+    }
+
+    /// Bytes acknowledged.
+    pub fn acked(&self) -> u64 {
+        self.acked
     }
 
     /// Bytes sent and not acknowledged, ACK frames aside.
@@ -219,30 +245,16 @@ impl Pacer {
         Some(self.rate()? * self.rtt()?.as_secs_f64())
     }
 
-    /// The bulk window: 2 × BDP, at most what the delay target allows (F3), at least 64 KiB.
+    /// The bulk window: 2 × BDP, at least 64 KiB; under a [`Delay`], at most what it allows and
+    /// at least two smallest frames (F3).
     pub fn window(&self) -> u64 {
         let w = self.bdp().map_or(MIN_WINDOW as f64, |b| CWND_GAIN * b);
-        (w.min(self.delay_window) as u64).max(MIN_WINDOW)
-    }
-
-    /// F3: a queue above the target cuts the delay window once per round trip, by up to half;
-    /// below it the window grows by up to one bulk frame per round trip.
-    fn on_delay(&mut self, now: Duration, sample: Duration, acked: u64) {
-        let (Some(target), Some(base)) = (self.target, self.rtt()) else {
-            return;
-        };
-        let queue = sample.saturating_sub(base).as_secs_f64();
-        let t = target.as_secs_f64();
-        if queue > t {
-            if now >= self.cut_until {
-                let over = ((queue - t) / t).min(1.0);
-                let from = self.delay_window.min(self.in_flight() as f64);
-                self.delay_window = (from * (1.0 - 0.5 * over)).max(MIN_WINDOW as f64);
-                self.cut_until = now + sample;
-            }
-        } else if self.delay_window.is_finite() {
-            let grow = (t - queue) / t * acked as f64 * self.cut() as f64 / self.delay_window;
-            self.delay_window += grow;
+        if self.slow_path && self.limit_window.is_none() {
+            return (w as u64).max(FLOOR);
+        }
+        match self.limit_window {
+            Some(limit) if limit.is_finite() => (limit as u64).max(FLOOR),
+            _ => (w as u64).max(MIN_WINDOW),
         }
     }
 
@@ -255,7 +267,12 @@ impl Pacer {
                 let cycle = rtt * CYCLE;
                 let phase =
                     (now.saturating_sub(self.cycle_start)).as_nanos() % cycle.as_nanos().max(1);
-                let probe = (CUT_TIME * PROBE_FRAMES).min(rtt).as_nanos();
+                let frame = if self.slow_path {
+                    self.frame_time(rtt)
+                } else {
+                    CUT_TIME
+                };
+                let probe = (frame * PROBE_FRAMES).min(rtt).as_nanos();
                 if phase < probe {
                     PROBE_GAIN
                 } else if phase < 2 * probe {
@@ -277,11 +294,17 @@ impl Pacer {
             return false;
         };
         let spacing = Duration::from_secs_f64(ACK_BYTES as f64 / rate).min(ACK_DELAY);
-        last > min + cut_time(min) + spacing
+        last > min + self.frame_time(min) + spacing
     }
 
     /// Bytes per second bulk frames are paced at; none before the first rate sample.
     pub fn pacing_rate(&self, now: Duration) -> Option<f64> {
+        // Under a delay limit the window decides the rate: the estimate only follows what the
+        // window let through, and a short probe phase never raises it on a slow path.
+        if let (Some(w), Some(base)) = (self.limit_window.filter(|w| w.is_finite()), self.base_rtt)
+        {
+            return Some(PROBE_GAIN * w / base.as_secs_f64());
+        }
         Some(self.rate()? * self.gain(now))
     }
 
@@ -298,7 +321,7 @@ impl Pacer {
 
     /// Whether a bulk frame may go now: within the window and the pacing rate.
     pub fn bulk_allowed(&self, now: Duration) -> bool {
-        self.in_flight() < self.window() && now + SLACK >= self.next_send
+        !self.hold && self.in_flight() < self.window() && now + SLACK >= self.next_send
     }
 
     /// Whether a control or demand frame may go now: the window plus 64 KiB.
@@ -309,7 +332,8 @@ impl Pacer {
     /// When the pacing rate lets the next bulk frame go; none when the window, not the rate,
     /// holds it (an ACK will).
     pub fn bulk_wake(&self) -> Option<Duration> {
-        (self.in_flight() < self.window()).then(|| self.next_send.saturating_sub(SLACK))
+        (!self.hold && self.in_flight() < self.window())
+            .then(|| self.next_send.saturating_sub(SLACK))
     }
 
     /// Why the sender last stopped. Unless it was the path, samples taken now do not lower the
@@ -397,7 +421,6 @@ impl Pacer {
         if received <= self.acked {
             return;
         }
-        let newly = received - self.acked;
         self.acked = received;
         while let Some(front) = self.acks.front_mut() {
             if front.0 <= received {
@@ -422,7 +445,6 @@ impl Pacer {
         };
         let sample = now.saturating_sub(r.at);
         self.on_rtt(now, sample);
-        self.on_delay(now, sample, newly);
         let span = now.saturating_sub(r.delivered_at).as_secs_f64();
         if span > 0.0 {
             let rate = (received - r.delivered) as f64 / span;
@@ -465,6 +487,122 @@ impl Pacer {
             if self.full_rounds >= STARTUP_ROUNDS {
                 self.mode = Mode::Drain;
                 self.cycle_start = now;
+            }
+        }
+    }
+}
+
+/// The least a [`Delay`] leaves bulk data in flight: two smallest frames (separate-flows F3).
+pub const FLOOR: u64 = 2 * MIN_CUT as u64;
+/// Queueing delay bulk data may cause.
+const TARGET: Duration = Duration::from_millis(25);
+/// Above the target this long at the floor, the path itself may be longer: probe it (F4).
+const PROBE_AFTER: Duration = Duration::from_secs(10);
+
+/// Delay-based control of one session direction's bulk data (separate-flows F3, F4), fed with
+/// the RTT samples of lane 0 and of the bulk lane. A prototype the simulator drives.
+#[derive(Debug)]
+pub struct Delay {
+    base: Option<Duration>,
+    window: f64,
+    /// The last RTT of lane 0 and of the bulk lane, without the bulk frame's own time.
+    last: [Option<Duration>; 2],
+    /// No second cut before this time: one per round trip.
+    cut_until: Duration,
+    /// Above the target at the floor since.
+    over_since: Option<Duration>,
+    probe: Option<Probe>,
+    pub probes: u32,
+}
+
+/// A pause of bulk data: from when lane 0's samples were sent after its last byte arrived.
+#[derive(Debug, Default)]
+struct Probe {
+    drained: Option<Duration>,
+}
+
+impl Delay {
+    /// `base`: the empty path's RTT other sessions to the host measured, if known.
+    pub fn new(base: Option<Duration>) -> Delay {
+        Delay {
+            base,
+            window: f64::INFINITY,
+            last: [None; 2],
+            cut_until: Duration::ZERO,
+            over_since: None,
+            probe: None,
+            probes: 0,
+        }
+    }
+
+    pub fn base(&self) -> Option<Duration> {
+        self.base
+    }
+
+    /// An RTT sample of lane 0 (`lane` 0) or the bulk lane (1), whose pacer is `bulk`; `acked`
+    /// bulk bytes were acknowledged with it.
+    pub fn on_sample(
+        &mut self,
+        now: Duration,
+        lane: usize,
+        rtt: Duration,
+        acked: u64,
+        bulk: &Pacer,
+    ) {
+        let base = self.base.map_or(rtt, |b| b.min(rtt));
+        self.base = Some(base);
+        let frame = bulk.rate().map_or(Duration::ZERO, |r| {
+            Duration::from_secs_f64(bulk.cut() as f64 / r)
+        });
+        let in_flight = bulk.in_flight();
+        if let Some(p) = &mut self.probe {
+            if lane == 0 {
+                match p.drained {
+                    // This sample may have been sent before the last bulk byte left the queue.
+                    None if in_flight == 0 => p.drained = Some(now + rtt),
+                    Some(t) if now >= t => {
+                        self.base = Some(rtt);
+                        self.probe = None;
+                        self.over_since = None;
+                        self.last = [None; 2];
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        self.last[lane] = Some(if lane == 0 {
+            rtt
+        } else {
+            rtt.saturating_sub(frame)
+        });
+        let queue = self
+            .last
+            .iter()
+            .flatten()
+            .max()
+            .unwrap()
+            .saturating_sub(base)
+            .as_secs_f64();
+        let t = TARGET.max(frame).as_secs_f64();
+        if queue > t {
+            if now >= self.cut_until {
+                let over = ((queue - t) / t).min(1.0);
+                self.window =
+                    (self.window.min(in_flight as f64) * (1.0 - 0.5 * over)).max(FLOOR as f64);
+                self.cut_until = now + rtt;
+            }
+            if self.window <= 2.0 * FLOOR as f64 {
+                let since = *self.over_since.get_or_insert(now);
+                if now - since >= PROBE_AFTER {
+                    self.probe = Some(Probe::default());
+                    self.probes += 1;
+                }
+            }
+        } else {
+            self.over_since = None;
+            if self.window.is_finite() {
+                self.window += (t - queue) / t * acked as f64 * bulk.cut() as f64 / self.window;
             }
         }
     }

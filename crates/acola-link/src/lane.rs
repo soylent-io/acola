@@ -131,6 +131,7 @@ pub struct Outbound {
     ping_seq: u64,
     pings: VecDeque<(u64, Duration)>,
     last_ping: Option<Duration>,
+    ping_every: Duration,
     /// Ends of compressed frames, to tell which codec an ACK's decompression rate is for.
     compressed: VecDeque<(u64, Codec)>,
     stats: Stats,
@@ -153,6 +154,7 @@ impl Outbound {
             ping_seq: 0,
             pings: VecDeque::new(),
             last_ping: None,
+            ping_every: PING_EVERY,
             compressed: VecDeque::new(),
             stats: Stats::default(),
             cfg,
@@ -176,6 +178,11 @@ impl Outbound {
 
     pub fn pacer_mut(&mut self) -> &mut Pacer {
         &mut self.pacer
+    }
+
+    /// Pings after `every` without an RTT sample (separate-flows F3).
+    pub fn set_ping_every(&mut self, every: Duration) {
+        self.ping_every = every;
     }
 
     pub fn stats(&self) -> &Stats {
@@ -270,7 +277,7 @@ impl Outbound {
     fn ping_due(&self) -> Duration {
         match (self.last_ping, self.pacer.last_sample()) {
             (None, _) => Duration::ZERO,
-            (Some(p), s) => p.max(s.unwrap_or(Duration::ZERO)) + PING_EVERY,
+            (Some(p), s) => p.max(s.unwrap_or(Duration::ZERO)) + self.ping_every,
         }
     }
 
