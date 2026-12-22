@@ -12,7 +12,6 @@ use acola_proto::fuzz::Rng;
 use crate::Result;
 use crate::codec::Encoder;
 use crate::lane::{Config, Event, Inbound, Outbound};
-use crate::pace::Delay;
 
 /// TCP segment size of the simulated path.
 const SEGMENT: usize = 1448;
@@ -374,52 +373,6 @@ pub struct NetLane<L, R> {
     conn: usize,
 }
 
-/// A session's lane 0 and bulk lane, with delay control of its bulk data per direction.
-struct Paced {
-    lanes: [usize; 2],
-    up: Delay,
-    down: Delay,
-    /// Per direction and lane: the last RTT sample's time; per direction: bulk bytes acknowledged.
-    seen: [[Option<Duration>; 2]; 2],
-    acked: [u64; 2],
-}
-
-fn control(
-    now: Duration,
-    d: &mut Delay,
-    zero: &mut Outbound,
-    bulk: &mut Outbound,
-    seen: &mut [Option<Duration>; 2],
-    acked: &mut u64,
-) {
-    for lane in 0..2 {
-        let p = if lane == 0 {
-            zero.pacer()
-        } else {
-            bulk.pacer()
-        };
-        let Some((at, rtt)) = p.last_rtt() else {
-            continue;
-        };
-        if seen[lane] == Some(at) {
-            continue;
-        }
-        seen[lane] = Some(at);
-        let new = if lane == 1 {
-            bulk.pacer().acked() - *acked
-        } else {
-            0
-        };
-        *acked += new;
-        d.on_sample(now, lane, rtt, new, bulk.pacer());
-    }
-    zero.pacer_mut().set_delay(d, false);
-    bulk.pacer_mut().set_delay(d, true);
-    if let Some(b) = d.base() {
-        zero.set_ping_every(b);
-    }
-}
-
 /// Several lanes, each a connection of its own with its own send buffers unless added with
 /// [`Net::add_shared`], sharing one bottleneck per direction (separate-flows tasks 1.2, 1.4).
 pub struct Net<L, R> {
@@ -432,7 +385,6 @@ pub struct Net<L, R> {
     up: Bottleneck,
     down: Bottleneck,
     next: (usize, usize),
-    paced: Vec<Paced>,
     buf: Vec<u8>,
 }
 
@@ -461,7 +413,6 @@ impl<L: App, R: App> Net<L, R> {
             up: b(),
             down: b(),
             next: (0, 0),
-            paced: Vec::new(),
             buf: Vec::new(),
         }
     }
@@ -480,18 +431,6 @@ impl<L: App, R: App> Net<L, R> {
     pub fn set_rtt(&mut self, rtt: Duration) {
         self.up.delay = rtt / 2;
         self.down.delay = rtt / 2;
-    }
-
-    /// Controls the bulk data of the session with these lanes by delay (F3, F4), with `base` the
-    /// empty path's RTT if other sessions measured it.
-    pub fn pace(&mut self, zero: usize, bulk: usize, base: Option<Duration>) {
-        self.paced.push(Paced {
-            lanes: [zero, bulk],
-            up: Delay::new(base),
-            down: Delay::new(base),
-            seen: [[None; 2]; 2],
-            acked: [0; 2],
-        });
     }
 
     pub fn add(
@@ -579,18 +518,6 @@ impl<L: App, R: App> Net<L, R> {
             while self.down.flight.front().is_some_and(|f| f.0 <= now) {
                 let (_, i, seg) = self.down.flight.pop_front().unwrap();
                 self.lanes[i].local.deliver(now, &seg)?;
-            }
-            for p in &mut self.paced {
-                let [z, b] = self
-                    .lanes
-                    .get_disjoint_mut(p.lanes)
-                    .expect("two lanes of one session");
-                let [up, down] = &mut p.seen;
-                let [up_acked, down_acked] = &mut p.acked;
-                let (zl, bl) = (&mut z.local.out, &mut b.local.out);
-                control(now, &mut p.up, zl, bl, up, up_acked);
-                let (zr, br) = (&mut z.remote.out, &mut b.remote.out);
-                control(now, &mut p.down, zr, br, down, down_acked);
             }
             self.now += self.step;
         }
@@ -925,14 +852,13 @@ mod tests {
         let warm = Duration::from_secs(15);
         let end = Duration::from_secs(45);
         // (name, separate control lane, delay target, shared base RTT)
-        let variants: Vec<(&str, bool, bool)> = vec![
-            ("one lane per session (now)", false, false),
-            ("control apart (F2)", true, false),
-            ("F2 + F3 + F4", true, true),
+        let variants: Vec<(&str, bool)> = vec![
+            ("one lane per session (now)", false),
+            ("control apart (F2)", true),
         ];
         let mut rng = Rng(0x5eed);
         let noise: Vec<u8> = (0..CHUNK).map(|_| rng.next_u64() as u8).collect();
-        for (name, apart, paced) in variants {
+        for (name, apart) in variants {
             let mut net: Net<Local, Remote> = Net::new(rate, rtt, 1000 * SEGMENT, 2 << 20);
             let mut demand = vec![];
             let mut bulk = vec![];
@@ -946,10 +872,6 @@ mod tests {
                     b.upload = true;
                     b.payload = noise.clone();
                     bulk.push(net.add(fixed(), local(false), b, start).unwrap());
-                    if paced {
-                        let base = (s > 0).then_some(rtt);
-                        net.pace(demand[s as usize], bulk[s as usize], base);
-                    }
                 } else {
                     r.upload = true;
                     let i = net.add(fixed(), local(false), r, start).unwrap();
@@ -1133,12 +1055,6 @@ mod tests {
         Paced,
         /// F1, F2 and F5: own connections, large replies cut and on a bulk lane, today's pacer.
         Lanes,
-        /// And today's pacer with a slow path's frame time and window floor.
-        Tuned,
-        /// And the empty path's RTT, never forgotten.
-        Base,
-        /// `Lanes` with delay-based pacing and its base RTT.
-        Full,
     }
 
     /// separate-flows task 1.4: small serial reads beside large reads with read-ahead. Run with
@@ -1175,14 +1091,7 @@ mod tests {
         for (rate, rtt, limit, buffer) in paths {
             println!("path {:.2} MB/s, {} ms", rate / 1e6, rtt.as_millis());
             for (name, sessions, event) in loads {
-                for v in [
-                    Variant::Now,
-                    Variant::Paced,
-                    Variant::Lanes,
-                    Variant::Tuned,
-                    Variant::Base,
-                    Variant::Full,
-                ] {
+                for v in [Variant::Now, Variant::Paced, Variant::Lanes] {
                     let mut net: Net<End, End> = Net::new(rate, rtt, limit, buffer);
                     if event == "tcp" {
                         net.add_cross();
@@ -1214,26 +1123,13 @@ mod tests {
                         if shared && k > 0 {
                             net.add_shared(fixed(), l, r, start, 0).unwrap();
                         } else {
-                            let zero = net.add(fixed(), l, r, start).unwrap();
+                            net.add(fixed(), l, r, start).unwrap();
                             if !shared {
                                 let (l, r) = (end(true, &noise), end(true, &[]));
-                                let bulk = net.add(fixed(), l, r, start).unwrap();
-                                if v == Variant::Full {
-                                    net.pace(zero, bulk, (k > 0).then_some(rtt));
-                                }
+                                net.add(fixed(), l, r, start).unwrap();
                             }
                         }
                         all.push(s);
-                    }
-                    for l in &mut net.lanes {
-                        for o in [&mut l.local.out, &mut l.remote.out] {
-                            if matches!(v, Variant::Tuned | Variant::Base) {
-                                o.pacer_mut().set_slow_path();
-                            }
-                            if v == Variant::Base {
-                                o.pacer_mut().set_base_rtt(rtt);
-                            }
-                        }
                     }
                     let (from, to) = (sec(15), sec(75));
                     net.run_until(from).unwrap();
@@ -1245,7 +1141,7 @@ mod tests {
                         net.set_rtt(rtt * 3 / 2);
                     }
                     while event == "varies" && net.now < to {
-                        let fast = net.now.as_millis() / 500 % 2 == 0;
+                        let fast = (net.now.as_millis() / 500).is_multiple_of(2);
                         net.up.rate = rate * if fast { 1.5 } else { 0.5 };
                         net.run_until(net.now + 500 * MS).unwrap();
                     }
@@ -1273,10 +1169,6 @@ mod tests {
                                 w.len()
                             );
                         }
-                    }
-                    for p in &net.paced {
-                        let ms = p.up.base().unwrap_or_default().as_millis();
-                        line += &format!(" | base {ms} ms, {} probes", p.up.probes);
                     }
                     println!("{line}");
                 }

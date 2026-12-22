@@ -41,51 +41,36 @@
   for its lane, or goes on lane 0, paced the same, while the bulk lane is not up yet (a short
   build) or the other side takes no lanes.
 - A small read then waits only behind control frames and other small replies in its own
-  connection's buffers. The two flows still meet at the path's bottleneck; F3 keeps that queue
-  short.
+  connection's buffers. The two flows still meet at the path's bottleneck; pacing (F3) keeps that
+  queue short.
 
-## F3. Delay-based bulk pacing
+## F3. Bulk pacing stays as it is
 
-- Bulk data, large read replies included, slows when the queueing delay exceeds a target and grows
-  slowly below it, as LEDBAT (RFC 6817). Target: 25 ms or one bulk frame's time at the path's
-  rate, whichever is larger (task 1.2).
-- The queueing delay is the larger of lane 0's RTT and the bulk lane's own, each over the base RTT
-  (F4). Lane 0's shows the queue at the shared bottleneck, whoever built it; the bulk lane's own
-  also shows bytes in its own ssh and TCP buffers, where task 1.1 found up to 2 MB. While bulk data
-  is in flight lane 0 sends a PING per base RTT if it has no other sample (now one per 2 s).
-- The bulk window's floor falls from 64 KiB to two smallest bulk frames, 16 KiB. At the 0.37 MB/s
-  of task 1.1's slow link 64 KiB is 177 ms of queue, more than the path's whole bandwidth-delay
-  product (50 KB), so the target could never be met; 16 KiB is 44 ms.
-- Sessions converge to shares without a table between them, as LEDBAT flows do; F4 removes their
-  late-comer error.
-- Bulk data yields to loss-based TCP flows on the same link. That now includes large reads a build
-  waits for: with a competing download they fall towards the floor, 16 KiB per round trip.
-  [?] Whether that needs a higher floor for large reads (task 1.4).
+- Bulk lanes use native-protocol D8's pacer unchanged. In the simulator (task 1.4) it meets the bound
+  for small reads once large replies go through it (F5).
+- Rejected: LEDBAT-like pacing to a 25 ms delay target. With it a large read got 27% of a 0.37 MB/s
+  path after the path's round trip grew by half (79% without), 3% of a 6 MB/s one (80%), and under
+  half the rate where the rate varies (96–99%); beside a TCP flow at 0.37 MB/s, 20% against 65%. It shortened small
+  reads' waits only with 4 large reads or a varying rate.
+- [?] The simulator has no ACK compression, and D8 records a real path where the pacer's estimate
+  overshoots and a queue of one bandwidth-delay product stands. 3.1 measures a real link; if small
+  reads miss its bound there, this decision is taken again.
 
-## F4. A base RTT that a queue cannot raise
+## F4. The minimum RTT stays that of the last 10 s
 
-- Now the minimum RTT is that of the last 10 s, so a queue that stands longer becomes the minimum
-  and every limit derived from it (the window of bulk and of demand) grows with the queue. F3 on
-  such a base would accept any queue after 10 s.
-- The base RTT falls with any lower sample. It rises only by a probe: when the delay has stayed
-  above the target for 10 s although bulk data was cut to its floor, the session sends no bulk data
-  for two round trips and takes the lowest RTT of the second as its new base. What is left then is
-  not the session's own queue: a longer path, or traffic it cannot slow.
-- Each side keeps, per build host, the lowest RTT any session measured in the last 10 minutes, in
-  a small file under its state directory (`~/.config/acola` on the client, `~/.acola` on the
-  host). A session that starts while the link is queued uses it rather than its own first samples,
-  which include the queue. A base raised by a probe stays the session's own and is not written to
-  the file; the old one expires there after 10 minutes.
-- Demand's limit (window + 64 KiB) uses the same base, so it no longer grows with a queue either.
-- Rejected: only a longer window than 10 s. It delays the same growth.
+- Rejected: a base RTT shared between sessions and never raised by a queue. Its reason was the
+  4.3 s minimum of task 1.1, but there the queue came from replies that were not paced. With F5 the
+  queue does not stand: a known base shortens small reads' p95 by at most 33 ms (4 large reads at
+  6 MB/s, 166 to 133 ms) and lengthens it with 2 large reads at 0.37 MB/s (183 to 294 ms). After
+  the path's round trip grows by half, it leaves a large read 27% of the 6 MB/s path.
 
 ## F5. Large read replies are bulk
 
 - [v] Now every reply to a READ is C2: it skips the pacing rate, and a client sends it as whole
   DATA messages of up to 256 KiB, never cut (native-protocol D7). One is 0.7 s at 0.37 MB/s.
 - A reply to a READ of more than 64 KiB goes in a class of its own between C2 and C3: before pushes,
-  after small reads, bulk for F2's lane and F3's pacing, and cut into bulk frames (8–256 KiB by the
-  path's rate). A reply of up to 64 KiB stays C2.
+  after small reads, on F2's lane, paced (F3), and cut into bulk frames (8–256 KiB by the path's
+  rate). A reply of up to 64 KiB stays C2.
 - The size decides, not whether a process waits: the agent reads ahead in chunks of 256 KiB, up to
   32 at once, so read-ahead is always large except for a file's tail. Rejected: a read-ahead flag
   in READ, with the chunk a process waits for left in C2. That chunk alone is 0.7 s of queue on the
@@ -93,15 +78,22 @@
 - All frames of one reply use one lane and keep their order (D7's rule for one READ). Replies on
   the bulk lane may arrive before or after INVAL and other replies on lane 0; DATA carries its
   version. [?] That an older reply arriving late does not take a file back to its old version: the
-  agent now takes the version of any reply that differs (task 2.3's test).
+  agent now takes the version of any reply that differs (task 2.1's test).
 - Protocol: agents now take only pushes on an extra lane, and count one DATA per chunk in a reply,
   dropping one that starts inside a chunk. So cutting and the bulk lane for replies need a HELLO
   feature `PACED_READS`; the agent then builds a chunk from its parts, and wakes its readers when
   the chunk is whole. Without the feature large replies stay whole and on lane 0, but paced.
 - The client's room for whole READs (4 MiB of queued replies, native-protocol D9) counts both
   classes.
-- A lone build's large read keeps the path's full rate: the target allows a full
-  bandwidth-delay product in flight. [?] (task 1.4)
+- This is what fixes the measured load: alone, on today's shared master, it takes small reads from
+  1423 to 161 ms (task 1.4). So it is built first; F1 and F2 add the remaining gain, with several
+  large reads or a varying rate, at the cost of a slower first start.
+- A lone large read keeps 94% of a 0.37 MB/s path and all of a 6 MB/s one.
+- A lower limit than 64 KiB is worse: at 16 KiB a 64 KiB read takes 270 instead of 131 ms at 6 MB/s.
+- [?] Replies just above the limit get slower on a fast path: serial 256 KiB reads take 248 instead
+  of 164 ms at 6 MB/s, as the pacer has not learned the rate when each one starts. Task 1.5 looks
+  for a rule that avoids it, e.g. a reply stays C2 while the data replies outstanding take less than
+  about 50 ms at the path's rate. F5 is not built before.
 
 ## What this does not fix
 
@@ -167,7 +159,7 @@
   minimum RTT is forgotten after 10 s, so a queue that stands longer becomes the "minimum" and
   the window grows with it. [?] That this growth, and not the first 10 s, makes most of the queue.
 - F2 and F3 as first planned did not cover this load: F2 kept all of C2 on lane 0 with control, and
-  F3 paced only bulk classes. F4's rule for raising the base and F5 were added for it (2026-12-22).
+  F3 paced only bulk classes. F5 was added for it (2026-12-22).
   The simulator below missed it, as its bulk is U4 result data; task 1.4 adds the load.
 - [v] Simulator, task 1.2, 2026-12-21 (`acola-link` `sim` `shared_bottleneck_variants`, release
   build): 3 sessions start 5 s apart on one 6 MB/s, 121 ms path with a 1,000-segment bottleneck
@@ -191,5 +183,40 @@
   Wi-Fi, 0.35–0.4 MB/s up) with its own buffer, or traffic acola does not pace. Task 1.1
   measures the real path. Shares are unfair in every variant: the first session keeps up to 5×
   the last one's rate.
-- Target: 25 ms. It costs no throughput here and bounds the queue when something else builds
-  it; 10 ms trims 3–4 ms off p95 at 8% of the rate.
+- The target chosen here, 25 ms, was dropped after task 1.4 (F3).
+- [v] Simulator, task 1.4, 2026-12-22 (`sim` `large_reads_variants`, release build): one session reads
+  a large file with read-ahead (256 KiB chunks, up to 32 ahead), another reads 4 KiB files one after
+  another; 15–75 s counted. Buffers are set so that today's waits come near the measured ones: 128 KiB
+  in all on the slow path (1423 ms, measured 852 ms p50 and 2050 ms p95), 768 KiB on the fast one
+  (170 ms, measured 230–370 ms). Small reads' p50 / p95 in ms, and the large reads' total rate in MB/s:
+
+| Load, 0.37 MB/s and 135 ms | Now | F5 on the shared master | F1 + F2 + F5 |
+|---|---|---|---|
+| small reads alone | 142 / 142 | 142 / 142 | 142 / 142 |
+| a large read alone | 0.371 | 0.345 | 0.350 |
+| 1 large | 1423 / 1423, 0.37 | 161 / 163, 0.34 | 161 / 163, 0.34 |
+| 2 large | 2840 / 2840, 0.37 | 161 / 183, 0.34 | 161 / 183, 0.34 |
+| 4 large | 5675 / 5675, 0.37 | 405 / 671, 0.36 | 316 / 350, 0.36 |
+| both in one session | 11343 / 12340, 0.35 | 146 / 162, 0.19 | 161 / 163, 0.34 |
+| 1 large and a TCP flow | 1462 / 1462, 0.36 | 259 / 297, 0.22 | 261 / 303, 0.24 |
+| 1 large, RTT grows by half | 1423 / 1423, 0.37 | 218 / 231, 0.26 | 220 / 230, 0.29 |
+| 1 large, rate 0.5–1.5× every 0.5 s | 1406 / 1613, 0.37 | 357 / 646, 0.36 | 274 / 521, 0.36 |
+
+| Load, 6 MB/s and 121 ms | Now | F5 on the shared master | F1 + F2 + F5 |
+|---|---|---|---|
+| small reads alone | 121 / 121 | 121 / 121 | 121 / 121 |
+| a large read alone | 6.00 | 6.00 | 6.00 |
+| 1 large | 170 / 170, 5.97 | 126 / 131, 5.95 | 126 / 130, 5.95 |
+| 2 large | 257 / 257, 5.99 | 128 / 133, 5.94 | 128 / 133, 5.95 |
+| 4 large | 432 / 432, 5.99 | 132 / 235, 5.96 | 138 / 166, 5.96 |
+| both in one session | 1393 / 1394, 6.00 | 130 / 134, 5.96 | 126 / 130, 5.95 |
+| 1 large and a TCP flow | 171 / 171, 5.96 | 138 / 153, 2.65 | 138 / 155, 2.62 |
+| 1 large, RTT grows by half | 257 / 257, 5.98 | 183 / 185, 4.74 | 183 / 185, 4.79 |
+| 1 large, rate 0.5–1.5× every 0.5 s | 188 / 346, 5.98 | 194 / 348, 5.96 | 150 / 210, 5.95 |
+
+  - The bound (RTT + 25 ms + 2 bulk frames: 204 ms slow, 154 ms fast) holds with 1 and 2 large reads
+    and nothing else on the path; with 4 it is missed on both, as each session keeps up to 64 KiB
+    in flight. The lone large read loses 6% on the slow path, not the 5% allowed. A pacer that
+    counts a slow path's real frame time and has a 16 KiB floor gets that 5% back but makes small
+    reads wait about 20 ms longer (p50 183 ms), so it was not taken.
+  - [v] In commit 8c584bc: the prototypes of F3 and F4 as first planned, and their variants.
