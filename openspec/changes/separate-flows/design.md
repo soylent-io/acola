@@ -95,7 +95,9 @@
     sender's in-flight data (F3), or a separate TCP connection for control.
 - [v] The same loads on a real slow link, 2026-12-22 (a Mac client on hotel Wi-Fi to the general
   Linux build host, ssh through a port-forward; 26.12.6; 600 reads and 20 MB of bulk per session;
-  3 rounds, the uplink slower in each). Waits are of the reads issued during the bulk:
+  3 rounds). Waits are of the reads issued during the bulk. Other builds of the same client, each
+  copying back 370–520 MB, shared the link in all runs but the reads alone of rounds 1 and 2 and
+  the first round of one large read; only those three are clean:
 
 | Load | Wait p50 per round (ms) | Wait p95 (ms) | Max (ms) | Reading session's wall (s) |
 |---|---|---|---|---|
@@ -105,10 +107,10 @@
 | one session's 20 MB result copied back | 200, 136, 232 | 347–640 | 996 | 100, 92, 110 |
 | the same, two reading sessions | 199–293 | 483–778 | 956 | 98, 114, 110 |
 
-  - One large read on a 0.14–0.37 MB/s uplink is enough for waits of seconds. Wait × rate is about
-    0.3 MB in every round: a fixed amount queued on the shared connection, so the wait grows as
-    the link slows. The client's TCP socket held at most 410 KB.
-  - The large read's own minimum RTT over 10 s was 2.0–13.3 s on a 135 ms path.
+  - The clean run is enough to show the fault: one large read at 0.37 MB/s makes the other
+    session's reads wait 852 ms (p95 2050) against 135 ms, about 0.3 MB queued ahead of them.
+    [?] How the wait scales with the link's rate, and the copy-back rows: to redo on a quiet link.
+  - The large read's own minimum RTT over 10 s was 4.3 s in the clean run, on a 135 ms path.
 - [v] Why the pacer allows it (`class.rs`, `lane.rs`, `pace.rs`): file data a build reads is C2, a
   demand class, whatever its size and also when it is read ahead. All 20 MB went as C2. Demand
   frames skip the pacing rate and wait only for the window, 2 × rate × minimum RTT + 64 KiB. The
