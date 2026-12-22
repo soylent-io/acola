@@ -130,6 +130,8 @@ without root) and windows-client.
   windows-client).
 - Splitting one build across machines: compile-step distributors can run inside a remote build.
 - Tree content on build-host disks beyond output directories and staging; caches shared across clients.
+  Exception (2026-12-22): a commit the build host fetches itself (change git-source), which never
+  was on the client.
 - Compiler wrappers or build-tool plugins.
 
 ## Risks / Trade-offs

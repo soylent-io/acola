@@ -22,7 +22,7 @@ MacBook included, and teams that share build hosts.
 | # | Requirement | Spec | Covered by |
 |---|---|---|---|
 | R1 | The whole build runs on a Unix build host with FUSE against the local tree; outputs land in the local tree | remote-build | native-protocol |
-| R2 | No copy of the tree at rest on build hosts | security-baseline, remote-tree-view | native-protocol, persistent-mode |
+| R2 | No copy of the local tree at rest on build hosts (a commit the host fetches itself, R24, stays there) | security-baseline, remote-tree-view | native-protocol, persistent-mode |
 | R3 | Only the build sees the tree (on other hosts than Linux: only the build's user); no root in one-shot and persistent modes | security-baseline, remote-build | native-protocol |
 | R4 | Clients: macOS (Apple Silicon, Intel), Linux and Windows 10/11 (x86-64, arm64); build hosts: Unix with FUSE, Linux (x86-64, arm64) first, then FreeBSD and macOS, with no Linux-only feature required | platform-support, windows-client | native-protocol, windows-client, project-requirements task 1.5 |
 | R5 | Older machines are supported and never slower than the prototype; gates run in the environment at hand (now an older Intel Mac client against a Linux build host over a WAN link), and each further environment repeats them later without blocking | platform-support | native-protocol tasks 5.9 and 11.x, project-requirements task 1.4 |
@@ -44,6 +44,7 @@ MacBook included, and teams that share build hosts.
 | R21 | Any way into a host: a custom ssh command, a connect command (`virtctl ssh`, `kubectl exec`), and direct sessions through forwarded ports | tree-transport | native-protocol (D26) |
 | R22 | Unit tests run on the build host as builds do (Cargo, Go, Maven, Gradle, npm, Bun, Python, .NET, CTest, SwiftPM, Make), with output, exit code and reports as the same command gives directly on the host (local paths in reports), for the host's own arch by default; tests that need the client run locally, are skipped or fail, with a message | build-tool-integration | tool-integration (T11) |
 | R23 | Wire compatibility both ways, a hard requirement: an older client works with a newer agent, and a newer client with an older agent, for every pair of releases within the support window (12 months, and at least the two previous protocol versions); the same holds between every acola component in every mode | tree-transport, operating-modes | native-protocol (D5), project-requirements P8, each mode's change |
+| R24 | A repository's commit, private ones included, builds without a local clone: the build host fetches it, and the credential for it never rests there | git-source | git-source |
 
 Where the rest is:
 

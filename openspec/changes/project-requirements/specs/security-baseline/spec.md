@@ -22,7 +22,7 @@ connection. Other machines SHALL learn only public keys, added by the user or an
 Tree content SHALL be kept on a build host only in RAM, in the tree's output directories, and in
 outputs staged for write-back, and SHALL be dropped when its session ends. Caches kept between
 sessions SHALL hold no content the host did not write, and SHALL be encrypted with a key that only
-the client holds.
+the client holds. This covers trees the client serves, not a commit the host fetches (git-source).
 
 #### Scenario: Marker in every mode
 - **WHEN** a tree whose file names and contents hold a unique marker string builds in each mode,
