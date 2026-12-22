@@ -93,6 +93,29 @@
     pacer does not keep it down in the direction toward the host. A second channel on the same
     connection (F2 alone) would queue in the same socket; what bounds the wait is the bulk
     sender's in-flight data (F3), or a separate TCP connection for control.
+- [v] The same loads on a real slow link, 2026-12-22 (a Mac client on hotel Wi-Fi to the general
+  Linux build host, ssh through a port-forward; 26.12.6; 600 reads and 20 MB of bulk per session;
+  3 rounds, the uplink slower in each). Waits are of the reads issued during the bulk:
+
+| Load | Wait p50 per round (ms) | Wait p95 (ms) | Max (ms) | Reading session's wall (s) |
+|---|---|---|---|---|
+| reads alone (whole run) | 135, 135, 190 | 151, 144, 532 | 1388 | 85, 85, 151 |
+| one session reads a 20 MB file | 852, 1389, 2260 | 2050, 2523, 3652 | 4712 | 131, 188, 226 |
+| the same, two reading sessions | 661–734, 1921–2090, 2582–2594 | 1642–4308 | 4838 | 159, 215, 328 |
+| one session's 20 MB result copied back | 200, 136, 232 | 347–640 | 996 | 100, 92, 110 |
+| the same, two reading sessions | 199–293 | 483–778 | 956 | 98, 114, 110 |
+
+  - One large read on a 0.14–0.37 MB/s uplink is enough for waits of seconds. Wait × rate is about
+    0.3 MB in every round: a fixed amount queued on the shared connection, so the wait grows as
+    the link slows. The client's TCP socket held at most 410 KB.
+  - The large read's own minimum RTT over 10 s was 2.0–13.3 s on a 135 ms path.
+- [v] Why the pacer allows it (`class.rs`, `lane.rs`, `pace.rs`): file data a build reads is C2, a
+  demand class, whatever its size and also when it is read ahead. All 20 MB went as C2. Demand
+  frames skip the pacing rate and wait only for the window, 2 × rate × minimum RTT + 64 KiB. The
+  minimum RTT is forgotten after 10 s, so a queue that stands longer becomes the "minimum" and
+  the window grows with it. [?] That this growth, and not the first 10 s, makes most of the queue.
+- F2 and F3 as written do not cover this load: F2 keeps C2 on lane 0 with control, and F3 paces
+  only bulk lanes. The simulator below missed it, as its bulk is U4 result data.
 - [v] Simulator, task 1.2, 2026-12-21 (`acola-link` `sim` `shared_bottleneck_variants`, release
   build): 3 sessions start 5 s apart on one 6 MB/s, 121 ms path with a 1,000-segment bottleneck
   queue and 2 MiB of send buffers per connection; each uploads incompressible result data and
