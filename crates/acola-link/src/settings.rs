@@ -114,11 +114,23 @@ impl<'de> Deserialize<'de> for Size {
     }
 }
 
+/// A git server's entry, `[git."SERVER"]` (change git-source G7).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GitSettings {
+    /// A command that prints the server's token; absent: git's credential helper.
+    pub credential_command: Option<String>,
+    /// The user name sent with the token; absent: `x-access-token`.
+    pub user: Option<String>,
+}
+
 /// `~/.config/acola/config.toml`, the parts the link reads.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub hosts: BTreeMap<String, HostSettings>,
+    /// Git servers by `HOST` or `HOST:PORT`.
+    #[serde(default)]
+    pub git: BTreeMap<String, GitSettings>,
     /// Keys the link does not read, as paths like `hosts.vm1.address`; they are ignored, not
     /// refused, so a file written for another acola version still works (D5).
     #[serde(skip)]
@@ -140,7 +152,8 @@ fn segment(k: &str) -> String {
 
 /// The key paths of `table` other than the top-level `hosts` and, inside it, each host's
 /// `ssh_command`, `connect`, `breadth`, `breadth_threads`, `store_size`, `fuse_queues`,
-/// `lanes`, `same_path` and `overlay`. An unknown table is named once, not walked.
+/// `lanes`, `same_path` and `overlay`, and `git` with each server's `credential_command` and
+/// `user`. An unknown table is named once, not walked.
 fn unknown_keys(table: &toml::Table) -> Vec<String> {
     let mut out = Vec::new();
     for (k, v) in table {
@@ -165,6 +178,19 @@ fn unknown_keys(table: &toml::Table) -> Vec<String> {
                         )
                     }) {
                         out.push(format!("hosts.{}.{}", segment(name), segment(key)));
+                    }
+                }
+            }
+            ("git", Some(servers)) => {
+                for (name, server) in servers {
+                    let Some(server) = server.as_table() else {
+                        continue;
+                    };
+                    for key in server
+                        .keys()
+                        .filter(|k| !matches!(k.as_str(), "credential_command" | "user"))
+                    {
+                        out.push(format!("git.{}.{}", segment(name), segment(key)));
                     }
                 }
             }
@@ -194,6 +220,11 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(Error::Launch(format!("{}: {e}", path.display()))),
         }
+    }
+
+    /// The entry of a git server, `HOST` or `HOST:PORT`.
+    pub fn git(&self, server: &str) -> GitSettings {
+        self.git.get(server).cloned().unwrap_or_default()
     }
 
     pub fn host(&self, name: &str) -> HostSettings {
@@ -337,6 +368,21 @@ mod tests {
         assert!(via(Some("ssh"), Some("sh -c"), &HostSettings::default(), None).is_err());
         let h = host("[hosts.h]\nssh_command = \"ssh\"\nconnect = \"sh -c\"\n");
         assert!(via(None, None, &h, None).is_err());
+    }
+
+    #[test]
+    fn git_servers() {
+        let c = Config::parse(
+            "[git.\"github.com\"]\ncredential_command = \"gh auth token\"\n\n[git.\"h:8443\"]\nuser = \"u\"\ntoken = \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.git("github.com").credential_command.as_deref(),
+            Some("gh auth token")
+        );
+        assert_eq!(c.git("h:8443").user.as_deref(), Some("u"));
+        assert_eq!(c.git("other"), GitSettings::default());
+        assert_eq!(c.unknown, ["git.\"h:8443\".token"]);
     }
 
     #[test]

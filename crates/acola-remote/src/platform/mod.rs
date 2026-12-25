@@ -181,12 +181,12 @@ fn mode_arg(overlay: bool, quiet: bool) -> &'static str {
     }
 }
 
-/// The script's arguments after its name, the build's environment and pipes, a process group of
-/// its own and the client's umask.
-fn script_args(cmd: &mut Command, l: &Launch) {
+/// The script's arguments after its name, MODE `mode` or the one `l` asks for, the build's
+/// environment and pipes, a process group of its own and the client's umask.
+fn script_args(cmd: &mut Command, l: &Launch, mode: Option<&str>) {
     cmd.arg(&l.agent)
         .arg(&l.work)
-        .arg(mode_arg(l.overlay, l.quiet))
+        .arg(mode.unwrap_or(mode_arg(l.overlay, l.quiet)))
         .arg(OsStr::from_bytes(&l.same_path.encode()))
         .arg(&l.cwd)
         .args(&l.argv)

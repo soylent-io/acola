@@ -96,10 +96,10 @@ fn code(table: &[docs::MessageInfo], name: &str) -> u8 {
 fn design_messages_present() {
     // design.md "Messages", both tables, and delta-copy-back's.
     let local = "HELLO RUN SIGNAL CONNECT AUTH CACHE_DELTA DIR ENTRY ATTR DATA PLAN INVAL VALID \
-                 APPLIED ERR ACK PING PONG BYE SIGNATURE DELTA_END";
+                 APPLIED ERR ACK PING PONG BYE SIGNATURE DELTA_END GIT CRED";
     let remote = "HELLO AUTH IO GETDIR LOOKUP GETATTR READ PROMOTE VALIDATE TOUCH HAVE DECLINE \
                   CREATE MKDIR SYMLINK LINK UNLINK RMDIR RENAME SETATTR CLOSE_WRITE WDATA EXIT \
-                  PLAIN ACK PING PONG BYE DELTA";
+                  PLAIN ACK PING PONG BYE DELTA CRED_NEEDED COMMIT";
     for (names, table) in [(local, LocalMsg::MESSAGES), (remote, RemoteMsg::MESSAGES)] {
         let have: BTreeSet<_> = table.iter().map(|m| m.name).collect();
         let want: BTreeSet<_> = names.split_whitespace().collect();
@@ -327,4 +327,51 @@ fn run_carries_the_overlay_fields_after_protocol_1s_body() {
         unreachable!()
     };
     assert_eq!(r.overlay, None);
+}
+
+/// The git messages are optional: an agent or a client from before them is accepted, and it
+/// lists none of them, so they go only to a peer that agreed on GIT (git-source G6).
+#[test]
+fn git_messages_are_optional_both_ways() {
+    let head = HelloHead {
+        version: 1,
+        min_version: 1,
+        release: b"26.12.6",
+        capabilities: hello::OFFER & !hello::caps::GIT,
+    };
+    let old_agent = hello::check_peer::<LocalMsg>(&head, Some(hello::PROTOCOL_1_LOCAL.0)).unwrap();
+    let old_client =
+        hello::check_peer::<RemoteMsg>(&head, Some(hello::PROTOCOL_1_REMOTE.0)).unwrap();
+    for (codes, table, names) in [
+        (old_agent, LocalMsg::MESSAGES, ["GIT", "CRED"]),
+        (old_client, RemoteMsg::MESSAGES, ["CRED_NEEDED", "COMMIT"]),
+    ] {
+        for n in names {
+            assert!(!codes.has(code(table, n)), "{n}");
+        }
+    }
+    let agreed = hello::negotiate(&HelloHead::ours(hello::OFFER), &head).unwrap();
+    assert!(!agreed.has(hello::caps::GIT));
+    // An agent that knows GIT decodes it.
+    let git = LocalMsg::Git(GitSource {
+        url: b"https://example.com/r",
+        rev: b"main",
+    });
+    let mut body = Vec::new();
+    git.encode_body(&mut body);
+    assert_eq!(LocalMsg::decode(git.ty(), &body), Ok(git));
+}
+
+#[test]
+fn a_cred_never_prints_its_secret() {
+    let m = LocalMsg::Cred(Cred {
+        server: b"example.com",
+        login: Some(Login {
+            user: b"u",
+            secret: SecretBytes(b"tok-MARKER-123"),
+        }),
+    });
+    let shown = format!("{m:?}");
+    assert!(!shown.contains("MARKER"), "{shown}");
+    assert!(shown.contains("SecretBytes(<14 bytes>)"), "{shown}");
 }

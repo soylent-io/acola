@@ -283,7 +283,7 @@ fn start(l: &Launch) -> io::Result<(Child, UnixStream, OwnedFd)> {
     let (their_fd, gone_fd) = (theirs.as_raw_fd(), gone.as_raw_fd());
     let mut cmd = Command::new("sh");
     cmd.args(["-c", SCRIPT, "acola-build"]);
-    script_args(&mut cmd, l);
+    script_args(&mut cmd, l, None);
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         cmd.pre_exec(move || {

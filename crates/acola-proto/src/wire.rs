@@ -295,6 +295,42 @@ impl<'a, const N: usize> arbitrary::Arbitrary<'a> for Secret<N> {
     }
 }
 
+/// Secret bytes of any length: a credential. On the wire it is the same as bytes; its `Debug`
+/// never prints them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SecretBytes<'a>(pub &'a [u8]);
+
+impl std::fmt::Debug for SecretBytes<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SecretBytes(<{} bytes>)", self.0.len())
+    }
+}
+
+impl<'a> Wire<'a> for SecretBytes<'a> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+    }
+    fn encoded_len(&self) -> usize {
+        self.0.encoded_len()
+    }
+    fn decode(r: &mut Reader<'a>) -> Result<Self> {
+        <&[u8]>::decode(r).map(SecretBytes)
+    }
+}
+
+impl WireDoc for SecretBytes<'_> {
+    fn describe() -> String {
+        "secret bytes".into()
+    }
+}
+
+#[cfg(any(test, feature = "arbitrary"))]
+impl<'a> arbitrary::Arbitrary<'a> for SecretBytes<'a> {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        u.arbitrary().map(SecretBytes)
+    }
+}
+
 impl<'a, T: Wire<'a>> Wire<'a> for Option<T> {
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
@@ -442,6 +478,21 @@ mod tests {
         let shown = format!("{s:?} {:?}", Some(s));
         assert_eq!(shown, "Secret(<32 bytes>) Some(Secret(<32 bytes>))");
         assert_eq!(Secret::<32>::default().0, [0; 32]);
+    }
+
+    #[test]
+    fn secret_bytes_are_bytes_that_never_print() {
+        let s = SecretBytes(b"hunter2");
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        s.encode(&mut a);
+        b"hunter2".as_slice().encode(&mut b);
+        assert_eq!(a, b);
+        assert_eq!(s.encoded_len(), b.len());
+        assert_eq!(SecretBytes::decode(&mut Reader::new(&a)).unwrap(), s);
+        assert_eq!(
+            format!("{s:?} {:?}", Some(s)),
+            "SecretBytes(<7 bytes>) Some(SecretBytes(<7 bytes>))"
+        );
     }
 
     #[test]

@@ -95,6 +95,14 @@ impl Router {
         all
     }
 
+    /// The link's rate as the fastest lane measured it: lane 0 carries little when others are up.
+    pub fn link_rate(&self) -> f64 {
+        self.running()
+            .iter()
+            .map(|h| h.with(|o| o.pacer().link_rate()))
+            .fold(0.0, f64::max)
+    }
+
     /// The lane a READ's reply of `length` bytes goes on as bulk (C2L), or `None` when it goes
     /// whole in C2 (separate-flows F5): the least-filled extra lane when the peer takes parts
     /// there (`parts`), else lane 0.
@@ -743,6 +751,37 @@ mod tests {
         busy_peer.join().unwrap();
         busy.join().unwrap();
         assert!(set.lost(Class::U4));
+    }
+
+    /// Delta copy-back asks for the link's rate; the bulk lanes know it, lane 0 may not.
+    #[test]
+    fn the_link_rate_is_the_fastest_lane_s() {
+        use crate::io::Link;
+        use crate::{Job, WDataOut};
+        let lane = || {
+            let (r1, w1) = std::io::pipe().unwrap();
+            let (r2, w2) = std::io::pipe().unwrap();
+            let cfg = crate::lane::Config::new(false, crate::codec::Config::default());
+            let ours = Link::start(cfg, r1, w2, |_, _, _| Ok(())).unwrap();
+            let peer = Link::start(cfg, r2, w1, |_, _, _| Ok(())).unwrap();
+            (ours, peer)
+        };
+        let ((zero, _zp), (one, _op)) = (lane(), lane());
+        let set = LaneSet::default();
+        set.add(one.handle());
+        let r = Router::new(zero.handle(), set);
+        let rate = |l: &Link| l.handle().with(|o| o.pacer().link_rate());
+        let start = std::time::Instant::now();
+        while rate(&one) <= rate(&zero) {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            one.handle().send(Job::wdata(WDataOut {
+                content: 1,
+                offset: 0,
+                bytes: vec![7; 256 << 10],
+            }));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(r.link_rate() > rate(&zero));
     }
 
     /// separate-flows 2.1: a large reply goes as bulk, on an extra lane only when the peer

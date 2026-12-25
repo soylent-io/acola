@@ -188,6 +188,14 @@ impl PullRules {
         .is_some_and(|i| !p.exclude[i])
     }
 
+    /// Whether `rel` is kept on the host: in an output directory, or named by a file glob of
+    /// host outputs. What [`PullRules::pulls`] decides for.
+    pub fn keeps(&self, rel: &Path) -> bool {
+        self.dir(rel).is_some()
+            || (self.globs.as_ref())
+                .is_some_and(|(set, _)| rel.ancestors().any(|a| set.is_match(a)))
+    }
+
     /// Whether a file below the directory `rel` of an output directory, or `rel` itself, can
     /// come back: false means the scan can skip it.
     pub fn reaches(&self, rel: &Path) -> bool {

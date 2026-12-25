@@ -1,6 +1,7 @@
 //! The acola client and agent: the `acola` binary runs [`main`]; `cargo-acola` runs the client
 //! in-process with [`run_on`] and [`install_on`].
 
+mod git;
 mod lanes;
 mod queue;
 mod release;
@@ -25,6 +26,7 @@ use acola_proto::{ItemKind, NodeRef, SigNum};
 use acola_tools::hints;
 
 const USAGE: &str = "usage: acola [--stats] [--trace-out FILE] [-R] [--keep-setid] [--lanes N] [--ssh CMD | --connect CMD] [--agent PATH] HOST [--] CMD [ARG...]
+       acola --git REPO@REV [--out DIR] [--pull PATTERN]... [OPTIONS] HOST [--] CMD [ARG...]
        acola --install [--ssh CMD | --connect CMD] [--agent PATH] HOST [FILE]
        acola --forget [--ssh CMD | --connect CMD] [--agent PATH] [HOST]
        acola --drop-outputs [--ssh CMD | --connect CMD] [--agent PATH] HOST
@@ -190,6 +192,7 @@ fn agent_session(read_only: bool) -> Result<(), Box<dyn std::error::Error>> {
         home: home().ok_or("HOME is not set")?,
         agent: std::env::current_exe()?,
         read_only,
+        git_env: Vec::new(),
     };
     // The lane owns fd 1 itself: closing it is the end of the stream the client waits for.
     // SAFETY: nothing else in the agent writes to stdout.
@@ -397,6 +400,10 @@ struct RunOptions {
     keep_setid: bool,
     /// `--lanes N`.
     lanes: Option<u32>,
+    /// `--git REPO@REV`, `--out DIR` and `--pull PATTERN` (change git-source).
+    git: Option<String>,
+    out: Option<PathBuf>,
+    pulls: Vec<String>,
 }
 
 /// `acola HOST CMD`. Options and HOST are text; CMD goes to the host as it is.
@@ -429,6 +436,18 @@ fn run(args: &[OsString]) -> ExitCode {
                 Some(n) => opts.lanes = Some(n),
                 None => return usage(),
             },
+            "--git" => match it.next() {
+                Some(g) => opts.git = Some(g.clone()),
+                None => return usage(),
+            },
+            "--out" => match it.next() {
+                Some(d) => opts.out = Some(PathBuf::from(d)),
+                None => return usage(),
+            },
+            "--pull" => match it.next() {
+                Some(p) => opts.pulls.push(p.clone()),
+                None => return usage(),
+            },
             h if !h.starts_with('-') => break h.to_string(),
             _ => return usage(),
         }
@@ -440,7 +459,24 @@ fn run(args: &[OsString]) -> ExitCode {
     if argv.is_empty() {
         return usage();
     }
+    if let Some(why) = git_refusal(&opts) {
+        let _ = writeln!(std::io::stderr(), "acola: {why}");
+        return ExitCode::from(64);
+    }
     build(&host, &reach, argv, opts)
+}
+
+/// Options that do not go with `--git`, or only with it (change git-source G1, G2).
+fn git_refusal(o: &RunOptions) -> Option<&'static str> {
+    match (
+        o.git.is_some(),
+        o.read_only,
+        o.out.is_some() || !o.pulls.is_empty(),
+    ) {
+        (true, true, _) => Some("-R does not go with --git: the build runs in the host's checkout"),
+        (false, _, true) => Some("--out and --pull go with --git"),
+        _ => None,
+    }
 }
 
 /// `acola HOST -- CMD [ARG...]` without options: runs `argv` on `host`.
@@ -473,26 +509,49 @@ fn run_build(
         read_only,
         keep_setid,
         lanes,
+        git,
+        out,
+        pulls,
     }: RunOptions,
 ) -> Result<u8, Box<dyn std::error::Error>> {
     let umask = umask();
     let cwd = std::env::current_dir()?;
-    let root = tree_root(&cwd);
-    let rel = cwd.strip_prefix(&root)?.to_path_buf();
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let data_dir = Registry::default_dir()?;
+    let source = git.as_deref().map(git::parse).transpose()?;
+    // A commit's results directory is the session's tree (change git-source G2).
+    let (root, rel) = match &source {
+        Some(src) => {
+            let out = out.unwrap_or_else(|| cwd.join(&src.name));
+            (git::results_dir(&out, &src.url, &data_dir)?, PathBuf::new())
+        }
+        None => {
+            let root = tree_root(&cwd);
+            let rel = cwd.strip_prefix(&root)?.to_path_buf();
+            (root, rel)
+        }
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let entry = Registry::at(&data_dir).identify(&root, now)?;
     let tree = Arc::new(Tree::open(&root)?);
     // A connection of the session's own (separate-flows F1); with every slot held, slot 0's
     // master, shared.
     let shared = reach.launcher(home, host)?;
     let launcher = shared.another()?.unwrap_or(shared);
-    // The agent reports an invalid `.acola`; here it only means the defaults.
-    let tree_config = acola_tools::Config::load(&root);
-    let tree_config_ok = tree_config.is_ok();
+    // The agent reports an invalid `.acola`; here it only means the defaults. A commit's
+    // `.acola` comes with COMMIT.
+    let tree_config = match source {
+        Some(_) => Ok(None),
+        None => acola_tools::Config::load(&root),
+    };
+    let tree_config_ok = tree_config.is_ok() && source.is_none();
     let tree_config = tree_config.ok().flatten().unwrap_or_default();
-    let host_config = settings::Config::load(&settings::config_path(home))?.host(host);
-    let breadth = breadth_threads(tree_config.breadth, &host_config)?;
+    let settings_file = settings::Config::load(&settings::config_path(home))?;
+    let host_config = settings_file.host(host);
+    // Nothing of a results directory is worth pushing.
+    let breadth = match source {
+        Some(_) => 0,
+        None => breadth_threads(tree_config.breadth, &host_config)?,
+    };
     let store_size = store_size(&host_config)?;
     let fuse_queues = fuse_queues(&host_config)?;
     let lanes = lane_count(lanes, &host_config)?;
@@ -606,6 +665,20 @@ fn run_build(
         }),
         outputs,
         temp_log,
+        git: source.map(|src| {
+            let server = git::server_of(&src.url).unwrap_or_default().to_string();
+            let git_settings = settings_file.git(&server);
+            let (root, host_overlay) = (root.clone(), host_config.overlay);
+            session::GitStart {
+                url: src.url,
+                rev: src.rev,
+                host: host.to_string(),
+                credential: Box::new(move || {
+                    git::credential(&server, &git_settings, &git::Processes)
+                }),
+                plan: Box::new(move |c| git::plan(&root, c, &pulls, host_overlay)),
+            }
+        }),
     };
     let outcome = session::run(
         params,
@@ -635,6 +708,9 @@ fn run_build(
     if let session::End::Lost(why) = &outcome.end {
         let _ = writeln!(err, "acola: connection lost: {why}");
     }
+    if let session::End::Refused(why) = &outcome.end {
+        let _ = writeln!(err, "acola: {why}");
+    }
     if same_path_set == Some(true)
         && matches!(outcome.end, session::End::Exit { .. })
         && same_path_got(&outcome.stats).is_none()
@@ -663,6 +739,9 @@ fn run_build(
     if stats {
         let mut lines = stats_lines(&outcome, &launcher);
         lines.insert(1, connections_line(launcher.transport(), slots));
+        if let Some(b) = &outcome.built {
+            lines.insert(0, git::stats_line(b));
+        }
         match &hints {
             Some((_, r)) => lines.extend(r.stats_lines(&hints::Context {
                 dropped: outcome.stat("waits_dropped"),
@@ -1222,8 +1301,14 @@ fn tree_command(args: &[String], drop: bool) -> ExitCode {
         return fail("acola", "HOME is not set");
     };
     let r = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let root = tree_root(&std::env::current_dir()?);
-        let registry = Registry::at(Registry::default_dir()?);
+        let cwd = std::env::current_dir()?;
+        let data_dir = Registry::default_dir()?;
+        // A commit's results directory is its own tree, inside whatever tree holds it.
+        let root = match cwd.canonicalize() {
+            Ok(c) if git::is_results_dir(&data_dir, &c) => c,
+            _ => tree_root(&cwd),
+        };
+        let registry = Registry::at(&data_dir);
         let id = match registry.entries()?.into_iter().find(|e| e.path == root) {
             Some(e) => e.id_hex(),
             None => return Err(format!("{}: no tree known here", root.display()).into()),
@@ -1320,6 +1405,18 @@ fn text(args: &[OsString]) -> Option<Vec<String>> {
 /// The `acola` and `acola-agent` command line.
 pub fn main() -> ExitCode {
     let os: Vec<OsString> = std::env::args_os().collect();
+    // git's askpass helper for the agent's fetch (change git-source G7): one argument, the prompt.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+    if let (Some(fd), [_, prompt]) = (
+        std::env::var_os(acola_remote::git::cred::ASKPASS_FD),
+        os.as_slice(),
+    ) {
+        let (fd, prompt) = (fd.to_string_lossy(), prompt.to_string_lossy());
+        return match acola_remote::git::cred::helper(&fd, &prompt) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let argv0 = os
         .first()
         .and_then(|a| Path::new(a).file_name())

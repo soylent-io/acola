@@ -12,6 +12,10 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The local HTTPS git server of the git-source tests, for other crates' tests.
+test-server = []
+
 [dependencies]
 acola-local.workspace = true
 acola-proto.workspace = true
@@ -19,6 +23,7 @@ acola-tools.workspace = true
 blake3.workspace = true
 globset = "0.4"
 libc.workspace = true
+zeroize = "1"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies]
 acola-link.workspace = true

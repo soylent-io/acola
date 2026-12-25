@@ -1150,8 +1150,10 @@ fn pull_rules_reach_files_kept_by_globs() {
         r#"pull_files = ["**/*.o", "!vendor/**/*", "target/x"]"#,
     );
     assert!(!r.pulls(Path::new("src/a.o"), false));
+    assert!(!r.keeps(Path::new("src/a.o")) && r.keeps(Path::new("target/y")));
     let r = r.with_globs(&["**/*.o".into()]).unwrap();
     assert!(r.has_globs());
+    assert!(r.keeps(Path::new("src/a.o")) && !r.keeps(Path::new("src/a.c")));
     assert!(r.pulls(Path::new("src/a.o"), false));
     assert!(!r.pulls(Path::new("vendor/b.o"), false));
     // Kept by no glob: not pulled, whatever the pattern says.

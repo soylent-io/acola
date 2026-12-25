@@ -51,7 +51,7 @@ pub fn random(buf: &mut [u8]) -> io::Result<()> {
 
 /// Makes `dir` with mode 0700 if it is missing, and checks that it is a directory of this user,
 /// not a symlink, closed to group and others.
-fn private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
     }

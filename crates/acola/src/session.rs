@@ -22,8 +22,8 @@ use acola_local::{Tree, breadth, push_path, root_attr};
 use acola_proto::Secret;
 use acola_proto::hello::OFFER;
 use acola_proto::{
-    Bye, Class, Data, EnvVar, HelloHead, LocalHello, LocalMsg, Message, PullFile, PullKind,
-    RemoteMsg, Run, SigNum, Signal, Stream, Wait,
+    Bye, Class, Cred, Data, EnvVar, GitSource, HelloHead, LocalHello, LocalMsg, Login, Message,
+    PullFile, PullKind, RemoteMsg, Run, SecretBytes, SigNum, Signal, Stream, Wait,
 };
 
 use crate::lanes::{Extra, MakeDial, Report};
@@ -90,7 +90,29 @@ pub struct Params {
     pub outputs: Outputs,
     /// Durable applies, with their temporary files' directories recorded here (overlay-mode V5).
     pub temp_log: Option<acola_local::templog::TempLog>,
+    /// A commit the agent fetches and builds in its checkout, with this tree its results
+    /// directory (change git-source).
+    pub git: Option<GitStart>,
 }
+
+/// The commit of a git build and what the client answers for it (change git-source G6, G7).
+pub struct GitStart {
+    pub url: String,
+    pub rev: String,
+    /// The build host, for messages.
+    pub host: String,
+    /// The credential for the repository's server, when the agent asks.
+    pub credential: Box<dyn Fn() -> std::result::Result<Option<crate::git::Login>, String> + Send>,
+    /// RUN's plan from the commit's `.acola`.
+    pub plan: PlanGit,
+}
+
+/// Plans RUN from a commit's `.acola`.
+pub type PlanGit =
+    Box<dyn FnOnce(Option<&[u8]>) -> std::result::Result<crate::git::Plan, String> + Send>;
+
+/// COMMIT: the commit and its `.acola`, or why the build cannot run.
+type CommitReply = std::result::Result<(crate::git::Built, Option<Vec<u8>>), String>;
 
 /// `.acola`'s overlay setting and what stays on the build host, for RUN.
 #[derive(Debug, Default, Clone)]
@@ -125,6 +147,9 @@ pub enum End {
     },
     /// The connection ended first.
     Lost(String),
+    /// The session stopped before the build: a commit that could not be fetched or checked out
+    /// (change git-source).
+    Refused(String),
 }
 
 #[derive(Debug)]
@@ -154,6 +179,8 @@ pub struct Outcome {
     pub lanes: Option<Report>,
     /// The build host's clock against this machine's; none from an agent that sends no time.
     pub skew: Option<Skew>,
+    /// The commit a git build built (change git-source G9).
+    pub built: Option<crate::git::Built>,
 }
 
 /// The build host's clock against this machine's, from HELLO (change clock-skew K2).
@@ -223,7 +250,7 @@ impl Outcome {
     /// signal N; 255 for a status outside 0–255 or none.
     pub fn code(&self) -> u8 {
         match self.end {
-            End::Lost(_) => 255,
+            End::Lost(_) | End::Refused(_) => 255,
             _ if !self.failures.is_empty() || self.output_error.is_some() => 70,
             End::Exit {
                 code: Some(c),
@@ -418,6 +445,20 @@ struct State {
     skew: Option<Skew>,
     /// Why the agent's frames were refused: the session ends as lost, even after EXIT.
     refused: Option<String>,
+    /// The capabilities agreed at the agent's HELLO.
+    agreed: Option<u64>,
+    /// CRED_NEEDED's server, until it is answered (change git-source G7).
+    cred_needed: Option<String>,
+    /// COMMIT: what the agent built, or why not (G6).
+    commit: Option<CommitReply>,
+}
+
+impl Shared {
+    /// A line of acola's on stderr, in order with the build's output.
+    fn say(&self, line: String) {
+        let cost = size_of::<(Stream, Vec<u8>)>() + line.len();
+        self.output.push((Stream::Stderr, line.into_bytes()), cost);
+    }
 }
 
 struct Shared {
@@ -645,6 +686,9 @@ fn run_with(
             hello_sent: None,
             skew: None,
             refused: None,
+            agreed: None,
+            cred_needed: None,
+            commit: None,
         }),
         cv: Condvar::new(),
         read_only: p.read_only,
@@ -753,6 +797,31 @@ fn run_with(
         lanes: p.dial.is_some().then_some(p.lanes),
     }));
     let mut dial = p.dial;
+    // A commit: fetched and checked out before RUN, which follows its `.acola`.
+    let mut built = None;
+    if let Some(g) = p.git.take() {
+        match git_start(&out, &shared, &h, g, &signal) {
+            Ok((b, plan)) => {
+                p.outputs = plan.outputs;
+                p.pull_files = plan.pull_files;
+                if let Some(on) = plan.same_path {
+                    p.same_path_explicit = true;
+                    if !on {
+                        p.same_path = None;
+                    }
+                }
+                built = Some(b);
+            }
+            // The session ends as an EXIT would end it.
+            Err(why) => {
+                lock(&shared.state).exit = Some(Exited {
+                    end: End::Refused(why),
+                    stats: Vec::new(),
+                    waits: None,
+                })
+            }
+        }
+    }
     let cwd = push_path(&p.tree, &*served, &p.cwd)?;
     let argv: Vec<&[u8]> = p.argv.iter().map(|a| a.as_bytes()).collect();
     let env = p
@@ -767,38 +836,40 @@ fn run_with(
         .map(|f| (f.text(), pull_kind(f.kind)))
         .collect();
     let started = Instant::now();
-    out.send(&LocalMsg::Run(Run {
-        argv,
-        cwd,
-        env,
-        umask: Some(p.umask),
-        log_waits: p.log_waits.then_some(true),
-        same_path: p.same_path.as_ref().map(|s| s.as_os_str().as_bytes()),
-        same_path_explicit: p.same_path_explicit.then_some(true),
-        host_overlay: p.host_overlay.then_some(true),
-        // Sent whenever `.acola` loaded: it tells the agent this client sends its outputs.
-        overlay: p.outputs.known.then_some(p.outputs.overlay),
-        overlay_explicit: p.outputs.overlay_explicit.then_some(true),
-        outputs: (!p.outputs.dirs.is_empty()).then(|| {
-            p.outputs
-                .dirs
-                .iter()
-                .map(|d| d.as_os_str().as_bytes())
-                .collect()
-        }),
-        output_globs: (!p.outputs.globs.is_empty())
-            .then(|| p.outputs.globs.iter().map(|g| g.as_bytes()).collect()),
-        pull_files: (!pull_text.is_empty()).then(|| {
-            (pull_text.iter())
-                .map(|(t, kind)| PullFile {
-                    pattern: t.as_bytes(),
-                    kind: *kind,
-                })
-                .collect()
-        }),
-    }));
-    if let Some(w) = &mut walk {
-        w.start(to_agent, waiting, p.breadth)?;
+    if lock(&shared.state).exit.is_none() {
+        out.send(&LocalMsg::Run(Run {
+            argv,
+            cwd,
+            env,
+            umask: Some(p.umask),
+            log_waits: p.log_waits.then_some(true),
+            same_path: p.same_path.as_ref().map(|s| s.as_os_str().as_bytes()),
+            same_path_explicit: p.same_path_explicit.then_some(true),
+            host_overlay: p.host_overlay.then_some(true),
+            // Sent whenever `.acola` loaded: it tells the agent this client sends its outputs.
+            overlay: p.outputs.known.then_some(p.outputs.overlay),
+            overlay_explicit: p.outputs.overlay_explicit.then_some(true),
+            outputs: (!p.outputs.dirs.is_empty()).then(|| {
+                p.outputs
+                    .dirs
+                    .iter()
+                    .map(|d| d.as_os_str().as_bytes())
+                    .collect()
+            }),
+            output_globs: (!p.outputs.globs.is_empty())
+                .then(|| p.outputs.globs.iter().map(|g| g.as_bytes()).collect()),
+            pull_files: (!pull_text.is_empty()).then(|| {
+                (pull_text.iter())
+                    .map(|(t, kind)| PullFile {
+                        pattern: t.as_bytes(),
+                        kind: *kind,
+                    })
+                    .collect()
+            }),
+        }));
+        if let Some(w) = &mut walk {
+            w.start(to_agent, waiting, p.breadth)?;
+        }
     }
 
     // Until EXIT or the end of the link, forwarding signals. A second signal ends the session
@@ -989,7 +1060,85 @@ fn run_with(
         elapsed,
         lanes,
         skew,
+        built,
     })
+}
+
+/// Starts a git build (change git-source G6, G7): GIT once the agent's HELLO agreed on it, a
+/// credential when the agent asks for one for the repository's server, then the plan from
+/// COMMIT's `.acola`. The error is why the build does not start.
+fn git_start(
+    out: &Out,
+    shared: &Shared,
+    h: &acola_link::io::Handle,
+    g: GitStart,
+    signal: &impl Fn() -> Option<SigNum>,
+) -> std::result::Result<(crate::git::Built, crate::git::Plan), String> {
+    let server = crate::git::server_of(&g.url)?.to_string();
+    let lost = |h: &acola_link::io::Handle| {
+        h.stopped()
+            .then(|| "the connection ended before the build".to_string())
+    };
+    let mut st = lock(&shared.state);
+    let mut sent = false;
+    loop {
+        if let Some(why) = lost(h) {
+            return Err(why);
+        }
+        if signal().is_some() {
+            return Err("interrupted before the build".into());
+        }
+        match st.agreed {
+            None => {}
+            Some(caps) if caps & acola_proto::hello::caps::GIT == 0 => {
+                return Err(format!(
+                    "the agent on {0} does not build commits; update it with acola --install {0}",
+                    g.host
+                ));
+            }
+            Some(_) if !sent => {
+                out.send(&LocalMsg::Git(GitSource {
+                    url: g.url.as_bytes(),
+                    rev: g.rev.as_bytes(),
+                }));
+                sent = true;
+            }
+            Some(_) => {}
+        }
+        if let Some(asked) = st.cred_needed.take() {
+            drop(st);
+            // Only the repository's server gets one.
+            let login = match asked == server {
+                true => (g.credential)()?,
+                false => None,
+            };
+            out.send(&LocalMsg::Cred(Cred {
+                server: asked.as_bytes(),
+                login: login.as_ref().map(|l| Login {
+                    user: &l.user,
+                    secret: SecretBytes(&l.secret),
+                }),
+            }));
+            drop(login);
+            st = lock(&shared.state);
+            continue;
+        }
+        if let Some(reply) = st.commit.take() {
+            drop(st);
+            let (built, config) = reply?;
+            let plan = (g.plan)(config.as_deref())?;
+            // A branch or tag: the commit it named now (G1).
+            if built.hash != g.rev.to_ascii_lowercase() {
+                shared.say(format!("acola: {} is {}\n", g.rev, built.hash));
+            }
+            return Ok((built, plan));
+        }
+        st = shared
+            .cv
+            .wait_timeout(st, Duration::from_millis(20))
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
 }
 
 /// Starts an extra lane: its frames are result data only (D4), handled as lane 0's are.
@@ -1060,6 +1209,8 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
     match msg {
         RemoteMsg::Hello(hello) => {
             let agreed = acola_proto::hello::settle::<LocalMsg>(&hello.head, hello.decodes)?;
+            lock(&s.state).agreed = Some(agreed.capabilities);
+            s.cv.notify_all();
             // An agent without the mode runs every build plain and never says so: no result
             // needs a sync (journal operations start at 1).
             if !agreed.has(acola_proto::hello::caps::OVERLAY) {
@@ -1089,12 +1240,32 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
                 };
                 // Before the build's output, which comes after HELLO.
                 if let Some(w) = skew.and_then(|k| k.warning()) {
-                    let cost = size_of::<(Stream, Vec<u8>)>() + w.len();
-                    s.output.push((Stream::Stderr, w.into_bytes()), cost);
+                    s.say(w);
                 }
             }
         }
         RemoteMsg::Plain(p) => s.plain_after.store(p.after, Ordering::Relaxed),
+        RemoteMsg::CredNeeded(c) => {
+            lock(&s.state).cred_needed = Some(String::from_utf8_lossy(c.server).into_owned());
+            s.cv.notify_all();
+        }
+        RemoteMsg::Commit(c) => {
+            let reply = match c.error {
+                Some(e) => Err(String::from_utf8_lossy(e).into_owned()),
+                None => Ok((
+                    crate::git::Built {
+                        hash: String::from_utf8_lossy(c.hash).into_owned(),
+                        fetched: c.fetched,
+                        fetch_ms: c.fetch_ms,
+                        checkout_ms: c.checkout_ms,
+                        rewritten: c.rewritten,
+                    },
+                    c.config.map(<[u8]>::to_vec),
+                )),
+            };
+            lock(&s.state).commit = Some(reply);
+            s.cv.notify_all();
+        }
         RemoteMsg::Exit(e) => {
             let mut g = lock(&s.state);
             let stats = e
@@ -1477,6 +1648,7 @@ mod tests {
             dial: None,
             outputs: Outputs::default(),
             temp_log: None,
+            git: None,
         }
     }
 
@@ -2620,11 +2792,13 @@ mod tests {
             elapsed: Duration::ZERO,
             lanes: None,
             skew: None,
+            built: None,
         };
         let exit = |code, signal| End::Exit { code, signal };
         assert_eq!(o(exit(Some(2), None), vec![]).code(), 2);
         assert_eq!(o(exit(None, Some(9)), vec![]).code(), 137);
         assert_eq!(o(End::Lost("x".into()), vec![]).code(), 255);
+        assert_eq!(o(End::Refused("x".into()), vec![]).code(), 255);
         let f = Failure {
             seq: 1,
             errno: 5,
@@ -2728,5 +2902,198 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A git build against a fake agent (change git-source): the client's half of HELLO, GIT,
+    /// CRED_NEEDED and COMMIT, then RUN from the commit's plan.
+    struct GitRun {
+        h: Handle,
+        rx: mpsc::Receiver<(u8, Vec<u8>)>,
+        link: Link,
+        client: std::thread::JoinHandle<Outcome>,
+    }
+
+    const MARKER: &[u8] = b"tok-MARKER-4711";
+
+    fn git_run(tree: &Path, trace: Option<File>, stderr: Sink, agent_caps: u64) -> GitRun {
+        let mut p = params(tree, false);
+        p.cwd = PathBuf::new();
+        p.trace = trace;
+        p.git = Some(GitStart {
+            url: "https://h:1/o/r".into(),
+            rev: "main".into(),
+            host: "bh".into(),
+            credential: Box::new(|| {
+                Ok(Some(crate::git::Login {
+                    user: b"u".to_vec().into(),
+                    secret: MARKER.to_vec().into(),
+                }))
+            }),
+            plan: Box::new(|config| {
+                assert_eq!(config, Some(&b"x = 1"[..]));
+                Ok(crate::git::Plan {
+                    outputs: Outputs {
+                        known: true,
+                        dirs: vec!["target".into()],
+                        ..Outputs::default()
+                    },
+                    ..Default::default()
+                })
+            }),
+        });
+        let (from_agent, to_client) = io::pipe().unwrap();
+        let (from_client, to_agent) = io::pipe().unwrap();
+        let (h, rx, link) = agent(from_client, to_client);
+        let client = std::thread::spawn(move || {
+            run_with(
+                p,
+                from_agent,
+                to_agent,
+                Box::new(Sink::default()),
+                Box::new(stderr),
+                || None,
+                Hooks::default(),
+            )
+            .unwrap()
+        });
+        next(&rx, "HELLO");
+        h.send(Job::message(&RemoteMsg::Hello(RemoteHello {
+            head: HelloHead::ours(agent_caps),
+            system: b"linux",
+            arch: b"x86_64",
+            cpu: 0,
+            cache: None,
+            staging_free: 1 << 30,
+            lane_token: None,
+            decodes: acola_proto::hello::decodes::<LocalMsg>(),
+            lane_socket: None,
+            time: None,
+        })));
+        GitRun {
+            h,
+            rx,
+            link,
+            client,
+        }
+    }
+
+    fn commit<'a>(hash: &'a [u8], error: Option<&'a [u8]>) -> RemoteMsg<'a> {
+        RemoteMsg::Commit(acola_proto::Commit {
+            hash,
+            config: Some(b"x = 1"),
+            error,
+            fetched: Some(5),
+            fetch_ms: 7,
+            checkout_ms: 3,
+            rewritten: 2,
+        })
+    }
+
+    #[test]
+    fn a_git_build_asks_for_its_commit_then_runs() {
+        let t = tempfile::tempdir().unwrap();
+        let trace_path = t.path().join("trace");
+        let tree = t.path().join("r");
+        std::fs::create_dir(&tree).unwrap();
+        let stderr = Sink::default();
+        let g = git_run(
+            &tree,
+            Some(File::create(&trace_path).unwrap()),
+            stderr.clone(),
+            OFFER,
+        );
+        let body = next(&g.rx, "GIT");
+        let LocalMsg::Git(src) = decode("GIT", &body) else {
+            unreachable!()
+        };
+        assert_eq!((src.url, src.rev), (&b"https://h:1/o/r"[..], &b"main"[..]));
+        // Another server gets no credential; the repository's gets it.
+        for (server, has) in [(&b"evil:1"[..], false), (&b"h:1"[..], true)] {
+            g.h.send(Job::message(&RemoteMsg::CredNeeded(
+                acola_proto::CredNeeded { server },
+            )));
+            let body = next(&g.rx, "CRED");
+            let LocalMsg::Cred(c) = decode("CRED", &body) else {
+                unreachable!()
+            };
+            assert_eq!(c.server, server);
+            assert_eq!(c.login.is_some(), has);
+            if let Some(l) = c.login {
+                assert_eq!((l.user, l.secret.0), (&b"u"[..], MARKER));
+            }
+        }
+        let hash = "ab".repeat(20);
+        g.h.send(Job::message(&commit(hash.as_bytes(), None)));
+        let body = next(&g.rx, "RUN");
+        let LocalMsg::Run(run) = decode("RUN", &body) else {
+            unreachable!()
+        };
+        assert_eq!(run.outputs, Some(vec![&b"target"[..]]));
+        assert_eq!(run.argv, [&b"make"[..]]);
+        g.h.send(Job::message(&RemoteMsg::Exit(Exit {
+            code: Some(0),
+            signal: None,
+            stats: vec![],
+            cache: None,
+            waits: None,
+        })));
+        g.h.close();
+        let o = g.client.join().unwrap();
+        let _ = g.link.join();
+        assert_eq!(o.code(), 0);
+        let built = o.built.unwrap();
+        assert_eq!(
+            (built.hash, built.fetched, built.rewritten),
+            (hash.clone(), Some(5), 2)
+        );
+        let err = String::from_utf8(stderr.bytes()).unwrap();
+        assert!(err.contains(&format!("acola: main is {hash}")), "{err}");
+        // The trace names CRED, never its contents.
+        let trace = std::fs::read(&trace_path).unwrap();
+        let text = String::from_utf8_lossy(&trace);
+        assert!(text.contains(" CRED "), "{text}");
+        assert!(!trace.windows(MARKER.len()).any(|w| w == MARKER));
+    }
+
+    #[test]
+    fn a_commit_the_agent_could_not_get_stops_before_run() {
+        let t = tempfile::tempdir().unwrap();
+        let g = git_run(t.path(), None, Sink::default(), OFFER);
+        next(&g.rx, "GIT");
+        g.h.send(Job::message(&commit(
+            b"",
+            Some(b"h:1 has no branch or tag main"),
+        )));
+        let o = g.client.join().unwrap();
+        let sent: Vec<&str> = (g.rx.try_iter())
+            .map(|(ty, b)| LocalMsg::decode(ty, &b).unwrap().name())
+            .collect();
+        g.h.close();
+        let _ = g.link.join();
+        assert_eq!(o.end, End::Refused("h:1 has no branch or tag main".into()));
+        assert_eq!(o.code(), 255);
+        assert!(!sent.contains(&"RUN"), "{sent:?}");
+    }
+
+    #[test]
+    fn an_agent_without_git_is_named_with_its_update() {
+        let t = tempfile::tempdir().unwrap();
+        let g = git_run(
+            t.path(),
+            None,
+            Sink::default(),
+            OFFER & !acola_proto::hello::caps::GIT,
+        );
+        let o = g.client.join().unwrap();
+        let sent: Vec<&str> = (g.rx.try_iter())
+            .map(|(ty, b)| LocalMsg::decode(ty, &b).unwrap().name())
+            .collect();
+        g.h.close();
+        let _ = g.link.join();
+        let End::Refused(why) = &o.end else {
+            panic!("{:?}", o.end)
+        };
+        assert!(why.contains("acola --install bh"), "{why}");
+        assert!(!sent.contains(&"GIT") && !sent.contains(&"RUN"), "{sent:?}");
     }
 }

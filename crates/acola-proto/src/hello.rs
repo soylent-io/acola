@@ -32,6 +32,7 @@ pub const OFFER: u64 = caps::ZSTD
     | caps::LANES
     | caps::OVERLAY
     | caps::PACED_READS
+    | caps::GIT
     | caps::DELTA;
 
 /// Capability bits in HELLO. A peer ignores bits it does not know.
@@ -43,6 +44,7 @@ pub mod caps {
     pub const KEPT_OUTPUTS: u64 = 1 << 4;
     pub const OVERLAY: u64 = 1 << 5;
     pub const PACED_READS: u64 = 1 << 6;
+    pub const GIT: u64 = 1 << 7;
     pub const DELTA: u64 = 1 << 8;
 }
 
@@ -70,6 +72,11 @@ pub const CAPABILITIES: &[(u64, &str, &str)] = &[
         caps::PACED_READS,
         "PACED_READS",
         "a READ's reply in C2L may come in parts of a chunk and on an extra lane (separate-flows F5)",
+    ),
+    (
+        caps::GIT,
+        "GIT",
+        "builds of a repository's commit: GIT, CRED_NEEDED, CRED, COMMIT (git-source G6)",
     ),
     (
         caps::DELTA,

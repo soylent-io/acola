@@ -330,6 +330,45 @@ delta_checks() {
 		sh -c '[ "$(head -c 1 "$1")" = X ] && cmp -s -i 1 "$1" "$2"' - "$d/big.bin" "$tmp/delta.old"
 }
 
+# Builds of a commit without a local clone (change git-source), from a small public
+# repository: a commit and its child, which changes its one source file.
+git_repo=antirez/kilo
+git_a=69c3ce609d1e8df3956cba6db3d296a7cf3af3de
+git_b=323d93b29bd89a2cb446de90c4ed4fea1764176e
+git_checks() {
+	if $proto; then
+		skip "git source" "prototype: no --git"
+		return
+	fi
+	g=$tmp/git-out
+	# gitrun REV OUT CMD: a build of the commit into OUT, with --stats.
+	# shellcheck disable=SC2086
+	gitrun() { (cd "$tmp" && timeout $tkill 300 "$rb" --stats --git "$git_repo@$1" --out "$2" "$host" sh -c "$3"); }
+	sum() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
+	build="$mk && sha256sum kilo"
+	gitrun $git_a "$g" "$build" >"$tmp/git1.log" 2>&1
+	rc=$?
+	check "git: a commit builds without a clone (exit $rc)" test "$rc" -eq 0
+	check "git: its result comes back" exe "$g/kilo"
+	check "git: the first build fetches" grep -q "git: $git_a, fetched" "$tmp/git1.log"
+	check "git: the result is the host's" grep -q "^$(sum "$g/kilo")  kilo" "$tmp/git1.log"
+	check "git: no source file comes back" test ! -e "$g/kilo.c" -a ! -e "$g/Makefile"
+	gitrun $git_a "$g" "$build" >"$tmp/git2.log" 2>&1
+	check "git: a rebuild fetches nothing" grep -q "git: $git_a, cached" "$tmp/git2.log"
+	check "git: a rebuild builds nothing" grep -q "Nothing to be done\|is up to date" "$tmp/git2.log"
+	gitrun $git_b "$g" "$build" >"$tmp/git3.log" 2>&1
+	check "git: the next commit rewrites its one changed file" grep -q "git: $git_b, fetched .*, 1 files rewritten" "$tmp/git3.log"
+	check "git: the next commit is rebuilt and comes back" grep -q "^$(sum "$g/kilo")  kilo" "$tmp/git3.log"
+	short=$(echo $git_a | cut -c1-10)
+	gitrun "$short" "$tmp/git-short" true >"$tmp/git4.log" 2>&1
+	check "git: an abbreviated hash is refused" grep -q "give the full commit hash" "$tmp/git4.log"
+	gitrun master "$tmp/git-branch" true >"$tmp/git5.log" 2>&1
+	check "git: a branch's commit is named" grep -q "acola: master is [0-9a-f]\{40\}" "$tmp/git5.log"
+	for d in git-short git-branch git-out; do (cd "$tmp/$d" && "$rb" --forget "$host") >/dev/null 2>&1; done
+	left=$(remote "grep -lx 'https://github.com/$git_repo' ~/.acola/git/*/acola-url 2>/dev/null | wc -l" | tr -d ' ')
+	check "git: --forget removes the checkout and the cache" test "$left" = 0
+}
+
 go_checks() {
 	run hello-go "$host" sh -c 'command -v go >/dev/null || exit 99; go build -o bin/hello .' 2>/dev/null
 	if [ $? -eq 99 ]; then skip "Go build" "no go on $host"; else
@@ -353,7 +392,7 @@ lang_checks() { # lang_checks NAME TOOL
 set -m
 ( workspace_checks; : >"$tmp/group0.end" ) | tee "$tmp/group0.out" &
 n=0
-for g in hello_c_checks output_checks overlay_checks delta_checks go_checks "lang_checks rust cargo" "lang_checks java mvn"; do
+for g in hello_c_checks output_checks overlay_checks delta_checks git_checks go_checks "lang_checks rust cargo" "lang_checks java mvn"; do
 	n=$((n + 1))
 	( $g; : >"$tmp/group$n.end" ) >"$tmp/group$n.out" 2>&1 &
 done

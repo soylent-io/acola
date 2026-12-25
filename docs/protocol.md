@@ -94,6 +94,7 @@ This build: protocol 1, accepting peers from 1.
 | `0x10` | KEPT_OUTPUTS | kept outputs (D25) |
 | `0x20` | OVERLAY | the overlay mode, and PLAIN when the build runs without it (overlay-mode V1, V5) |
 | `0x40` | PACED_READS | a READ's reply in C2L may come in parts of a chunk and on an extra lane (separate-flows F5) |
+| `0x80` | GIT | builds of a repository's commit: GIT, CRED_NEEDED, CRED, COMMIT (git-source G6) |
 | `0x100` | DELTA | delta copy-back: SIGNATURE, DELTA, DELTA_END (delta-copy-back D3) |
 
 | CPU bit | Name | Meaning |
@@ -106,14 +107,14 @@ Strictly ordered within a direction. Within a class: shortest remaining first, t
 
 | Class | Bulk | Messages | Purpose |
 |---|---|---|---|
-| C0 |  | HELLO, ACK, PING, PONG, BYE, CONNECT, AUTH, RUN, SIGNAL, CACHE_DELTA, INVAL, APPLIED, DELTA_END | control: drives the other side's pacing and correctness; tiny |
+| C0 |  | HELLO, ACK, PING, PONG, BYE, CONNECT, AUTH, RUN, SIGNAL, CACHE_DELTA, INVAL, APPLIED, DELTA_END, GIT, CRED | control: drives the other side's pacing and correctness; tiny |
 | C1 |  | DIR, ENTRY, ATTR, VALID, ERR | demand metadata: a process is blocked; metadata unblocks further lookups |
 | C2 |  | DATA | demand data: a process is blocked |
 | C2L | yes |  | demand data too large to send whole: DATA answering a READ, paced, cut into bulk frames with PACED_READS (separate-flows F5) |
 | C3 | yes | DIR, PLAN | predicted metadata: cheapest bytes, highest hit value |
 | C4 | yes | DATA, SIGNATURE | predicted data within the horizon (D12) |
 | C5 | yes |  | speculative: pushes below the confidence threshold, only into idle bandwidth; the predictor demotes C4 pushes here |
-| U0 |  | HELLO, ACK, PING, PONG, BYE, AUTH, EXIT, PLAIN | control |
+| U0 |  | HELLO, ACK, PING, PONG, BYE, AUTH, EXIT, PLAIN, CRED_NEEDED, COMMIT | control |
 | U1 |  | IO, GETDIR, LOOKUP, GETATTR, READ, PROMOTE, VALIDATE | demand: a process is blocked, or the user watches its output (D21) |
 | U2 |  | TOUCH, HAVE, DECLINE | hints: steer pushes; worthless when late, harmless when lost |
 | U3 | yes | CREATE, MKDIR, SYMLINK, LINK, UNLINK, RMDIR, RENAME, SETATTR, CLOSE_WRITE | journal: ordered, small |
@@ -144,6 +145,8 @@ Strictly ordered within a direction. Within a class: shortest remaining first, t
 | `0x20` | PLAN | C3 | `Plan` | yes |
 | `0x38` | SIGNATURE | C4 | `Signature` | no |
 | `0x39` | DELTA_END | C0 | `DeltaEnd` | no |
+| `0x50` | GIT | C0 | `GitSource` | no |
+| `0x51` | CRED | C0 | `Cred` | no |
 
 ### 0x01 HELLO
 
@@ -403,6 +406,28 @@ Class C0, body `DeltaEnd`.
 | `content` | u64 |  |
 | `refetch` | bool |  |
 
+### 0x50 GIT
+
+A build of a repository's commit, which the agent fetches itself (change git-source G1, G6). Sent after HELLO, before RUN. Codes 0x50 and up: change git-source.
+
+Class C0, body `GitSource`.
+
+| Field | Encoding | Notes |
+|---|---|---|
+| `url` | bytes | An `https://` URL without a user or password. |
+| `rev` | bytes | A full commit hash, a branch or a tag. |
+
+### 0x51 CRED
+
+The answer to CRED_NEEDED (G7).
+
+Class C0, body `Cred`.
+
+| Field | Encoding | Notes |
+|---|---|---|
+| `server` | bytes | CRED_NEEDED's server. |
+| `login` | option of [`Login`](#login) | None: the client has no credential for it. |
+
 ## Messages, remote → local
 
 | Code | Message | Class | Body | Required |
@@ -436,6 +461,8 @@ Class C0, body `DeltaEnd`.
 | `0x38` | CLOSE_WRITE | U3 | `CloseWrite` | yes |
 | `0x40` | WDATA | U4 | `WData` | yes |
 | `0x48` | DELTA | U4 | `Delta` | no |
+| `0x50` | CRED_NEEDED | U0 | `CredNeeded` | no |
+| `0x51` | COMMIT | U0 | `Commit` | no |
 
 ### 0x01 HELLO
 
@@ -780,6 +807,32 @@ Class U4, body `Delta`.
 | `offset` | u64 | Where the first piece starts in the content. |
 | `pieces` | list of [`DeltaPiece`](#deltapiece) |  |
 
+### 0x50 CRED_NEEDED
+
+The server refused an anonymous fetch: the agent asks for a credential, once (G7). Codes 0x50 and up: change git-source.
+
+Class U0, body `CredNeeded`.
+
+| Field | Encoding | Notes |
+|---|---|---|
+| `server` | bytes | `HOST` or `HOST:PORT` of the URL. |
+
+### 0x51 COMMIT
+
+The commit GIT resolved to, checked out, or why not (G6). RUN may follow it.
+
+Class U0, body `Commit`.
+
+| Field | Encoding | Notes |
+|---|---|---|
+| `hash` | bytes | The full commit hash, in hex; empty with an error. |
+| `config` | option of bytes | The commit's `.acola`; none when it has none. |
+| `error` | option of bytes | Why the build cannot run; none when it can. |
+| `fetched` | option of u64 | Bytes fetched; none when the commit was in the cache (G9). |
+| `fetch_ms` | u64 | Milliseconds the fetch and the checkout took. |
+| `checkout_ms` | u64 |  |
+| `rewritten` | u64 | Files the checkout wrote. |
+
 ## Records
 
 Records appear inside messages, encoded field by field.
@@ -986,6 +1039,15 @@ What a peer offers; the first field of both HELLOs. Its layout never changes, so
 | `min_version` | u32 | Oldest peer protocol version accepted. |
 | `release` | bytes | Release, e.g. `0.1.0`, for error messages. |
 | `capabilities` | u64 | Capability bits offered (`hello::CAPABILITIES`). |
+
+### Login
+
+A user name and its secret, for one server (change git-source G7).
+
+| Field | Encoding | Notes |
+|---|---|---|
+| `user` | bytes |  |
+| `secret` | secret bytes |  |
 
 ## Enums
 
