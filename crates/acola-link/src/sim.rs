@@ -275,6 +275,78 @@ struct Cross {
     cut_until: Duration,
 }
 
+/// One direction of a TCP connection with CUBIC: losses halt nothing but arrive a round trip late,
+/// and hold back what was sent after them.
+struct Tcp {
+    window: f64,
+    threshold: f64,
+    in_flight: usize,
+    acks: VecDeque<(Duration, usize)>,
+    cut_until: Duration,
+    /// CUBIC's epoch: the window before the last cut, and when that was.
+    w_max: f64,
+    epoch: Duration,
+    out: VecDeque<(Duration, usize, Vec<u8>)>,
+}
+
+impl Tcp {
+    fn new() -> Tcp {
+        Tcp {
+            window: 10.0 * SEGMENT as f64,
+            threshold: f64::MAX,
+            in_flight: 0,
+            acks: VecDeque::new(),
+            cut_until: Duration::ZERO,
+            w_max: 0.0,
+            epoch: Duration::ZERO,
+            out: VecDeque::new(),
+        }
+    }
+
+    fn acked(&mut self, now: Duration, rtt: f64) {
+        let seg = SEGMENT as f64;
+        while self.acks.front().is_some_and(|a| a.0 <= now) {
+            let n = self.acks.pop_front().unwrap().1;
+            let limited = 2 * self.in_flight >= self.window as usize;
+            self.in_flight -= n;
+            if !limited {
+                continue;
+            }
+            if self.window < self.threshold {
+                self.window += n as f64;
+                continue;
+            }
+            let t = now.saturating_sub(self.epoch).as_secs_f64();
+            let k = (self.w_max / seg * 0.3 / 0.4).cbrt();
+            let cubic = (0.4 * (t + rtt - k).powi(3)) * seg + self.w_max;
+            let reno = 0.7 * self.w_max + 0.53 * t / rtt * seg;
+            let target = cubic.max(reno).min(1.5 * self.window);
+            if target > self.window {
+                self.window += (target - self.window) * n as f64 / self.window;
+            }
+        }
+    }
+
+    fn cut(&mut self, now: Duration, rtt: Duration) {
+        if now >= self.cut_until {
+            self.w_max = self.window;
+            self.window = (0.7 * self.window).max(2.0 * SEGMENT as f64);
+            self.threshold = self.window;
+            self.epoch = now;
+            self.cut_until = now + rtt;
+        }
+    }
+}
+
+/// TCP for every connection of a [`Bottleneck`]: its queue holds (connection, lane, segment,
+/// lost, dropped).
+struct TcpNet {
+    conns: Vec<Tcp>,
+    loss: f64,
+    rng: Rng,
+    queue: VecDeque<(usize, usize, Vec<u8>, bool, bool)>,
+}
+
 /// The lane number of a [`Cross`] flow's segments.
 const CROSS: usize = usize::MAX;
 
@@ -292,6 +364,7 @@ struct Bottleneck {
     cross: Option<Cross>,
     /// Acknowledgements on their way back to the [`Cross`] flow.
     cross_acks: VecDeque<Duration>,
+    tcp: Option<TcpNet>,
 }
 
 impl Bottleneck {
@@ -323,7 +396,78 @@ impl Bottleneck {
         }
     }
 
-    fn feed(&mut self, bufs: &mut [Buffer], next: &mut usize) {
+    fn feed_tcp(&mut self, now: Duration, bufs: &mut [Buffer], next: &mut usize) {
+        let t = self.tcp.as_mut().unwrap();
+        let n = bufs.len();
+        t.conns.resize_with(n, Tcp::new);
+        let rtt = 2 * self.delay + Duration::from_secs_f64(self.queued as f64 / self.rate);
+        t.conns
+            .iter_mut()
+            .for_each(|c| c.acked(now, rtt.as_secs_f64()));
+        let mut idle = 0;
+        while idle < n {
+            let i = *next % n;
+            *next = (*next + 1) % n;
+            let (b, c) = (&mut bufs[i], &mut t.conns[i]);
+            let len = SEGMENT.min(b.queued);
+            if len == 0 || c.in_flight + len > c.window as usize {
+                idle += 1;
+                continue;
+            }
+            idle = 0;
+            let (lane, seg) = b.take();
+            c.in_flight += seg.len();
+            let dropped = self.queued + seg.len() > self.limit;
+            let random = (t.rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+            let lost = dropped || random < t.loss;
+            if lost {
+                c.cut(now, rtt);
+            }
+            if !dropped {
+                self.queued += seg.len();
+            }
+            t.queue.push_back((i, lane, seg, lost, dropped));
+        }
+    }
+
+    fn transmit_tcp(&mut self, now: Duration, dt: Duration) {
+        let t = self.tcp.as_mut().unwrap();
+        self.budget = (self.budget + self.rate * dt.as_secs_f64())
+            .min(self.rate * dt.as_secs_f64() + SEGMENT as f64);
+        while let Some((_, _, seg, _, dropped)) = t.queue.front() {
+            if !dropped && self.budget < seg.len() as f64 {
+                break;
+            }
+            let (i, lane, seg, lost, dropped) = t.queue.pop_front().unwrap();
+            if !dropped {
+                self.budget -= seg.len() as f64;
+                self.queued -= seg.len();
+            }
+            let c = &mut t.conns[i];
+            c.acks.push_back((now + 2 * self.delay, seg.len()));
+            let mut at = now + self.delay;
+            if lost {
+                at += 2 * self.delay + Duration::from_secs_f64(self.queued as f64 / self.rate);
+            }
+            if let Some(last) = c.out.back() {
+                at = at.max(last.0);
+            }
+            c.out.push_back((at, lane, seg));
+        }
+        if t.queue.is_empty() {
+            self.budget = self.budget.min(SEGMENT as f64);
+        }
+        for c in &mut t.conns {
+            while c.out.front().is_some_and(|o| o.0 <= now) {
+                self.flight.push_back(c.out.pop_front().unwrap());
+            }
+        }
+    }
+
+    fn feed(&mut self, now: Duration, bufs: &mut [Buffer], next: &mut usize) {
+        if self.tcp.is_some() {
+            return self.feed_tcp(now, bufs, next);
+        }
         let n = bufs.len();
         let mut idle = 0;
         while idle < n {
@@ -343,6 +487,9 @@ impl Bottleneck {
     }
 
     fn transmit(&mut self, now: Duration, dt: Duration) {
+        if self.tcp.is_some() {
+            return self.transmit_tcp(now, dt);
+        }
         self.budget = (self.budget + self.rate * dt.as_secs_f64())
             .min(self.rate * dt.as_secs_f64() + SEGMENT as f64);
         while let Some((_, seg)) = self.queue.front() {
@@ -402,6 +549,7 @@ impl<L: App, R: App> Net<L, R> {
             flight: VecDeque::new(),
             cross: None,
             cross_acks: VecDeque::new(),
+            tcp: None,
         };
         Net {
             now: Duration::ZERO,
@@ -425,6 +573,18 @@ impl<L: App, R: App> Net<L, R> {
             in_flight: 0,
             cut_until: Duration::ZERO,
         });
+    }
+
+    /// Every connection is a TCP connection from now on, `loss` of its segments lost.
+    pub fn use_tcp(&mut self, loss: f64) {
+        for (b, seed) in [(&mut self.up, 0x51), (&mut self.down, 0x52)] {
+            b.tcp = Some(TcpNet {
+                conns: Vec::new(),
+                loss,
+                rng: Rng(seed),
+                queue: VecDeque::new(),
+            });
+        }
     }
 
     /// The path's round trip from now on.
@@ -507,8 +667,8 @@ impl<L: App, R: App> Net<L, R> {
                 )?;
             }
             self.up.feed_cross(now);
-            self.up.feed(&mut self.up_bufs, &mut self.next.0);
-            self.down.feed(&mut self.down_bufs, &mut self.next.1);
+            self.up.feed(now, &mut self.up_bufs, &mut self.next.0);
+            self.down.feed(now, &mut self.down_bufs, &mut self.next.1);
             self.up.transmit(now, self.step);
             self.down.transmit(now, self.step);
             while self.up.flight.front().is_some_and(|f| f.0 <= now) {
@@ -922,8 +1082,10 @@ mod tests {
         /// Which large replies are bulk (task 1.5).
         rule: Rule,
         /// The bulk lane's outstanding bytes and rate estimate, for the rule.
-        bulk_outstanding: u64,
-        bulk_rate: Option<f64>,
+        bulk_outstanding: [u64; 4],
+        bulk_rate: [Option<f64>; 4],
+        /// Small reads only in the first 3 s of every 10.
+        spells: bool,
         /// Bytes of a small read.
         size: u64,
         req: u64,
@@ -944,6 +1106,8 @@ mod tests {
     struct End {
         s: Shared,
         bulk: bool,
+        /// Which bulk lane.
+        index: usize,
         content: Vec<u8>,
     }
 
@@ -991,8 +1155,11 @@ mod tests {
                 let queued: usize = s.replies.iter().map(Job::remaining).sum();
                 let outstanding = p.in_flight()
                     + (out.queued(Class::C2) + out.queued(Class::C4) + queued) as u64
-                    + s.bulk_outstanding;
-                let rate = crate::pace::larger_rate(p.rate(), s.bulk_rate);
+                    + s.bulk_outstanding.iter().sum::<u64>();
+                let rate = s
+                    .bulk_rate
+                    .into_iter()
+                    .fold(p.rate(), crate::pace::larger_rate);
                 // Size decides per chunk, Budget per READ.
                 let bulk_read = s.rule.bulk(r.length, outstanding, rate, p.rtt());
                 let mut at = r.offset;
@@ -1060,18 +1227,23 @@ mod tests {
             let mut s = self.s.borrow_mut();
             if !self.content.is_empty() {
                 if self.bulk || !s.lanes {
-                    s.replies.drain(..).for_each(|j| out.send(j));
+                    while !s.replies.is_empty() && (!self.bulk || out.queued(Class::C4) < 64 << 10)
+                    {
+                        out.send(s.replies.remove(0));
+                    }
                 }
                 if self.bulk {
-                    s.bulk_outstanding = out.pacer().in_flight() + out.queued(Class::C4) as u64;
-                    s.bulk_rate = out.pacer().rate();
+                    let i = self.index;
+                    s.bulk_outstanding[i] = out.pacer().in_flight() + out.queued(Class::C4) as u64;
+                    s.bulk_rate[i] = out.pacer().rate();
                 }
                 return;
             }
             if self.bulk {
                 return;
             }
-            if s.small && s.small_req.is_none() && now >= s.next_small {
+            let quiet = s.spells && now.as_secs() % 10 >= 3;
+            if s.small && !quiet && s.small_req.is_none() && now >= s.next_small {
                 s.req += 1;
                 s.small_req = Some((s.req, now));
                 out.send(Job::message(&RemoteMsg::Read(read(s.req, 0, s.size))));
@@ -1105,6 +1277,8 @@ mod tests {
         Paced,
         /// F1, F2 and F5: own connections, large replies cut and on a bulk lane, today's pacer.
         Lanes,
+        /// Lanes, with this number of bulk lanes, a connection each.
+        Bulk(usize),
     }
 
     /// A load of the 1.4 simulation: sessions as (large, small), the first session's read
@@ -1141,10 +1315,36 @@ mod tests {
         from: Duration,
         to: Duration,
     ) -> (String, Vec<Duration>) {
+        run_tcp(
+            (rate, rtt, limit, buffer),
+            (name, sessions, kib, event),
+            v,
+            rule,
+            (from, to),
+            None,
+        )
+    }
+
+    /// [`run_window`], over TCP connections with this loss if any.
+    fn run_tcp(
+        (rate, rtt, limit, buffer): (f64, Duration, usize, usize),
+        (name, sessions, kib, event): Load,
+        v: Variant,
+        rule: Rule,
+        (from, to): (Duration, Duration),
+        loss: Option<f64>,
+    ) -> (String, Vec<Duration>) {
         let mut rng = Rng(0x5eed);
         let noise: Vec<u8> = (0..FILE_CHUNK).map(|_| rng.next_u64() as u8).collect();
         let sec = Duration::from_secs;
         let mut net: Net<End, End> = Net::new(rate, rtt, limit, buffer);
+        if let Some(loss) = loss {
+            net.use_tcp(loss);
+        }
+        let lanes = match v {
+            Variant::Bulk(n) => n,
+            _ => 1,
+        };
         if event == "tcp" {
             net.add_cross();
         }
@@ -1160,21 +1360,23 @@ mod tests {
                 rule,
                 size: if k == 0 { kib << 10 } else { 4 << 10 },
                 window: 1,
+                spells: event == "spells",
                 ..Default::default()
             };
-            let end = |bulk, content: &[u8]| End {
+            let end = |bulk, index, content: &[u8]| End {
                 s: s.clone(),
                 bulk,
+                index,
                 content: content.to_vec(),
             };
-            let (l, r) = (end(false, &noise), end(false, &[]));
+            let (l, r) = (end(false, 0, &noise), end(false, 0, &[]));
             let shared = matches!(v, Variant::Now | Variant::Paced);
             if shared && k > 0 {
                 net.add_shared(fixed(), l, r, start, 0).unwrap();
             } else {
                 net.add(fixed(), l, r, start).unwrap();
-                if !shared {
-                    let (l, r) = (end(true, &noise), end(true, &[]));
+                for i in 0..if shared { 0 } else { lanes } {
+                    let (l, r) = (end(true, i, &noise), end(true, i, &[]));
                     net.add(fixed(), l, r, start).unwrap();
                 }
             }
@@ -1194,7 +1396,7 @@ mod tests {
             net.run_until(net.now + 500 * MS).unwrap();
         }
         net.run_until(to).unwrap();
-        let mut line = format!("{name:24} {:6}", format!("{v:?}"));
+        let mut line = format!("{name:24} {:14}", format!("{v:?}"));
         let mut waits = vec![];
         for (s, (got, n)) in all.iter().zip(before) {
             let s = s.borrow();
@@ -1314,6 +1516,71 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// How many bulk lanes, over TCP connections with losses and queues of
+    /// several depths. Run with
+    /// `cargo test --release -p acola-link -- --ignored --nocapture bulk_lanes_and_loss`.
+    #[test]
+    #[ignore]
+    fn bulk_lanes_and_loss() {
+        let loads: [Load; 9] = [
+            ("small alone", &[SMALL], 4, ""),
+            ("large alone", &[LARGE], 4, ""),
+            ("large + small", &[LARGE, SMALL], 4, ""),
+            ("2 large + small", &[LARGE, LARGE, SMALL], 4, ""),
+            ("one session both", &[(true, true)], 4, ""),
+            ("large + small spells", &[LARGE, SMALL], 4, "spells"),
+            ("256 KiB reads", &[SMALL], 256, ""),
+            ("1 MiB reads", &[SMALL], 1024, ""),
+            ("256 KiB reads + small", &[SMALL, SMALL], 256, ""),
+        ];
+        let [slow, fast] = PATHS;
+        let deep = |p: (f64, Duration, usize, usize)| (p.0, p.1, 4 * p.2, p.3);
+        let paths = [
+            ("slow", slow, 0.0),
+            ("slow, deep queue", deep(slow), 0.0),
+            ("slow, 1% loss", slow, 0.01),
+            ("fast", fast, 0.0),
+            ("fast, deep queue", deep(fast), 0.0),
+            ("fast, 0.1% loss", fast, 0.001),
+            ("fast, 1% loss", fast, 0.01),
+        ];
+        let variants = [
+            Variant::Now,
+            Variant::Paced,
+            Variant::Bulk(1),
+            Variant::Bulk(2),
+            Variant::Bulk(3),
+        ];
+        let sec = Duration::from_secs;
+        let jobs: Vec<_> = (0..paths.len() * loads.len() * variants.len()).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out = std::sync::Mutex::new(vec![String::new(); jobs.len()]);
+        std::thread::scope(|t| {
+            for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get().min(16)) {
+                t.spawn(|| {
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= jobs.len() {
+                            break;
+                        }
+                        let v = variants[k % variants.len()];
+                        let load = loads[k / variants.len() % loads.len()];
+                        let (_, path, loss) = paths[k / variants.len() / loads.len()];
+                        let window = (sec(15), sec(75));
+                        let line = run_tcp(path, load, v, Rule::Chosen, window, Some(loss)).0;
+                        out.lock().unwrap()[k] = line;
+                    }
+                });
+            }
+        });
+        for (k, line) in out.into_inner().unwrap().iter().enumerate() {
+            if k % (variants.len() * loads.len()) == 0 {
+                println!("path {}", paths[k / variants.len() / loads.len()].0);
+            }
+            println!("{line}");
         }
     }
 }

@@ -58,31 +58,36 @@ impl Control {
     }
 }
 
-/// An ssh bringing a master up; stopped when dropped before it ends.
-pub struct Warming(Option<Child>);
-
-impl Warming {
-    /// Waits up to `limit` for the master to be up: an ssh that waits longer, e.g. for a key's
-    /// touch, is stopped, and the lanes on it fall back as when it fails.
-    pub fn finish(mut self, limit: std::time::Duration) {
-        let Some(child) = &mut self.0 else { return };
-        let end = std::time::Instant::now() + limit;
-        while std::time::Instant::now() < end {
-            if !matches!(child.try_wait(), Ok(None)) {
-                self.0 = None;
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    }
+/// A bulk master's way up: it waits for one of [`LOGINS`] turns, then an ssh logs in. A login
+/// once started is never stopped, also when the session ends first: sshd refuses every login of a
+/// client that broke off a few (`PerSourcePenalties`).
+pub enum Warming {
+    Waiting(Box<Launcher>),
+    Login(Child),
+    Ended,
 }
 
-impl Drop for Warming {
-    fn drop(&mut self) {
-        if let Some(c) = &mut self.0 {
-            let _ = c.kill();
-            let _ = c.wait();
+/// Bulk logins to a host at once, over all sessions of this client: sshd's `MaxStartups` drops
+/// some logins from ten unfinished ones on, and one dropped may be another build's lane 0.
+const LOGINS: u32 = 4;
+
+impl Warming {
+    /// Goes on if it can: whether the ssh has ended, the master up or failed.
+    fn ended(&mut self) -> bool {
+        if let Warming::Waiting(l) = self {
+            match l.login() {
+                Ok(None) => return false,
+                Ok(Some(child)) => *self = Warming::Login(child),
+                Err(_) => *self = Warming::Ended,
+            }
         }
+        if let Warming::Login(child) = self {
+            if matches!(child.try_wait(), Ok(None)) {
+                return false;
+            }
+            *self = Warming::Ended;
+        }
+        true
     }
 }
 
@@ -98,7 +103,7 @@ const SLOTS: u32 = 64;
 pub struct Slot {
     pub control: Control,
     pub number: u32,
-    _lock: std::fs::File,
+    lock: std::fs::File,
 }
 
 /// Locks `path` without waiting; `None` when another process holds it. The descriptor is
@@ -107,6 +112,7 @@ fn try_lock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     let f = std::fs::File::options()
         .create(true)
         .truncate(false)
+        .read(true)
         .write(true)
         .open(path)?;
     match f.try_lock() {
@@ -135,7 +141,7 @@ pub fn take_slot(base: &Control) -> Result<Option<Slot>> {
         let slot = Slot {
             control,
             number,
-            _lock: lock,
+            lock,
         };
         if up {
             return Ok(Some(slot));
@@ -463,9 +469,9 @@ impl Launcher {
         Ok(Some(l))
     }
 
-    /// The session's bulk connection (separate-flows F2): [`Launcher::another`], whose ssh never
+    /// A bulk connection of the session (separate-flows F2): [`Launcher::another`], whose ssh never
     /// asks on the terminal and gives up connecting after 10 s, as lane 0's may be asking at the
-    /// same time; without it the session runs on lane 0 alone.
+    /// same time; without one the session runs on lane 0 alone.
     pub fn bulk(&self) -> Result<Option<Launcher>> {
         let Some(mut l) = self.another()? else {
             return Ok(None);
@@ -476,14 +482,52 @@ impl Launcher {
         Ok(Some(l))
     }
 
-    /// Starts bringing the master up, so the session's next ssh command on it starts at once;
-    /// nothing for a connect command. See [`Warming::finish`].
-    pub fn warm(&self) -> Result<Warming> {
-        if matches!(self.route, Route::Connect { .. }) {
-            return Ok(Warming(None));
+    /// The master's way up, for [`LaneDial::warming`]; nothing for a connect command.
+    pub fn warm(&self) -> Warming {
+        match self.route {
+            Route::Ssh { .. } => Warming::Waiting(Box::new(self.clone())),
+            Route::Connect { .. } => Warming::Ended,
         }
-        let s = self.spawn("true", Terminal::Shared)?;
-        Ok(Warming(Some(s.child)))
+    }
+
+    /// A free turn of [`LOGINS`], held through its lock file; `None` when all are taken.
+    fn turn(&self) -> Result<Option<std::fs::File>> {
+        let Some(base) = &self.base else {
+            return Err(Error::Launch("a connect command has no ssh master".into()));
+        };
+        for n in 0..LOGINS {
+            if let Some(f) = try_lock(&base.socket.with_extension(format!("login{n}")))? {
+                return Ok(Some(f));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Starts the ssh that brings the master up, once a turn is free. It may outlive this
+    /// process: its stdin and stdout are the locked files, so it holds its slot and turn until it
+    /// ends (ssh closes any other descriptor; the master it leaves has /dev/null), and a Ctrl-C
+    /// does not reach it.
+    fn login(&self) -> Result<Option<Child>> {
+        use std::os::unix::process::CommandExt;
+        let Some(turn) = self.turn()? else {
+            return Ok(None);
+        };
+        if let Route::Ssh { control, .. } = &self.route {
+            prepare(control, self.master_pid().is_some())?;
+        }
+        let slot = match &self.slot {
+            Some(s) => Stdio::from(s.lock.try_clone()?),
+            None => Stdio::null(),
+        };
+        let argv = plan(&self.route, &self.host, "true");
+        let child = command(&argv)
+            .stdin(slot)
+            .stdout(turn)
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(launch_error(&argv))?;
+        Ok(Some(child))
     }
 
     /// The connection slot this launcher holds, for `--stats`; none for a connect command.
@@ -604,6 +648,8 @@ pub struct LaneDial {
     local: Option<PathBuf>,
     /// The master log's length when the forward was set up: a refusal is logged after it.
     log_from: u64,
+    /// The master on its way up, and until when the first lane waits for it.
+    warming: Option<(Warming, std::time::Instant)>,
 }
 
 impl LaneDial {
@@ -614,7 +660,16 @@ impl LaneDial {
             remote: remote.to_string(),
             local: None,
             log_from: 0,
+            warming: None,
         }
+    }
+
+    /// The first lane waits for `warming` up to `until`: an ssh that takes longer, e.g. for a
+    /// key's touch, is left alone. One that failed or is not done leaves the forward to fail and
+    /// the stub to try.
+    pub fn warming(mut self, warming: Warming, until: std::time::Instant) -> LaneDial {
+        self.warming = Some((warming, until));
+        self
     }
 
     fn ssh(&self) -> Option<(&[String], &Control)> {
@@ -685,6 +740,17 @@ impl LaneDial {
 }
 
 impl crate::lanes::Dial for LaneDial {
+    fn ready(&mut self) -> bool {
+        let done = |(w, until): &mut (Warming, std::time::Instant)| {
+            w.ended() || std::time::Instant::now() >= *until
+        };
+        if self.warming.as_mut().is_some_and(|w| !done(w)) {
+            return false;
+        }
+        self.warming = None;
+        true
+    }
+
     fn forward(&mut self) -> std::result::Result<(), String> {
         let (_, control) = self.ssh().ok_or("a connect command has no ssh master")?;
         let id = Path::new(&self.remote)
@@ -898,18 +964,85 @@ mod tests {
         drop(b);
     }
 
-    /// separate-flows 2.3: a warm-up that takes too long is stopped, one that ends is waited
-    /// for.
+    /// separate-flows 2.5: at most `LOGINS` bulk logins at once, and a turn ends with its ssh.
     #[test]
-    fn a_slow_warm_up_is_stopped() {
+    fn bulk_logins_take_turns() {
+        let home = tempfile::tempdir().unwrap();
+        let via = Via::Ssh(words(&["sh", "-c", "echo ciphers aes128-ctr", "ssh"]));
+        let shared = Launcher::new(via, "h", home.path(), false).unwrap();
+        // Different slots share the turns.
+        let (a, b) = (
+            shared.another().unwrap().unwrap(),
+            shared.another().unwrap().unwrap(),
+        );
+        let mut held: Vec<_> = (0..LOGINS)
+            .map(|n| if n % 2 == 0 { &a } else { &b }.turn().unwrap().unwrap())
+            .collect();
+        assert!(a.turn().unwrap().is_none());
+        let mut w = b.warm();
+        assert!(!w.ended());
+        assert!(matches!(w, Warming::Waiting(_)));
+        held.pop();
+        let start = std::time::Instant::now();
+        while !w.ended() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(a.turn().unwrap().is_some());
+    }
+
+    /// separate-flows 2.5: a login goes on without its session, and keeps its slot and turn.
+    #[test]
+    fn a_started_login_is_not_broken_off() {
+        let home = tempfile::tempdir().unwrap();
+        let done = home.path().join("done");
+        let fake = format!(
+            "case \"$*\" in *' true') sleep 1; : >'{}';; *) echo ciphers aes128-ctr;; esac",
+            done.display()
+        );
+        let via = Via::Ssh(words(&["sh", "-c", &fake, "ssh"]));
+        let shared = Launcher::new(via, "h", home.path(), false).unwrap();
+        let a = shared.another().unwrap().unwrap();
+        let number = a.slot().unwrap();
+        let lock = a.slot.as_ref().unwrap().control.lock_path();
+        let mut w = a.warm();
+        assert!(!w.ended());
+        drop((w, a));
+        assert!(try_lock(&lock).unwrap().is_none(), "slot {number} is free");
+        let turns = || (0..LOGINS).map_while(|_| shared.turn().unwrap());
+        assert_eq!(turns().collect::<Vec<_>>().len(), LOGINS as usize - 1);
+        let start = std::time::Instant::now();
+        while try_lock(&lock).unwrap().is_none() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(done.exists());
+        assert_eq!(turns().collect::<Vec<_>>().len(), LOGINS as usize);
+    }
+
+    /// separate-flows 2.3: a warm-up that takes too long is not waited for, one that ends is.
+    #[test]
+    fn a_slow_warm_up_is_not_waited_for() {
+        use crate::lanes::Dial;
         use std::time::{Duration, Instant};
-        let start = Instant::now();
-        let w = Warming(Some(Command::new("sleep").arg("30").spawn().unwrap()));
-        w.finish(Duration::from_millis(100));
-        assert!(start.elapsed() < Duration::from_secs(5));
-        let w = Warming(Some(Command::new("true").spawn().unwrap()));
-        w.finish(Duration::from_secs(10));
-        assert!(start.elapsed() < Duration::from_secs(5));
+        let home = tempfile::tempdir().unwrap();
+        let via = Via::Connect(words(&["true"]));
+        let l = Launcher::new(via, "h", home.path(), false).unwrap();
+        let dial = |cmd: &str, arg: &str, limit| {
+            let child = Command::new(cmd).arg(arg).spawn().unwrap();
+            let w = Warming::Login(child);
+            LaneDial::new(l.clone(), "a", "/s").warming(w, Instant::now() + limit)
+        };
+        let wait = |mut d: LaneDial| {
+            let start = Instant::now();
+            while !d.ready() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            start.elapsed()
+        };
+        let slow = wait(dial("sleep", "6", Duration::from_millis(100)));
+        assert!((Duration::from_millis(50)..Duration::from_secs(5)).contains(&slow));
+        assert!(wait(dial("true", "", Duration::from_secs(20))) < Duration::from_secs(5));
     }
 
     #[test]

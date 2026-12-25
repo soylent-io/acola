@@ -420,10 +420,10 @@ acola suggests `push_files` patterns; `pull_files` you choose yourself.
   per reader wherever the host's kernel offers them (Linux 6.14 or later, with the `fuse`
   module's `enable_uring` set by root), and `--stats` gives the rings.
 - Each session has its own connections: lane 0 for control and small reads, and bulk lanes for
-  large reads, pushed contents and results over a second ssh connection, brought up beside lane
-  0's. That one never asks for a password or a touch on the terminal: a host that needs one runs
-  on lane 0 alone. `lanes = N` in a host's entry of `~/.config/acola/config.toml`, or
-  `--lanes N`, sets the number of bulk lanes (1 by default).
+  large reads, pushed contents and results, each over an ssh connection of its own brought up
+  beside lane 0's. Those never ask for a password or a touch on the terminal: a host that needs
+  one runs on lane 0 alone. `lanes = N` in a host's entry of `~/.config/acola/config.toml`, or
+  `--lanes N`, sets the number of bulk lanes (2 by default).
 - Standard input is `/dev/null`.
 
 ## Tests

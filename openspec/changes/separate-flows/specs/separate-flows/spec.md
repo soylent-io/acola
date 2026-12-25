@@ -19,6 +19,14 @@ once its bulk connection is up.
 - **WHEN** a session sends result data and the build reads a small file at the same time
 - **THEN** the read's frames wait behind no result data in ssh's or TCP's buffers
 
+#### Scenario: Two bulk connections
+- **WHEN** a session starts with no `lanes` setting and the build host accepts its connections
+- **THEN** its bulk data uses two ssh connections besides the one for control and small reads
+
+#### Scenario: A bulk connection that fails
+- **WHEN** the second bulk connection cannot be opened
+- **THEN** the build runs with the first one, with the same results
+
 ### Requirement: Large reads are bulk
 The reply to a read, read-ahead included, SHALL be sent as bulk data (in bulk frames, paced, after
 small reads and before pushed contents) when it is over 64 KiB and the session's data replies

@@ -20,7 +20,8 @@ Measurement).
 - Each session has connections of its own: no TCP flow or ssh connection is shared by two
   sessions. An idle connection is kept for reuse by the next session, which then holds it alone.
 - Each session has two flows: control and small demand (lane 0: control, small reads, listings,
-  results' journal) on one connection, bulk (large reads, pushed contents, result data) on another.
+  results' journal) on one connection, bulk (large reads, pushed contents, result data) on others:
+  two by default, so one lost packet does not slow all of it.
   A small read never waits behind bulk data in ssh's or TCP's buffers, even in a single build.
 - Replies to reads of more than 64 KiB, read-ahead included, are bulk (cut into small frames, paced,
   after small reads and before pushes) unless the session's outstanding data replies with them take

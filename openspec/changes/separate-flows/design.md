@@ -41,25 +41,61 @@
 
 ## F2. Control and small reads apart from bulk
 
-- Every session has at least two connections: lane 0 for control and small demand (C0–C2, U0–U3:
-  control, listings, small reads, the results' journal) and a bulk lane for large read replies
-  (F5), pushed contents and result data (C4, C5, U4). `lanes` counts bulk lanes, at least 1; the
-  bulk lanes are connections of the session's own (F1), not forwards through lane 0's master.
-- Both connections open in parallel at the start; the build starts on lane 0, and bulk data waits
-  for its lane, or goes on lane 0, paced the same, while the bulk lane is not up yet (a short
-  build) or the other side takes no lanes.
-- Built (task 2.3): the client takes a second slot for the bulk lanes at the session's start
-  and brings its master up on a thread of its own (`ssh … true`) while lane 0 starts; the lanes
-  open after the agent's HELLO as in change ssh-lanes, through a forward on that master or the
-  stub over it. `lanes` (setting and `--lanes`) now counts bulk lanes, 1 by default, at most
-  `LANES_MAX` − 1. With no slot free, the session runs on lane 0 alone. The bulk slot's ssh runs
+- Every session has three connections by default: lane 0 for control and small demand (C0–C2, U0–U3:
+  control, listings, small reads, the results' journal) and two bulk lanes for large read
+  replies (F5), pushed contents and result data (C4, C5, U4). `lanes` counts bulk lanes, at least
+  1, 2 by default; each is a connection of the session's own (F1), not a forward through another
+  lane's master.
+- The bulk lanes come up once the agent has answered on lane 0, at most 4 logins to a host at once
+  over all sessions of the client. The build starts on lane 0, and bulk data goes on it, paced the
+  same, while no bulk lane is up yet (a short build) or the other side takes no lanes.
+- [v] Rejected: opening them all at the start (built first in task 2.3, with one bulk lane). sshd's
+  `MaxStartups` (10:30:100 by default) drops some logins from ten unfinished ones on, and a build
+  whose lane 0 is dropped fails: the smoke suite, whose steps leave seven sessions' slots, failed 7
+  or 8 checks in 4 of 6 runs with cold slots and two bulk lanes (2026-12-25; the host logged the
+  drops).
+- Built (tasks 2.3, 2.5): the client takes a slot per bulk lane at the session's start and brings
+  the masters up (`ssh … true`) after the agent's HELLO; the lanes open one after another as in
+  change ssh-lanes, through a forward on their master or the stub over it. `lanes` (setting and `--lanes`) now counts bulk lanes, at most
+  `LANES_MAX` − 1. With fewer slots free, the lanes share the masters there are; with none, the
+  session runs on lane 0 alone. A later lane that fails leaves the ones before it. A bulk slot's ssh runs
   with `BatchMode=yes` and `ConnectTimeout=10` (after the user's words, which win): it never asks
   on the terminal while lane 0's ssh may; a host that needs a password runs on lane 0 alone. The
-  first lane waits at most 15 s for the bulk master (a key's touch nobody gives), then that ssh is
-  stopped and the lanes fall back as when it fails.
+  lanes wait at most 15 s in all for the bulk masters (a key's touch nobody gives), then
+  they fall back as when it fails. A session that ends first waits for none.
+- [v] A login once started is left to finish, holding its slot and turn, also when its session
+  ends. Stopping it (built first) made sshd refuse the client's next logins for 16–18 s
+  (`PerSourcePenalties`, on by default since OpenSSH 9.8), lane 0's too: 2 of 6 cold smoke runs
+  failed that way (2026-12-25). With both rules, 8 of 8 cold runs passed and the host's log had no
+  refused login.
 - A small read then waits only behind control frames and other small replies in its own
   connection's buffers. The two flows still meet at the path's bottleneck; pacing (F3) keeps that
   queue short.
+- Why two bulk connections (task 2.5, 2026-12-25; simulator with CUBIC connections, tail drop and
+  random loss, test `bulk_lanes_and_loss`, one run per case). A lost packet slows one TCP
+  connection, not the other. A large read alone, MB/s:
+
+  | Path | 26.12.6 | 1 | 2 | 3 |
+  |---|---|---|---|---|
+  | 0.37 MB/s, no loss | 0.37 | 0.35 | 0.37 | 0.37 |
+  | 0.37 MB/s, 1% loss | 0.14 | 0.14 | 0.29 | 0.37 |
+  | 6 MB/s, no loss | 5.99 | 6.00 | 5.97 | 5.98 |
+  | 6 MB/s, 0.1% loss | 0.70 | 0.75 | 1.53 | 2.23 |
+  | 6 MB/s, 1% loss | 0.15 | 0.15 | 0.32 | 0.46 |
+
+  Each lane paces alone, so more lanes build a longer queue. Small reads' p95 at 0.37 MB/s without
+  loss is 163, 183 and 307 ms with 1, 2 and 3 lanes beside one large read, and 183, 307 and 309 ms
+  beside two (26.12.6: 1445 and 2840 ms). So two, not three; beside two large reads on the slow
+  path this misses F5's bound (204 ms), which one lane meets.
+- Rejected: two bulk connections without pacing. The same small reads take 307 ms instead of 183,
+  838 instead of 183 ms with a queue four times as deep, and 163 instead of 133 ms at 6 MB/s; a
+  large read is no faster. Also rejected: pacing only while small reads are active. It gives back
+  the 1–4% serial 256 KiB and 1 MiB reads lose on the slow path, but a large read loses 5–8% at
+  6 MB/s when small reads come and go, and serial 1 MiB reads there take 619 instead of 295 ms
+  where the path's queue is short: whole bursts overflow it.
+- [?] The simulated loss is random; Wi-Fi loses packets in bursts. One READ's reply stays on one
+  lane (F5), while the simulator spreads its chunks, so a lone serial read of 1 MiB gains less from
+  the second lane than simulated. 3.1 measures a real link.
 
 ## F3. Bulk pacing stays as it is, with two corrections to its estimates
 

@@ -255,6 +255,10 @@ impl Stream {
 
 /// How the extra lanes reach the agent.
 pub trait Dial {
+    /// Whether the next lane's connection has come up, or failed to: false while it still may.
+    fn ready(&mut self) -> bool {
+        true
+    }
     /// Sets up the streamlocal forward; `Err` says why there is none.
     fn forward(&mut self) -> std::result::Result<(), String>;
     /// A new lane through the forward.
@@ -266,6 +270,64 @@ pub trait Dial {
     /// What the master logged about a refused channel, if anything.
     fn refusal(&mut self) -> Option<String> {
         None
+    }
+}
+
+/// A dial per connection, the lanes spread over them in turn (separate-flows F2). A connection
+/// after the first sets its forward up when its first lane opens.
+pub struct Spread<D> {
+    dials: Vec<D>,
+    /// Lanes asked for since the mechanism began.
+    asked: usize,
+}
+
+impl<D: Dial> Spread<D> {
+    /// `dials` holds at least one.
+    pub fn new(dials: Vec<D>) -> Spread<D> {
+        Spread { dials, asked: 0 }
+    }
+
+    /// The next lane's dial, and whether it is a later connection's first.
+    fn next(&mut self) -> (&mut D, bool) {
+        let n = self.asked;
+        self.asked += 1;
+        let count = self.dials.len();
+        (&mut self.dials[n % count], (1..count).contains(&n))
+    }
+}
+
+impl<D: Dial> Dial for Spread<D> {
+    fn ready(&mut self) -> bool {
+        // Every connection goes on coming up meanwhile.
+        let n = self.asked % self.dials.len();
+        let ready: Vec<bool> = self.dials.iter_mut().map(Dial::ready).collect();
+        ready[n]
+    }
+
+    fn forward(&mut self) -> std::result::Result<(), String> {
+        self.dials[0].forward()
+    }
+
+    fn streamlocal(&mut self) -> std::io::Result<Stream> {
+        let (dial, first) = self.next();
+        if first {
+            dial.forward().map_err(std::io::Error::other)?;
+        }
+        dial.streamlocal()
+    }
+
+    fn stub(&mut self) -> std::io::Result<Stream> {
+        self.next().0.stub()
+    }
+
+    fn cancel(&mut self) {
+        self.asked = 0;
+        self.dials.iter_mut().for_each(Dial::cancel);
+    }
+
+    fn refusal(&mut self) -> Option<String> {
+        // Asked for when the first lane failed.
+        self.dials[0].refusal()
     }
 }
 
@@ -299,8 +361,8 @@ pub struct Opened<L> {
 pub const ENDED_FIRST: &str = "the session ended before they opened";
 
 /// Opens lanes 1 to `extra`: through the forward, or through the stub when the forward cannot
-/// be set up or its first lane fails. `join` sends CONNECT on a stream and waits for the agent's
-/// first frame; a later lane that fails ends the opening with the lanes before it. Once
+/// be set up or its first lane fails. Each lane waits for its connection. `join` sends CONNECT
+/// on a stream and waits for the agent's first frame; a later lane that fails ends the opening with the lanes before it. Once
 /// `ended` holds, no lane opens and a failure is not taken for the mechanism's.
 pub fn open<L>(
     dial: &mut dyn Dial,
@@ -309,6 +371,11 @@ pub fn open<L>(
     mut join: impl FnMut(u32, Stream) -> std::result::Result<L, String>,
 ) -> Opened<L> {
     let mut why = Vec::new();
+    let wait = |dial: &mut dyn Dial| {
+        while !ended() && !dial.ready() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
     // The lanes up, or none: Err(true) when the session ended first.
     let mut try_with = |dial: &mut dyn Dial,
                         new: fn(&mut dyn Dial) -> std::io::Result<Stream>,
@@ -317,6 +384,7 @@ pub fn open<L>(
      -> std::result::Result<Vec<L>, bool> {
         let mut lanes = Vec::new();
         for n in 1..=extra {
+            wait(dial);
             let r = match ended() {
                 true => Err(ENDED_FIRST.to_string()),
                 false => new(dial)
@@ -345,6 +413,10 @@ pub fn open<L>(
             why,
         }
     };
+    wait(dial);
+    if ended() {
+        return none(why, true);
+    }
     match dial.forward() {
         Ok(()) => {
             match try_with(dial, |d| d.streamlocal(), &mut why, "streamlocal") {
@@ -527,6 +599,108 @@ mod tests {
         assert_eq!((o.lanes, o.mechanism), (vec![1, 2], Mechanism::Streamlocal));
     }
 
+    /// Counts what each connection of a [`Spread`] was asked for.
+    struct Counted(Fake, std::rc::Rc<std::cell::RefCell<Vec<String>>>, usize);
+
+    impl Counted {
+        fn note(&self, what: &str) {
+            self.1.borrow_mut().push(format!("{what} {}", self.2));
+        }
+    }
+
+    impl Dial for Counted {
+        fn forward(&mut self) -> std::result::Result<(), String> {
+            self.note("forward");
+            self.0.forward()
+        }
+        fn streamlocal(&mut self) -> std::io::Result<Stream> {
+            self.note("lane");
+            self.0.streamlocal()
+        }
+        fn stub(&mut self) -> std::io::Result<Stream> {
+            self.note("stub");
+            self.0.stub()
+        }
+        fn cancel(&mut self) {
+            self.0.cancel();
+        }
+    }
+
+    fn spread(fakes: Vec<Fake>, extra: u32) -> (Vec<u32>, Mechanism, Vec<String>) {
+        let log = std::rc::Rc::default();
+        let dials = fakes.into_iter().enumerate();
+        let mut s = Spread::new(
+            dials
+                .map(|(i, f)| Counted(f, std::rc::Rc::clone(&log), i))
+                .collect(),
+        );
+        let o = open(&mut s, extra, &|| false, |n, _| Ok(n));
+        let calls = log.borrow().clone();
+        (o.lanes, o.mechanism, calls)
+    }
+
+    #[test]
+    fn lanes_spread_over_the_connections() {
+        // More lanes than connections: in turn, each forward set up once.
+        assert_eq!(
+            spread(vec![fake(true, 9, 0), fake(true, 9, 0)], 3),
+            (
+                vec![1, 2, 3],
+                Mechanism::Streamlocal,
+                ["forward 0", "lane 0", "forward 1", "lane 1", "lane 0"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+        // The stub starts again at the first connection.
+        assert_eq!(
+            spread(vec![fake(true, 0, 9), fake(true, 0, 9)], 2),
+            (
+                vec![1, 2],
+                Mechanism::Stub,
+                ["forward 0", "lane 0", "stub 0", "stub 1"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+    }
+
+    /// A connection that never comes up holds nothing once the session has ended.
+    #[test]
+    fn a_connection_still_coming_up_is_not_waited_for_at_the_end() {
+        struct Slow(Fake, bool);
+        impl Dial for Slow {
+            fn ready(&mut self) -> bool {
+                self.1
+            }
+            fn forward(&mut self) -> std::result::Result<(), String> {
+                self.0.forward()
+            }
+            fn streamlocal(&mut self) -> std::io::Result<Stream> {
+                self.0.streamlocal()
+            }
+            fn stub(&mut self) -> std::io::Result<Stream> {
+                self.0.stub()
+            }
+            fn cancel(&mut self) {
+                self.0.cancel();
+            }
+        }
+        for (first, want) in [(true, vec![1]), (false, vec![])] {
+            let slow = |ready| Slow(fake(true, 9, 9), ready);
+            let mut s = Spread::new(vec![slow(first), slow(false)]);
+            let start = Instant::now();
+            let ended = || start.elapsed() > Duration::from_millis(50);
+            assert_eq!(open(&mut s, 2, &ended, |n, _| Ok(n)).lanes, want);
+        }
+    }
+
+    #[test]
+    fn a_later_connection_that_fails_leaves_the_first() {
+        let (lanes, mechanism, _) = spread(vec![fake(true, 9, 9), fake(false, 9, 9)], 2);
+        assert_eq!((lanes, mechanism), (vec![1], Mechanism::Streamlocal));
+    }
+
     #[test]
     fn lane_zero_alone_when_the_stub_fails_too() {
         let mut f = fake(false, 0, 0);
@@ -609,7 +783,7 @@ mod tests {
         let o = open(&mut f, 3, &|| true, |n, _| Ok(n));
         assert_eq!((o.lanes.len(), o.mechanism), (0, Mechanism::None));
         assert_eq!(o.why, [ENDED_FIRST]);
-        assert!(f.cancelled, "the forward is removed");
+        assert!(!f.cancelled, "no forward was set up");
         // The first lane refused because the session ended: no stub either.
         let mut f = fake(true, 3, 3);
         let ended = std::cell::Cell::new(false);

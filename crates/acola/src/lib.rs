@@ -487,8 +487,6 @@ fn run_build(
     // master, shared.
     let shared = reach.launcher(home, host)?;
     let launcher = shared.another()?.unwrap_or(shared);
-    let bulk = launcher.bulk()?;
-    let slots = (launcher.slot(), bulk.as_ref().and_then(Launcher::slot));
     // The agent reports an invalid `.acola`; here it only means the defaults.
     let tree_config = acola_tools::Config::load(&root);
     let tree_config_ok = tree_config.is_ok();
@@ -498,6 +496,17 @@ fn run_build(
     let store_size = store_size(&host_config)?;
     let fuse_queues = fuse_queues(&host_config)?;
     let lanes = lane_count(lanes, &host_config)?;
+    // A connection per bulk lane, as many as there are free slots.
+    let mut bulk = Vec::new();
+    while bulk.len() < lanes as usize
+        && let Some(b) = launcher.bulk()?
+    {
+        bulk.push(b);
+    }
+    let slots = (
+        launcher.slot(),
+        bulk.iter().filter_map(Launcher::slot).collect::<Vec<_>>(),
+    );
     let same_path_set = tree_config.same_path.or(host_config.same_path);
     let same_path = same_path_set
         .unwrap_or(true)
@@ -579,19 +588,19 @@ fn run_build(
         same_path,
         same_path_explicit: same_path_set == Some(true),
         host_overlay: host_config.overlay == Some(true),
-        // The bulk lanes' own connection (separate-flows F2), brought up beside lane 0's; with
-        // no slot free, lane 0 carries everything. It never prompts and connects within 10 s, so
-        // the dial's wait for it is bounded.
-        dial: bulk.map(|bulk| -> lanes::MakeDial {
-            let b = bulk.clone();
-            let warm = std::thread::spawn(move || b.warm());
+        // The bulk lanes' own connections (separate-flows F2), brought up once the agent has
+        // answered, a few at a time over all sessions: sshd drops logins when too many come at
+        // once, and builds may start together. With no slot free, lane 0 carries everything. They
+        // never prompt and connect within 10 s, so the wait for them is bounded.
+        dial: (!bulk.is_empty()).then(|| -> lanes::MakeDial {
             let agent = reach.agent().to_string();
             Box::new(move |socket: &str| {
-                // A failed or stopped warm-up leaves the forward to fail and the stub to try.
-                if let Ok(Ok(w)) = warm.join() {
-                    w.finish(WARM_LIMIT);
-                }
-                Box::new(ssh::LaneDial::new(bulk, &agent, socket))
+                let until = std::time::Instant::now() + WARM_LIMIT;
+                let dials = bulk.into_iter().map(|b| {
+                    let warm = b.warm();
+                    ssh::LaneDial::new(b, &agent, socket).warming(warm, until)
+                });
+                Box::new(acola_link::lanes::Spread::new(dials.collect()))
                     as Box<dyn acola_link::lanes::Dial + Send>
             })
         }),
@@ -719,14 +728,14 @@ fn breadth_threads(tree: Option<bool>, host: &settings::HostSettings) -> Result<
     }
 }
 
-/// How long the first bulk lane waits for its master to come up.
+/// How long the bulk lanes wait for their masters to come up.
 const WARM_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// The session's bulk lanes, beside lane 0: `--lanes`, else the host's `lanes`, else 1 (D4,
-/// separate-flows F2).
+/// The session's bulk lanes, beside lane 0: `--lanes`, else the host's `lanes`, else 2: over
+/// connections of their own, two carry more when packets are lost (D4, separate-flows F2).
 fn lane_count(cli: Option<u32>, host: &settings::HostSettings) -> Result<u32, String> {
     let max = acola_proto::LANES_MAX - 1;
-    match cli.or(host.lanes).unwrap_or(1) {
+    match cli.or(host.lanes).unwrap_or(2) {
         n if (1..=max).contains(&n) => Ok(n),
         n => Err(format!("lanes: 1 to {max}, not {n}")),
     }
@@ -861,17 +870,21 @@ fn clock_line(skew: Option<session::Skew>) -> String {
     }
 }
 
-/// `--stats`: the session's ssh connections, as (lane 0's slot, the bulk lanes' slot)
+/// `--stats`: the session's ssh connections, as (lane 0's slot, the bulk lanes' slots)
 /// (separate-flows F1, F2).
-fn connections_line(transport: &str, (zero, bulk): (Option<u32>, Option<u32>)) -> String {
+fn connections_line(transport: &str, (zero, bulk): (Option<u32>, Vec<u32>)) -> String {
     let slot = |s: Option<u32>| s.map_or("shared".to_string(), |n| format!("slot {n}"));
     match transport {
         "ssh" => format!(
             "connections: lane 0 on {}, bulk lanes on {}",
             slot(zero),
-            match bulk {
-                Some(_) => slot(bulk),
-                None => "lane 0 (no slot free)".into(),
+            match &bulk[..] {
+                [] => "lane 0 (no slot free)".into(),
+                [n] => slot(Some(*n)),
+                all => {
+                    let all: Vec<_> = all.iter().map(u32::to_string).collect();
+                    format!("slots {}", all.join(", "))
+                }
             }
         ),
         t => format!("connections: one {t} per lane"),
@@ -1354,15 +1367,19 @@ mod tests {
     #[test]
     fn connections_line_names_the_slots() {
         assert_eq!(
-            connections_line("ssh", (Some(0), Some(1))),
+            connections_line("ssh", (Some(0), vec![1])),
             "connections: lane 0 on slot 0, bulk lanes on slot 1"
         );
         assert_eq!(
-            connections_line("ssh", (None, None)),
+            connections_line("ssh", (Some(0), vec![1, 2])),
+            "connections: lane 0 on slot 0, bulk lanes on slots 1, 2"
+        );
+        assert_eq!(
+            connections_line("ssh", (None, vec![])),
             "connections: lane 0 on shared, bulk lanes on lane 0 (no slot free)"
         );
         assert_eq!(
-            connections_line("connect", (None, None)),
+            connections_line("connect", (None, vec![])),
             "connections: one connect per lane"
         );
     }
