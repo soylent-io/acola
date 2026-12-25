@@ -1389,9 +1389,12 @@ impl State {
                 });
             }
             LocalMsg::DeltaEnd(e) => {
-                let Some(i) = self.uploads.iter().position(|u| {
-                    u.content == e.content && matches!(u.phase, Phase::Scanning | Phase::Verify)
-                }) else {
+                // Also while Asked: on another lane, DELTA_END may overtake its SIGNATURE.
+                let Some(i) = self
+                    .uploads
+                    .iter()
+                    .position(|u| u.content == e.content && u.phase != Phase::Whole)
+                else {
                     return;
                 };
                 if e.refetch {

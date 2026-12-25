@@ -2148,3 +2148,15 @@ fn a_delta_ended_before_its_scan_is_dropped() {
     assert_eq!(t.fs.stats().delta_files, 0);
     assert!(t.up.take().is_empty());
 }
+
+#[test]
+fn a_delta_end_before_its_signature_ends_the_upload() {
+    let t = setup();
+    let (cw, new) = delta_output(&t);
+    delta_end(&t, cw.content, false);
+    assert!(t.fs.results_done());
+    // The late signature finds nothing to scan.
+    sign(&t, cw.content, &new);
+    assert!(t.up.take().is_empty());
+    assert!(t.fs.results_done());
+}
