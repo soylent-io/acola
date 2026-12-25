@@ -27,7 +27,8 @@ const _: () =
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
 /// The capabilities this release offers. A feature is used only when both sides offer it (D5).
-pub const OFFER: u64 = caps::ZSTD | caps::FAST_CODEC | caps::LANES | caps::OVERLAY;
+pub const OFFER: u64 =
+    caps::ZSTD | caps::FAST_CODEC | caps::LANES | caps::OVERLAY | caps::PACED_READS;
 
 /// Capability bits in HELLO. A peer ignores bits it does not know.
 pub mod caps {
@@ -37,6 +38,7 @@ pub mod caps {
     pub const METADATA_CACHE: u64 = 1 << 3;
     pub const KEPT_OUTPUTS: u64 = 1 << 4;
     pub const OVERLAY: u64 = 1 << 5;
+    pub const PACED_READS: u64 = 1 << 6;
 }
 
 /// Every capability bit: value, name, meaning.
@@ -58,6 +60,11 @@ pub const CAPABILITIES: &[(u64, &str, &str)] = &[
         caps::OVERLAY,
         "OVERLAY",
         "the overlay mode, and PLAIN when the build runs without it (overlay-mode V1, V5)",
+    ),
+    (
+        caps::PACED_READS,
+        "PACED_READS",
+        "a READ's reply in C2L may come in parts of a chunk and on an extra lane (separate-flows F5)",
     ),
 ];
 

@@ -91,14 +91,23 @@
   slow link for every other session.
 - All frames of one reply use one lane and keep their order (D7's rule for one READ). Replies on
   the bulk lane may arrive before or after INVAL and other replies on lane 0; DATA carries its
-  version. [?] That an older reply arriving late does not take a file back to its old version: the
-  agent now takes the version of any reply that differs (task 2.1's test).
+  version. [v] An older reply arriving late does not take a file back to its old version: the agent
+  takes a reply's version only when it is newer (versions are ctimes), and stores no chunk of an
+  older one, whose readers ask again (task 2.1, 2026-12-25, `acola-remote` test
+  `an_older_reply_after_a_newer_one_keeps_the_newer_version`). The agent has no handler for INVAL
+  yet: it learns a newer version only from replies and listings, so the test has a newer reply
+  come first.
 - Protocol: agents now take only pushes on an extra lane, and count one DATA per chunk in a reply,
   dropping one that starts inside a chunk. So cutting and the bulk lane for replies need a HELLO
   feature `PACED_READS`; the agent then builds a chunk from its parts, and wakes its readers when
   the chunk is whole. Without the feature large replies stay whole and on lane 0, but paced.
+- Built (task 2.1): the class is `C2L`, a bulk class between C2 and C3; `PACED_READS` is HELLO bit
+  1 << 6. The client decides once per READ, at its first piece, and keeps the decision and the
+  lane across a whole READ's restarts. A part that does not follow the parts before it, or is of
+  another version, drops the chunk's parts; the reply then completes without that chunk, whose
+  readers ask again. The agent takes READ replies on an extra lane, as it offers the feature.
 - The client's room for whole READs (4 MiB of queued replies, native-protocol D9) counts both
-  classes.
+  classes, on every lane.
 - This is what fixes the measured load: alone, on today's shared master, it takes small reads from
   1423 to 161 ms (task 1.4). So it is built first; F1 and F2 add the remaining gain, with several
   large reads or a varying rate, at the cost of a slower first start.

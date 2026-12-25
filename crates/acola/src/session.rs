@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 use acola_link::io::Link;
 use acola_link::lane::Config;
 use acola_link::lanes::Router;
-use acola_link::{Error, Job, Result, codec};
+use acola_link::{DataOut, Error, Job, Result, codec};
+use acola_local::serve::Reply;
 use acola_local::{Applier, Breadth, Failure, Op, Pool, Request, Transport, TreeEntry};
 use acola_local::{Tree, breadth, push_path, root_attr};
 use acola_proto::Secret;
@@ -261,6 +262,8 @@ struct Out {
     trace: Option<Arc<Trace>>,
     counts: Arc<Counts>,
     room: Arc<Room>,
+    /// Both sides offered PACED_READS: bulk replies are cut and may use an extra lane.
+    parts: Arc<AtomicBool>,
 }
 
 /// Whole READs waiting for room on the link.
@@ -297,12 +300,16 @@ impl Room {
 
 impl Out {
     fn send(&self, msg: &LocalMsg<'_>) {
+        let class = msg.priority();
+        self.note(msg, class);
+        self.lanes.lane(class).send(job_for(msg));
+    }
+
+    fn note(&self, msg: &LocalMsg<'_>, class: Class) {
         if let Some(t) = &self.trace {
             t.note(">", msg);
         }
-        let class = msg.priority();
         self.counts.sent[class as usize].fetch_add(1, Ordering::Relaxed);
-        self.lanes.lane(class).send(job_for(msg));
     }
 
     fn ending(&self) -> bool {
@@ -342,13 +349,17 @@ impl Transport for Out {
             if self.ending() {
                 break Err(session_ending());
             }
-            if self
-                .lanes
-                .zero
-                .wait_below(Class::C2, DATA_ROOM, Duration::from_millis(50))
-            {
+            // Replies in both classes, on every lane (separate-flows F5).
+            if self.lanes.replies_queued() < DATA_ROOM {
                 break Ok(());
             }
+            let queued = self.lanes.zero.queued(Class::C2);
+            let other = self.lanes.replies_queued().saturating_sub(queued);
+            self.lanes.zero.wait_below(
+                Class::C2,
+                DATA_ROOM.saturating_sub(other).max(1),
+                Duration::from_millis(10),
+            );
         };
         self.room.leave();
         r
@@ -360,6 +371,45 @@ impl Transport for Out {
         }
         Ok(self.lanes.lane(class).wait_below(class, PUSH_ROOM, wait))
     }
+
+    fn reply(&self, length: u64) -> Reply {
+        let parts = self.parts.load(Ordering::Relaxed);
+        Reply(self.lanes.reply(length, parts).map(|h| h.lane()))
+    }
+
+    fn send_reply(&self, msg: &LocalMsg<'_>, reply: Reply) -> io::Result<()> {
+        let parts = self.parts.load(Ordering::Relaxed);
+        let (Some(lane), Some(job)) = (reply.0, bulk_reply(msg, parts)) else {
+            return Transport::send(self, msg);
+        };
+        self.note(msg, Class::C2L);
+        self.lanes.numbered(lane).send(job);
+        Ok(())
+    }
+}
+
+/// A piece of a READ's reply as bulk (C2L), in order among its READ's pieces (D7): cut into
+/// frames when the peer takes parts (PACED_READS), else whole (separate-flows F5).
+fn bulk_reply(msg: &LocalMsg<'_>, parts: bool) -> Option<Job> {
+    let LocalMsg::Data(d) = msg else {
+        return None;
+    };
+    let key = d.req.unwrap_or(PUSH_KEY);
+    let job = if parts {
+        Job::data(DataOut {
+            req: d.req,
+            node: d.node,
+            version: d.version,
+            offset: d.offset,
+            eof: d.eof,
+            raw: d.raw,
+            bytes: d.bytes.to_vec(),
+        })
+        .in_order(key)
+    } else {
+        Job::ordered(msg, key)
+    };
+    Some(job.with_class(Class::C2L))
 }
 
 /// What EXIT brought.
@@ -394,6 +444,8 @@ struct Shared {
     /// `.acola` keeps something on the host, which an agent before the overlay mode does not
     /// read from `pull_files` (change pull-list).
     keeps: bool,
+    /// Both sides offered PACED_READS ([`Out::parts`]).
+    parts: Arc<AtomicBool>,
 }
 
 /// The warning for an agent of a release before `pull_files` named what stays on the host: it
@@ -595,6 +647,7 @@ fn run_with(
         apply: Bounded::new(APPLY_QUEUE),
         plain_after: Arc::new(AtomicU64::new(u64::MAX)),
         keeps: !p.outputs.dirs.is_empty() || !p.outputs.globs.is_empty(),
+        parts: Arc::default(),
     });
     // Ends when the queue is closed and drained; `written` disconnects then.
     let (done, written) = channel::<()>();
@@ -632,6 +685,7 @@ fn run_with(
                 trace: tr.clone(),
                 counts: c.clone(),
                 room: rm.clone(),
+                parts: s.parts.clone(),
             };
             frame(&out, &s, &pl, ty, body)
         },
@@ -642,6 +696,7 @@ fn run_with(
         trace: trace.clone(),
         counts: counts.clone(),
         room: room.clone(),
+        parts: shared.parts.clone(),
     };
     let mut walk = (p.breadth > 0).then(|| {
         Breadth::new(
@@ -850,6 +905,9 @@ fn run_with(
     room.closing.store(true, Ordering::SeqCst);
     // Wakes the reads waiting for room now; they see the session ending.
     h.discard(Class::C2);
+    for e in extra.set.handles() {
+        e.discard(Class::C2L);
+    }
     let pool = lock(&pool).take();
     drop(pool);
     for &c in &Class::ALL[1..] {
@@ -1002,6 +1060,10 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
             if !agreed.has(acola_proto::hello::caps::OVERLAY) {
                 s.plain_after.store(0, Ordering::Relaxed);
             }
+            s.parts.store(
+                agreed.has(acola_proto::hello::caps::PACED_READS),
+                Ordering::Relaxed,
+            );
             if let Some(w) = old_agent_warning(&agreed, s.keeps) {
                 eprintln!("{w}");
             }
@@ -1079,6 +1141,31 @@ mod tests {
         assert!(old_agent_warning(&with(caps::ZSTD), true).is_some());
         assert!(old_agent_warning(&with(caps::ZSTD), false).is_none());
         assert!(old_agent_warning(&with(caps::OVERLAY), true).is_none());
+    }
+
+    /// separate-flows 2.1: a peer without PACED_READS gets a bulk reply's pieces whole; with
+    /// it, cut into frames; in order either way.
+    #[test]
+    fn a_bulk_reply_is_cut_only_for_a_peer_that_takes_parts() {
+        use acola_link::sched::Scheduler;
+        let bytes = vec![5u8; 100 << 10];
+        let msg = LocalMsg::Data(Data {
+            req: Some(3),
+            node: NodeRef(9),
+            version: 1,
+            offset: 0,
+            eof: true,
+            raw: false,
+            bytes: &bytes,
+        });
+        for (parts, frames) in [(false, 1), (true, 7)] {
+            let mut s = Scheduler::new();
+            s.push(bulk_reply(&msg, parts).unwrap());
+            let got: Vec<_> = std::iter::from_fn(|| s.pop(|_| true, 16 << 10)).collect();
+            assert_eq!(got.len(), frames, "parts {parts}");
+            assert!(got.iter().all(|p| p.class == Class::C2L));
+        }
+        assert!(bulk_reply(&LocalMsg::Bye(Bye {}), true).is_none());
     }
 
     #[derive(Clone, Default)]

@@ -174,6 +174,11 @@ impl Outbound {
         &self.pacer
     }
 
+    /// The lane's number.
+    pub fn lane(&self) -> u32 {
+        self.cfg.lane
+    }
+
     pub fn stats(&self) -> &Stats {
         &self.stats
     }
@@ -590,11 +595,11 @@ mod tests {
         }
         assert_eq!(
             wire_hash(fixed),
-            0x8ff2_75d3_cf6e_e43a,
+            0x6448_bdc6_f7f4_c7fc,
             "starting estimates"
         );
-        assert_eq!(wire_hash(lz4), 0xc120_8c3c_2358_b1c4, "LZ4 favoured");
-        assert_eq!(wire_hash(zstd), 0x8fa6_baca_45f1_b0bb, "zstd favoured");
+        assert_eq!(wire_hash(lz4), 0xa022_1d2c_000c_ee22, "LZ4 favoured");
+        assert_eq!(wire_hash(zstd), 0x637a_d00f_deca_3b4d, "zstd favoured");
     }
 
     #[test]

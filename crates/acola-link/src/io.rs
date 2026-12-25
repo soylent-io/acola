@@ -104,6 +104,11 @@ impl Handle {
         }
     }
 
+    /// The lane's number.
+    pub fn lane(&self) -> u32 {
+        self.0.lock().out.lane()
+    }
+
     /// The lane has stopped: the peer closed it, or it failed.
     pub fn stopped(&self) -> bool {
         self.0.lock().stopped

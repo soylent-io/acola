@@ -1924,3 +1924,152 @@ fn a_directory_counts_as_listed_once_the_kernel_opens_it() {
     assert!(!t.fs.opened_dir(b"d/f"));
     assert!(!t.fs.opened_dir(b"nothing"));
 }
+
+/// The READs sent since the last call.
+fn reads(t: &T) -> Vec<acola_proto::Read> {
+    t.up.take()
+        .into_iter()
+        .filter_map(|(ty, body)| match RemoteMsg::decode(ty, &body).unwrap() {
+            RemoteMsg::Read(r) => Some(r),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The reply to `r` of a file whose content is `content`, at `version`: one piece per chunk,
+/// each cut into parts of at most `part` bytes, as a client with PACED_READS sends it.
+fn parts(
+    r: &acola_proto::Read,
+    node: u64,
+    version: u64,
+    content: &[u8],
+    part: usize,
+) -> Vec<(u64, u64, u64, bool, Vec<u8>)> {
+    let size = content.len() as u64;
+    let end = if r.whole {
+        size
+    } else {
+        (r.offset + r.length).min(size)
+    };
+    let mut out = vec![];
+    let mut at = if r.whole { 0 } else { r.offset };
+    while at < end {
+        let chunk_end = ((at / CHUNK + 1) * CHUNK).min(end);
+        let to = (at + part as u64).min(chunk_end);
+        let bytes = content[at as usize..to as usize].to_vec();
+        out.push((node, version, at, to == size, bytes));
+        at = to;
+    }
+    out
+}
+
+fn send_part(
+    t: &T,
+    req: u64,
+    (node, version, offset, eof, bytes): &(u64, u64, u64, bool, Vec<u8>),
+) {
+    data_at(t, req, *node, *version, *offset, *eof, bytes);
+}
+
+/// separate-flows 2.1: chunks of two replies arrive in parts, interleaved: each is built from
+/// its parts. A part that does not follow the ones before is dropped, and its chunk with it.
+#[test]
+fn chunks_in_parts_of_two_interleaved_replies() {
+    let t = setup();
+    let size = CHUNK + 1000;
+    listed(
+        &t,
+        &[
+            (b"a", 20, Kind::File, size),
+            (b"b", 21, Kind::File, size),
+            (b"c", 22, Kind::File, 100_000),
+        ],
+    );
+    let content =
+        |seed: u8, n: u64| -> Vec<u8> { (0..n).map(|i| (i % 251) as u8 ^ seed).collect() };
+    let (ca, cb, cc) = (content(1, size), content(2, size), content(3, 100_000));
+    let read = |name: &str, n: u64| {
+        let (done, rx) = answer();
+        t.fs.read(ino(&t, ROOT, name), 0, n as u32, done);
+        rx
+    };
+    let (ra, rb) = (read("a", size), read("b", size));
+    let rs = reads(&t);
+    assert_eq!(rs.len(), 2);
+    let pa = parts(&rs[0], 20, 1_000, &ca, 40 << 10);
+    let pb = parts(&rs[1], 21, 1_000, &cb, 24 << 10);
+    assert!(pa.len() > 2 && pb.len() > 2);
+    for i in 0..pa.len().max(pb.len()) {
+        if let Some(p) = pa.get(i) {
+            send_part(&t, rs[0].req, p);
+        }
+        if let Some(p) = pb.get(i) {
+            send_part(&t, rs[1].req, p);
+        }
+    }
+    assert_eq!(now(&ra).unwrap(), ca);
+    assert_eq!(now(&rb).unwrap(), cb);
+
+    let rx = read("c", 100);
+    let r = reads(&t).remove(0);
+    let p = parts(&r, 22, 1_000, &cc, 16 << 10);
+    send_part(&t, r.req, &p[1]);
+    for q in &p {
+        send_part(&t, r.req, q);
+    }
+    assert_eq!(now(&rx).unwrap(), &cc[..100]);
+}
+
+/// separate-flows 2.1: a reply older than one that came before it on another lane does not
+/// take the file back to its old version; the read it would have answered asks again.
+#[test]
+fn an_older_reply_after_a_newer_one_keeps_the_newer_version() {
+    let t = setup();
+    let size = 8 * CHUNK;
+    listed(&t, &[(b"f", 23, Kind::File, size)]);
+    let f = ino(&t, ROOT, "f");
+    let (old, new) = (vec![1u8; size as usize], vec![2u8; size as usize]);
+    let (done, first) = answer();
+    t.fs.read(f, 0, 10, done);
+    let r1 = reads(&t).remove(0);
+    let (done, far) = answer();
+    t.fs.read(f, 6 * CHUNK, 10, done);
+    let r2 = reads(&t).remove(0);
+    assert_eq!(r2.offset, 6 * CHUNK);
+    for p in parts(&r2, 23, 2_000, &new, 64 << 10) {
+        send_part(&t, r2.req, &p);
+    }
+    assert_eq!(now(&far).unwrap(), &new[..10]);
+    for p in parts(&r1, 23, 1_000, &old, 64 << 10) {
+        send_part(&t, r1.req, &p);
+    }
+    assert_eq!(t.fs.getattr(f).unwrap().ctime, 2_000);
+    pending(&first);
+    let r3 = reads(&t).remove(0);
+    assert_eq!(r3.offset, 0);
+    for p in parts(&r3, 23, 2_000, &new, 64 << 10) {
+        send_part(&t, r3.req, &p);
+    }
+    assert_eq!(now(&first).unwrap(), &new[..10]);
+}
+
+/// separate-flows 2.1: a whole READ in parts that the client starts again at a new version
+/// gives the new version.
+#[test]
+fn a_whole_read_in_parts_restarted_at_a_new_version() {
+    let t = setup();
+    listed(&t, &[(b"f", 24, Kind::File, 2)]);
+    let f = ino(&t, ROOT, "f");
+    let (done, rx) = answer();
+    t.fs.open(f, true, false, true, done);
+    let r = reads(&t).remove(0);
+    assert!(r.whole);
+    data_at(&t, r.req, 24, 1_000, 0, false, b"a");
+    data_at(&t, r.req, 24, 2_000, 0, false, b"xy");
+    pending(&rx);
+    data_at(&t, r.req, 24, 2_000, 2, true, b"z");
+    now(&rx).unwrap();
+    let (done, read) = answer();
+    t.fs.read(f, 0, 100, done);
+    assert_eq!(now(&read).unwrap(), b"xyz");
+}

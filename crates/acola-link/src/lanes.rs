@@ -86,6 +86,54 @@ impl Router {
     }
 }
 
+impl Router {
+    /// The lanes that are up, lane 0 first.
+    fn running(&self) -> Vec<Handle> {
+        let mut all = vec![self.zero.clone()];
+        all.extend(self.extra.handles().into_iter().filter(|h| !h.stopped()));
+        all
+    }
+
+    /// The lane a READ's reply of `length` bytes goes on as bulk (C2L), or `None` when it goes
+    /// whole in C2 (separate-flows F5): the least-filled extra lane when the peer takes parts
+    /// there (`parts`), else lane 0.
+    pub fn reply(&self, length: u64, parts: bool) -> Option<Handle> {
+        let (mut outstanding, mut rate) = (0, None::<f64>);
+        for h in self.running() {
+            h.with(|o| {
+                let p = o.pacer();
+                outstanding += p.in_flight();
+                outstanding += (o.queued(Class::C2) + o.queued(Class::C2L)) as u64;
+                if let Some(r) = p.path_rate() {
+                    rate = Some(rate.map_or(r, |m| m.max(r)));
+                }
+            });
+        }
+        let rtt = self.zero.with(|o| o.pacer().rtt());
+        if !crate::pace::reply_is_bulk(length, outstanding, rate, rtt) {
+            return None;
+        }
+        let extra = parts.then(|| self.extra.pick(Class::C2L)).flatten();
+        Some(extra.unwrap_or_else(|| self.zero.clone()))
+    }
+
+    /// The lane numbered `lane` if it is up, else lane 0.
+    pub fn numbered(&self, lane: u32) -> Handle {
+        self.running()
+            .into_iter()
+            .find(|h| h.lane() == lane)
+            .unwrap_or_else(|| self.zero.clone())
+    }
+
+    /// Bytes of READ replies queued on all lanes, in C2 and C2L.
+    pub fn replies_queued(&self) -> usize {
+        self.running()
+            .iter()
+            .map(|h| h.queued(Class::C2) + h.queued(Class::C2L))
+            .sum()
+    }
+}
+
 /// The CONNECT that opens lane `lane`, as a raw frame: it goes before the lane's link starts, so
 /// the lane's compression streams start after it on both sides.
 pub fn connect_frame(lane: u32, token: &Secret<32>) -> Vec<u8> {
@@ -500,6 +548,38 @@ mod tests {
         busy_peer.join().unwrap();
         busy.join().unwrap();
         assert!(set.lost(Class::U4));
+    }
+
+    /// separate-flows 2.1: a large reply goes as bulk, on an extra lane only when the peer
+    /// takes parts there; a small one whole; one within the budget whole too.
+    #[test]
+    fn a_reply_goes_whole_or_on_the_bulk_lane() {
+        use crate::io::Link;
+        let lane = |n: u32| {
+            let (r1, w1) = std::io::pipe().unwrap();
+            let (r2, w2) = std::io::pipe().unwrap();
+            let mut cfg = crate::lane::Config::new(true, crate::codec::Config::default());
+            cfg.lane = n;
+            let ours = Link::start(cfg, r1, w2, |_, _, _| Ok(())).unwrap();
+            cfg.local = false;
+            let peer = Link::start(cfg, r2, w1, |_, _, _| Ok(())).unwrap();
+            (ours, peer)
+        };
+        let (zero, _zp) = lane(0);
+        let (one, _op) = lane(1);
+        let set = LaneSet::default();
+        let r = Router::new(zero.handle(), set.clone());
+        // No rate yet: the prior, 50 ms of a WAN's or a LAN's (the pipes may have measured the
+        // RTT of either).
+        let large = 100 << 20;
+        assert!(r.reply(64 << 10, true).is_none());
+        assert!(r.reply(256 << 10, true).is_none());
+        assert_eq!(r.reply(large, true).map(|h| h.lane()), Some(0));
+        set.add(one.handle());
+        assert_eq!(r.reply(large, true).map(|h| h.lane()), Some(1));
+        assert_eq!(r.reply(large, false).map(|h| h.lane()), Some(0));
+        assert_eq!(r.numbered(1).lane(), 1);
+        assert_eq!(r.numbered(7).lane(), 0);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::breadth::{self, Breadth};
 use crate::identity::{Registry, tree_root};
 use crate::node::Tree;
 use crate::platform;
-use crate::serve::{CHUNK, PAGE, Pool, Request, Transport, push_path, serve};
+use crate::serve::{CHUNK, PAGE, Pool, Reply, Request, Transport, push_path, serve};
 
 // ---- helpers ----
 
@@ -719,6 +719,9 @@ struct Watched {
     then: Box<dyn Fn(usize) + Send + Sync>,
     waits: Mutex<Vec<usize>>,
     full: bool,
+    /// The lengths replies were planned for, and each piece's plan: lane n for the n-th.
+    plans: Mutex<Vec<u64>>,
+    replies: Mutex<Vec<Reply>>,
 }
 
 impl Watched {
@@ -728,6 +731,8 @@ impl Watched {
             then: Box::new(then),
             waits: Mutex::default(),
             full: false,
+            plans: Mutex::default(),
+            replies: Mutex::default(),
         }
     }
 
@@ -742,6 +747,17 @@ impl Transport for Watched {
         self.rec.send(msg)?;
         (self.then)(self.rec.0.lock().unwrap().len());
         Ok(())
+    }
+
+    fn reply(&self, length: u64) -> Reply {
+        let mut plans = self.plans.lock().unwrap();
+        plans.push(length);
+        Reply(Some(plans.len() as u32))
+    }
+
+    fn send_reply(&self, msg: &LocalMsg<'_>, reply: Reply) -> std::io::Result<()> {
+        self.replies.lock().unwrap().push(reply);
+        self.send(msg)
     }
 
     fn wait_room(&self) -> std::io::Result<()> {
@@ -848,6 +864,9 @@ fn a_file_changing_during_a_whole_read_is_sent_again_at_its_new_version() {
     let offsets: Vec<(u64, bool)> = got.iter().map(|p| (p.0, p.2)).collect();
     let c = CHUNK as u64;
     assert_eq!(offsets, [(0, false), (0, false), (c, false), (2 * c, true)]);
+    // One plan for the reply, from its first piece; the restart keeps its lane (D7).
+    assert_eq!(*w.plans.lock().unwrap(), [old.len() as u64]);
+    assert_eq!(*w.replies.lock().unwrap(), [Reply(Some(1)); 4]);
     assert_ne!(got[0].1, got[1].1, "the old version, then the new");
     assert!(got[1..].iter().all(|p| p.1 == got[1].1));
     assert_eq!(got[0].3, old[..CHUNK]);

@@ -46,6 +46,25 @@ pub trait Transport: Send + Sync {
     fn push_room(&self, _class: Class, _wait: Duration) -> io::Result<bool> {
         Ok(true)
     }
+
+    /// How the reply to a READ of `length` bytes goes (separate-flows F5); its pieces then go
+    /// through [`Transport::send_reply`].
+    fn reply(&self, _length: u64) -> Reply {
+        Reply::WHOLE
+    }
+
+    /// Sends a piece of a READ's reply as `reply` says.
+    fn send_reply(&self, msg: &LocalMsg<'_>, _reply: Reply) -> io::Result<()> {
+        self.send(msg)
+    }
+}
+
+/// How a READ's reply goes: whole in C2, or as bulk (C2L) on the lane it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reply(pub Option<u32>);
+
+impl Reply {
+    pub const WHOLE: Reply = Reply(None);
 }
 
 /// A request from the remote, owned so it can wait in the pool's queue. READ's version is not
@@ -412,6 +431,9 @@ fn read(
     let mut at = if whole { 0 } else { offset };
     // A whole read's version and size, from its first piece.
     let mut first = None;
+    // How the reply goes, chosen at its first piece and kept across restarts: all its pieces
+    // use one lane, in order (D7).
+    let mut how = None;
     let (mut sent, mut restarts) = (0, 0);
     loop {
         if whole && sent >= FREE_PIECES {
@@ -462,7 +484,9 @@ fn read(
             raw: false,
             bytes: &buf,
         };
-        send(out, LocalMsg::Data(msg))?;
+        let how = *how.get_or_insert_with(|| out.reply(limit - from));
+        out.send_reply(&LocalMsg::Data(msg), how)
+            .map_err(Fail::Link)?;
         sent += 1;
         if end == limit {
             return Ok(end);

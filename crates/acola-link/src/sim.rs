@@ -960,10 +960,12 @@ mod tests {
         /// Those with which the outstanding data replies would take longer than this at the
         /// path's estimated rate; with no estimate yet, `guess` bytes/s (0: bulk).
         Budget(Duration, f64),
+        /// The rule chosen: [`crate::pace::reply_is_bulk`].
+        Chosen,
     }
 
     impl Rule {
-        fn bulk(self, n: u64, outstanding: u64, rate: Option<f64>) -> bool {
+        fn bulk(self, n: u64, outstanding: u64, rate: Option<f64>, rtt: Option<Duration>) -> bool {
             if n <= LIMIT {
                 return false;
             }
@@ -973,6 +975,7 @@ mod tests {
                     let rate = rate.unwrap_or(guess);
                     (outstanding + n) as f64 > rate * t.as_secs_f64()
                 }
+                Rule::Chosen => crate::pace::reply_is_bulk(n, outstanding, rate, rtt),
             }
         }
     }
@@ -994,7 +997,7 @@ mod tests {
                     (a, b) => a.or(b),
                 };
                 // Size decides per chunk, Budget per READ.
-                let bulk_read = s.rule.bulk(r.length, outstanding, rate);
+                let bulk_read = s.rule.bulk(r.length, outstanding, rate, p.rtt());
                 let mut at = r.offset;
                 while at < r.offset + r.length {
                     let n = (r.offset + r.length - at).min(FILE_CHUNK) as usize;
@@ -1008,8 +1011,8 @@ mod tests {
                         bytes,
                     };
                     let bulk = match s.rule {
-                        Rule::Size => s.rule.bulk(n as u64, 0, None),
-                        Rule::Budget(..) => bulk_read,
+                        Rule::Size => s.rule.bulk(n as u64, 0, None, None),
+                        _ => bulk_read,
                     };
                     if s.apart && bulk {
                         s.replies.push(
@@ -1119,12 +1122,28 @@ mod tests {
     ];
 
     /// Runs `load` on a path of [`PATHS`] for 60 s after 15 s; one line of results.
-    fn run_load(
+    fn run_load(path: (f64, Duration, usize, usize), load: Load, v: Variant, rule: Rule) -> String {
+        run_window(
+            path,
+            load,
+            v,
+            rule,
+            Duration::from_secs(15),
+            Duration::from_secs(75),
+        )
+        .0
+    }
+
+    /// Runs `load` from 0 to `to`, counting from `from`: a line of results, and the small reads'
+    /// waits.
+    fn run_window(
         (rate, rtt, limit, buffer): (f64, Duration, usize, usize),
         (name, sessions, kib, event): Load,
         v: Variant,
         rule: Rule,
-    ) -> String {
+        from: Duration,
+        to: Duration,
+    ) -> (String, Vec<Duration>) {
         let mut rng = Rng(0x5eed);
         let noise: Vec<u8> = (0..FILE_CHUNK).map(|_| rng.next_u64() as u8).collect();
         let sec = Duration::from_secs;
@@ -1164,7 +1183,6 @@ mod tests {
             }
             all.push(s);
         }
-        let (from, to) = (sec(15), sec(75));
         net.run_until(from).unwrap();
         let before: Vec<_> = all
             .iter()
@@ -1180,6 +1198,7 @@ mod tests {
         }
         net.run_until(to).unwrap();
         let mut line = format!("{name:24} {:6}", format!("{v:?}"));
+        let mut waits = vec![];
         for (s, (got, n)) in all.iter().zip(before) {
             let s = s.borrow();
             if s.large {
@@ -1189,6 +1208,7 @@ mod tests {
             if s.small {
                 let mut w = s.waits[n..].to_vec();
                 w.sort();
+                waits.extend(&w);
                 if w.is_empty() {
                     line += " | no small read ended";
                     continue;
@@ -1205,7 +1225,33 @@ mod tests {
                 );
             }
         }
-        line
+        (line, waits)
+    }
+
+    /// Task 2.1: with 1 and 2 large reads beside small ones, 95% of the small reads stay within
+    /// the RTT + 25 ms + 2 bulk frames, on both paths and with or without a bulk lane.
+    #[test]
+    fn large_reads_keep_small_reads_within_the_bound() {
+        let loads: [Load; 2] = [
+            ("large + small", &[LARGE, SMALL], 4, ""),
+            ("2 large + small", &[LARGE, LARGE, SMALL], 4, ""),
+        ];
+        for path @ (rate, rtt, ..) in PATHS {
+            // A bulk frame: D5's cut, at least 8 KiB, at the path's rate.
+            let frame = (4 * MS)
+                .min(rtt / 4)
+                .max(Duration::from_secs_f64(8192.0 / rate));
+            let bound = rtt + 25 * MS + 2 * frame;
+            for load in loads {
+                for v in [Variant::Paced, Variant::Lanes] {
+                    let sec = Duration::from_secs;
+                    let (line, mut w) = run_window(path, load, v, RULE, sec(15), sec(45));
+                    w.sort();
+                    let p95 = w[(w.len() - 1) * 95 / 100];
+                    assert!(p95 <= bound, "{line}: p95 {p95:?} over {bound:?}");
+                }
+            }
+        }
     }
 
     /// separate-flows task 1.4: small serial reads beside large reads with read-ahead. Run with
@@ -1243,7 +1289,7 @@ mod tests {
     }
 
     /// The rule task 1.5 chose.
-    const RULE: Rule = Rule::Budget(Duration::from_millis(50), 6e6);
+    const RULE: Rule = Rule::Chosen;
 
     /// separate-flows task 1.5: serial reads of 64 KiB to 1 MiB, and 1.4's loads with a large
     /// read, under each candidate rule. Run with
@@ -1264,7 +1310,11 @@ mod tests {
             ("256 KiB reads + small", &[SMALL, SMALL], 256, ""),
         ];
         let ms = Duration::from_millis;
-        let rules = [Rule::Size, Rule::Budget(ms(25), 6e6), RULE];
+        let rules = [
+            Rule::Size,
+            Rule::Budget(ms(25), 6e6),
+            Rule::Budget(ms(50), 6e6),
+        ];
         for path in PATHS {
             println!("path {:.2} MB/s, {} ms", path.0 / 1e6, path.1.as_millis());
             for load in serial.iter().chain(&bounded) {

@@ -255,7 +255,7 @@ mod tests {
         let r = Report {
             mechanism: Mechanism::Stub,
             why: vec!["streamlocal: closed before the agent answered".into()],
-            lanes: vec![(1, sent, 40_000_000), (2, [0; 11], 0)],
+            lanes: vec![(1, sent, 40_000_000), (2, [0; Class::ALL.len()], 0)],
         };
         assert_eq!(
             r.lines(),
@@ -274,7 +274,7 @@ mod tests {
         let plain = Report {
             mechanism: Mechanism::Streamlocal,
             why: vec![],
-            lanes: vec![(1, [0; 11], 0)],
+            lanes: vec![(1, [0; Class::ALL.len()], 0)],
         };
         assert_eq!(plain.lines()[0], "lanes: 2 over streamlocal");
     }

@@ -212,11 +212,12 @@ impl Shared {
     }
 }
 
-/// A frame on an extra lane: pushed contents only (D4).
+/// A frame on an extra lane: pushed contents (D4), and READ replies, which this agent takes
+/// there as it offers PACED_READS (separate-flows F5).
 fn extra_frame(s: &std::sync::Weak<Shared>, lane: u32, ty: u8, body: &[u8]) -> Result<()> {
     let msg = LocalMsg::decode(ty, body)?;
     match (&msg, s.upgrade().and_then(|s| s.fs.get().cloned())) {
-        (LocalMsg::Data(d), Some(fs)) if d.req.is_none() => {
+        (LocalMsg::Data(_), Some(fs)) => {
             fs.on_msg(&msg);
             Ok(())
         }

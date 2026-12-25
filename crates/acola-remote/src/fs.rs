@@ -372,6 +372,42 @@ struct Chunks {
     arrived: u64,
     /// The file's chunks, once the piece with eof has said where it ends.
     end: Option<u64>,
+    /// Chunks arriving in parts (PACED_READS): each one's version and bytes so far.
+    parts: HashMap<u64, (u64, Vec<u8>)>,
+}
+
+impl Chunks {
+    /// Takes a piece of chunk `offset / CHUNK`; returns the chunk once it is whole: the piece
+    /// itself when it is one, else its parts so far. The parts of one reply come in order; a
+    /// part that does not follow the ones before, or is of another version, is dropped.
+    fn piece(&mut self, d: &acola_proto::Data<'_>) -> Option<(u64, Arc<[u8]>)> {
+        let c = d.offset / CHUNK;
+        let start = c * CHUNK;
+        let end = d.offset + d.bytes.len() as u64;
+        let whole = end == start + CHUNK || d.eof;
+        if d.offset == start && whole {
+            self.parts.remove(&c);
+            return Some((c, d.bytes.into()));
+        }
+        // A range past the end gets one empty piece, not at a chunk's start.
+        if d.bytes.is_empty() {
+            return None;
+        }
+        if d.offset == start {
+            self.parts.insert(c, (d.version, Vec::new()));
+        }
+        let (version, bytes) = self.parts.get_mut(&c)?;
+        if *version != d.version || start + bytes.len() as u64 != d.offset {
+            self.parts.remove(&c);
+            return None;
+        }
+        bytes.extend_from_slice(d.bytes);
+        if !whole {
+            return None;
+        }
+        let (_, bytes) = self.parts.remove(&c)?;
+        Some((c, bytes.into()))
+    }
 }
 
 impl Chunks {
@@ -1421,32 +1457,36 @@ impl State {
                     return;
                 };
                 let keep = !State::follows_local(&self.copies, ino, n);
-                // Replies come in any order: this one may be older than the copy-up that
-                // staged the file, or than one in flight, which gives the size when it ends.
-                // The size and version of a staged file are the build's.
-                if !keep && n.version != d.version {
+                // Replies come in any order, on lane 0 and a bulk lane: this one may be older
+                // than the copy-up that staged the file, or than one in flight, which gives the
+                // size when it ends. The size and version of a staged file are the build's.
+                // A reply older than the version known gives neither (separate-flows F5).
+                let stale = !keep && d.version < n.version;
+                if !keep && n.version < d.version {
                     // The file changed locally: these bytes are its new version.
                     n.version = d.version;
                     n.ctime = d.version as i64;
                 }
                 if d.eof {
                     let size = d.offset + d.bytes.len() as u64;
-                    if !keep {
+                    if !keep && !stale {
                         n.diverged |= n.size != size;
                         n.size = size;
                     }
                     p.end = Some(size.div_ceil(CHUNK));
                 }
-                let aligned = d.offset.is_multiple_of(CHUNK);
-                if aligned {
+                let piece = p.piece(d);
+                if piece.is_some() {
                     p.arrived += 1;
                 }
                 // The pieces may come in any order: the reply ends when all of them are here,
                 // not at the one with eof.
                 let (first, count, complete) = (p.first, p.count, p.complete());
-                if aligned {
-                    let c = d.offset / CHUNK;
-                    self.store.insert((ino, c), d.version, d.bytes.into());
+                if let Some((c, bytes)) = piece {
+                    // A stale chunk would replace a newer one: its waiters ask again.
+                    if !stale {
+                        self.store.insert((ino, c), d.version, bytes);
+                    }
                     self.inflight.remove(&(ino, c));
                     self.wake_chunk(up, (ino, c));
                 }
@@ -2103,6 +2143,7 @@ impl State {
                     whole,
                     arrived: 0,
                     end: None,
+                    parts: HashMap::new(),
                 }),
             );
             self.stats.read_requests += 1;

@@ -24,7 +24,7 @@ use std::time::Duration;
 use acola_proto::{Class as Priority, Entry, Kind, LocalMsg, NodeRef};
 
 use crate::node::Tree;
-use crate::serve::{CHUNK, Transport, push_dir, push_file};
+use crate::serve::{CHUNK, Reply, Transport, push_dir, push_file};
 
 /// Entries pushed before the walk stops (D2: about 10 MB compressed, est.).
 pub const CAP: u64 = 1_000_000;
@@ -528,19 +528,38 @@ struct Tap {
     walk: Arc<Walk>,
 }
 
-impl Transport for Tap {
-    fn send(&self, msg: &LocalMsg<'_>) -> io::Result<()> {
+impl Tap {
+    /// Sends `msg` with `send`, telling the walk.
+    fn tapped(
+        &self,
+        msg: &LocalMsg<'_>,
+        send: impl FnOnce(&dyn Transport) -> io::Result<()>,
+    ) -> io::Result<()> {
         // A file read is noted first, so the walk does not push it meanwhile; a listing after it
         // is sent, so nothing it queues can overtake it.
         let data = matches!(msg, LocalMsg::Data(_));
         if data && !self.walk.stopping() {
             self.walk.note(msg);
         }
-        self.out.send(msg)?;
+        send(&*self.out)?;
         if !data && !self.walk.stopping() {
             self.walk.note(msg);
         }
         Ok(())
+    }
+}
+
+impl Transport for Tap {
+    fn send(&self, msg: &LocalMsg<'_>) -> io::Result<()> {
+        self.tapped(msg, |out| out.send(msg))
+    }
+
+    fn reply(&self, length: u64) -> Reply {
+        self.out.reply(length)
+    }
+
+    fn send_reply(&self, msg: &LocalMsg<'_>, reply: Reply) -> io::Result<()> {
+        self.tapped(msg, |out| out.send_reply(msg, reply))
     }
 
     fn wait_room(&self) -> io::Result<()> {

@@ -143,6 +143,32 @@ pub struct Pacer {
     train_rate: Filter<f64>,
 }
 
+/// A READ's reply stays whole in C2 up to this size, or while the data replies outstanding with
+/// it take at most `REPLY_BUDGET` at the path's rate (separate-flows F5).
+pub const REPLY_WHOLE: u64 = 64 << 10;
+pub const REPLY_BUDGET: Duration = Duration::from_millis(50);
+
+/// Whether a READ's reply of `length` bytes goes as bulk (C2L): over [`REPLY_WHOLE`], and with
+/// the `outstanding` reply bytes taking more than [`REPLY_BUDGET`] at `rate`; with no rate yet,
+/// at D6's prior for a path of `rtt`.
+pub fn reply_is_bulk(
+    length: u64,
+    outstanding: u64,
+    rate: Option<f64>,
+    rtt: Option<Duration>,
+) -> bool {
+    let rate = rate.unwrap_or_else(|| prior_rate(rtt));
+    length > REPLY_WHOLE && (outstanding + length) as f64 > rate * REPLY_BUDGET.as_secs_f64()
+}
+
+/// The rate a path of round trip `rtt` usually has: a LAN under 2 ms (D18), else a WAN (D6).
+fn prior_rate(rtt: Option<Duration>) -> f64 {
+    match rtt {
+        Some(r) if r < LAN_RTT => LAN_RATE,
+        _ => WAN_RATE,
+    }
+}
+
 /// A train's rate is taken once this much of it is acknowledged.
 const TRAIN_MIN: u64 = 64 << 10;
 
@@ -314,11 +340,7 @@ impl Pacer {
         if self.mode != Mode::Startup {
             return est;
         }
-        let prior = match self.rtt() {
-            Some(r) if r < LAN_RTT => LAN_RATE,
-            _ => WAN_RATE,
-        };
-        est.max(prior)
+        est.max(prior_rate(self.rtt()))
     }
 
     /// `n` bytes were written. `sample` frames give RTT and rate samples when acknowledged;
@@ -644,5 +666,20 @@ mod tests {
         );
         p.last_rtt = Some((Duration::ZERO, min + 8 * MS));
         assert!(!p.queued());
+    }
+
+    #[test]
+    fn a_reply_is_bulk_over_64_kib_and_the_budget() {
+        let wan = Some(121 * MS);
+        // 50 ms at 6 MB/s is 300 kB.
+        assert!(!reply_is_bulk(64 << 10, 10 << 20, Some(6e6), wan));
+        assert!(!reply_is_bulk(256 << 10, 0, Some(6e6), wan));
+        assert!(reply_is_bulk(256 << 10, 50_000, Some(6e6), wan));
+        assert!(reply_is_bulk(512 << 10, 0, Some(6e6), wan));
+        assert!(reply_is_bulk(128 << 10, 0, Some(0.37e6), wan));
+        // No rate yet: a WAN's 6 MB/s, a LAN's 1 GB/s.
+        assert!(!reply_is_bulk(256 << 10, 0, None, wan));
+        assert!(reply_is_bulk(512 << 10, 0, None, None));
+        assert!(!reply_is_bulk(8 << 20, 0, None, Some(MS)));
     }
 }

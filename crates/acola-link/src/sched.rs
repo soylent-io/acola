@@ -112,6 +112,14 @@ impl Job {
         Job::new(Class::U4, Some(w.content), Kind::WData(w))
     }
 
+    /// The same job, leaving after the earlier ordered jobs of `key` in its class, e.g. the
+    /// pieces of one READ's reply (D7).
+    pub fn in_order(mut self, key: u64) -> Job {
+        self.file = Some(key);
+        self.ordered = true;
+        self
+    }
+
     /// The same job in another class, e.g. a push demoted to C5.
     pub fn with_class(mut self, class: Class) -> Job {
         self.class = class;
@@ -430,6 +438,44 @@ mod tests {
         }
         s.push(data(2, None, 2000));
         assert_eq!(decode(&s.pop(|_| true, 16 << 10).unwrap()).0, 2);
+    }
+
+    /// separate-flows 2.1: a small READ's reply queued while a large one goes as bulk is the
+    /// next frame cut; the large one's pieces keep their order.
+    #[test]
+    fn a_small_reply_overtakes_a_bulk_reply() {
+        let mut s = Scheduler::new();
+        for k in 0..2 {
+            s.push(
+                Job::data(DataOut {
+                    req: Some(1),
+                    node: NodeRef(5),
+                    version: 1,
+                    offset: k * 64,
+                    eof: k == 1,
+                    raw: false,
+                    bytes: vec![7; 64],
+                })
+                .in_order(1)
+                .with_class(Class::C2L),
+            );
+        }
+        let p = s.pop(|_| true, 16).unwrap();
+        assert_eq!((p.class, decode(&p).1), (Class::C2L, 0));
+        s.push(data(6, Some(2), 100));
+        let p = s.pop(|_| true, 16).unwrap();
+        assert_eq!((p.class, decode(&p).0), (Class::C2, 6));
+        let rest: Vec<(Class, u64)> =
+            std::iter::from_fn(|| s.pop(|_| true, 16).map(|p| (p.class, decode(&p).1))).collect();
+        let large: Vec<u64> = rest
+            .iter()
+            .skip_while(|r| r.0 == Class::C2)
+            .map(|&(c, at)| {
+                assert_eq!(c, Class::C2L);
+                at
+            })
+            .collect();
+        assert_eq!(large, [16, 32, 48, 64, 80, 96, 112]);
     }
 
     /// Task 3.1: whatever bulk is queued, a demand frame queued at any moment is the next frame

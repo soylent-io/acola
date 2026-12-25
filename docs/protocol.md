@@ -93,6 +93,7 @@ This build: protocol 1, accepting peers from 1.
 | `0x8` | METADATA_CACHE | remote metadata cache (D11) |
 | `0x10` | KEPT_OUTPUTS | kept outputs (D25) |
 | `0x20` | OVERLAY | the overlay mode, and PLAIN when the build runs without it (overlay-mode V1, V5) |
+| `0x40` | PACED_READS | a READ's reply in C2L may come in parts of a chunk and on an extra lane (separate-flows F5) |
 
 | CPU bit | Name | Meaning |
 |---|---|---|
@@ -107,6 +108,7 @@ Strictly ordered within a direction. Within a class: shortest remaining first, t
 | C0 |  | HELLO, ACK, PING, PONG, BYE, CONNECT, AUTH, RUN, SIGNAL, CACHE_DELTA, INVAL, APPLIED | control: drives the other side's pacing and correctness; tiny |
 | C1 |  | DIR, ENTRY, ATTR, VALID, ERR | demand metadata: a process is blocked; metadata unblocks further lookups |
 | C2 |  | DATA | demand data: a process is blocked |
+| C2L | yes |  | demand data too large to send whole: DATA answering a READ, paced, cut into bulk frames with PACED_READS (separate-flows F5) |
 | C3 | yes | DIR, PLAN | predicted metadata: cheapest bytes, highest hit value |
 | C4 | yes | DATA | predicted data within the horizon (D12) |
 | C5 | yes |  | speculative: pushes below the confidence threshold, only into idle bandwidth; the predictor demotes C4 pushes here |
