@@ -311,10 +311,10 @@ overlay_checks() {
 }
 
 # Builds of a commit without a local clone (change git-source), from a small public
-# repository: two commits in a row, each changing its one source file.
+# repository: a commit and its child, which changes its one source file.
 git_repo=antirez/kilo
-git_a=0099562d0e79aea0c6deedfa1ee0ef4a3a8883b7
-git_b=7709a04ae8520c5b04d261616098cebf742f5a23
+git_a=69c3ce609d1e8df3956cba6db3d296a7cf3af3de
+git_b=323d93b29bd89a2cb446de90c4ed4fea1764176e
 git_checks() {
 	if $proto; then
 		skip "git source" "prototype: no --git"
@@ -335,7 +335,7 @@ git_checks() {
 	check "git: no source file comes back" test ! -e "$g/kilo.c" -a ! -e "$g/Makefile"
 	gitrun $git_a "$g" "$build" >"$tmp/git2.log" 2>&1
 	check "git: a rebuild fetches nothing" grep -q "git: $git_a, cached" "$tmp/git2.log"
-	check "git: a rebuild builds nothing" grep -q "is up to date" "$tmp/git2.log"
+	check "git: a rebuild builds nothing" grep -q "Nothing to be done\|is up to date" "$tmp/git2.log"
 	gitrun $git_b "$g" "$build" >"$tmp/git3.log" 2>&1
 	check "git: the next commit rewrites its one changed file" grep -q "git: $git_b, fetched .*, 1 files rewritten" "$tmp/git3.log"
 	a=$(sed -n 's/.*fetched \([0-9]*\) bytes.*/\1/p' "$tmp/git1.log")

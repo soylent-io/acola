@@ -93,6 +93,41 @@ pull_files = ["!target/"]
 With that `.acola`, `cargo acola build`, `cargo acola test` or `cargo acola clippy` need no
 `--host`; `target/` stays on the host. More in [docs/usage.md](docs/usage.md#install).
 
+### Building a commit without a clone
+
+`acola --git REPO@REV HOST -- CMD` builds a repository's commit without a local clone: the build
+host fetches it itself, in one compressed transfer over its own link, and only the results cross
+yours. `REPO` is `OWNER/REPO` on GitHub or an `https://` URL; `REV` is a full commit hash, a
+branch or a tag (acola prints the hash a branch or tag names now).
+
+```sh
+acola --git antirez/kilo@master buildhost -- make   # results in ./kilo
+acola --git https://github.com/antirez/kilo@0099562d0e79aea0c6deedfa1ee0ef4a3a8883b7 --out kilo-old --stats buildhost -- make
+```
+
+Results come back to `--out DIR`, by default a directory named after the repository; acola
+refuses a directory with files that it did not make for the same repository. Files the build
+creates or changes come back, except what the commit's `.acola` keeps on the host;
+`--pull PATTERN` adds `pull_files` entries for repositories without one
+(`--pull '!target/' --pull 'target/release/app'`). Building the next commit into the same
+directory rewrites only the files that changed, so builds are incremental.
+
+A private repository needs a credential only when its server refuses an anonymous fetch. acola
+takes it from `credential_command` in `~/.config/acola/config.toml`, else from git's credential
+helper, and sends it over the session to that server only; use a fine-grained, read-only token:
+
+```toml
+# ~/.config/acola/config.toml
+[git."github.com"]
+credential_command = "gh auth token"
+```
+
+The build host needs `git` (and `git-lfs` for commits that use it), no FUSE. Unlike a local tree,
+the fetched source stays on the host's disk, readable by its account only: a cache per repository
+in `~/.acola/git` and a checkout per results directory, removed by `acola --forget HOST` in that
+directory or after 30 days unused. The credential is never written there. Linux build hosts for
+now. More in [git-source](openspec/changes/git-source/proposal.md).
+
 ## Status
 
 - **Design** ([DESIGN.md](docs/DESIGN.md)): how acola works as built: the agent's FUSE file system,
@@ -249,7 +284,8 @@ build over a WAN link waits on the network as little as possible.
 - Encrypted and authenticated by default (ssh, or TLS 1.3 against pinned keys).
 - Source content is never written to the host's disk: it stays in RAM for the session. Only
   output directories, staged outputs and kept outputs (encrypted with a key only your machine
-  holds) are on disk.
+  holds) are on disk. The exception is a commit built with `--git`, which the host fetches
+  itself and keeps, readable by its account only.
 - A server keeps its clients apart (namespaces, cgroups and limits per client) and shares no
   tree data between them.
 

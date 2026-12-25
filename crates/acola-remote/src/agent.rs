@@ -18,8 +18,8 @@ use acola_link::lanes::{LaneSet, Router};
 use acola_link::{Error, Job, Result, WDataOut, codec};
 use acola_proto::hello::{OFFER, caps, cpu};
 use acola_proto::{
-    Class, Commit, CredNeeded, Exit, HelloHead, Io, LocalMsg, Message, NodeRef, Plain, RemoteHello,
-    RemoteMsg, Secret, SigNum, Stat, Stream,
+    Class, Commit, Exit, HelloHead, Io, LocalMsg, Message, NodeRef, Plain, RemoteHello, RemoteMsg,
+    Secret, SigNum, Stat, Stream,
 };
 
 use crate::fs::{CopyThread, Fs, Upstream};
@@ -929,18 +929,22 @@ fn finish_results(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 /// Asks the client for a credential: CRED_NEEDED, then CRED (change git-source G7).
 struct Ask<'a> {
     h: &'a Handle,
     s: &'a Arc<Shared>,
 }
 
+#[cfg(target_os = "linux")]
 impl crate::git::Asker for Ask<'_> {
     fn ask(&mut self, server: &str) -> Option<Credential> {
         *self.s.cred.lock().unwrap() = None;
-        self.h.send(Job::message(&RemoteMsg::CredNeeded(CredNeeded {
-            server: server.as_bytes(),
-        })));
+        self.h.send(Job::message(&RemoteMsg::CredNeeded(
+            acola_proto::CredNeeded {
+                server: server.as_bytes(),
+            },
+        )));
         let s = self.s;
         s.wait(self.h, Duration::from_secs(600), || {
             s.cred.lock().unwrap().is_some()
@@ -964,6 +968,7 @@ fn refuse_commit(h: &Handle, why: &str) {
     })));
 }
 
+#[cfg(target_os = "linux")]
 /// The pull rules of a build in a checkout: RUN's output directories, file globs and entries
 /// (change git-source G5).
 fn checkout_rules(run: &RunCmd) -> PullRules {
