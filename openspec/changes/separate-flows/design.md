@@ -28,6 +28,13 @@
 - An idle slot stays up for `ControlPersist` (10 minutes) and the next session takes it, so builds
   run one after another keep the fast start. Concurrent sessions open further slots.
 - Connect commands and the `tcp` transport open a connection per flow the same way.
+- Built (task 2.2): slot 0 is the master socket of before, so a master already up is reused;
+  slot `n` is `<socket>-n`, with its own log and forwards file, and `<socket>[-n].lock` held
+  with `flock` by the launcher (and its clones: lane 0 and the stub lanes of the session). The
+  lock goes with the process, so a lock file left behind by one that is gone is free. A session
+  takes the first free slot whose socket exists (its master is up), else the first free one;
+  slots are used from 0 up, so the search ends at the first slot never used, at most 64.
+  Commands other than a build (`--install`, `bench`) hold a slot for their run too.
 - Rejected: one master for all sessions with priority between them. ssh has no priority between
   channels, and one TCP flow keeps one queue.
 

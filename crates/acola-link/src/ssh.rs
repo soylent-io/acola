@@ -42,6 +42,99 @@ impl Control {
     }
 }
 
+impl Control {
+    /// Connection slot `n` (separate-flows F1): slot 0 is the master's own socket, slot `n`
+    /// `<socket>-n`.
+    pub fn slot(&self, n: u32) -> Control {
+        if n == 0 {
+            return self.clone();
+        }
+        let socket = PathBuf::from(format!("{}-{n}", self.socket.display()));
+        Control {
+            log: socket.with_extension("log"),
+            socket,
+        }
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.socket.with_extension("lock")
+    }
+}
+
+/// Slots tried before giving up.
+const SLOTS: u32 = 64;
+
+/// A connection slot this process holds: no other session uses its master until it is dropped
+/// (separate-flows F1). The lock goes with the process, so a lock file left behind is free.
+#[derive(Debug)]
+pub struct Slot {
+    pub control: Control,
+    pub number: u32,
+    _lock: std::fs::File,
+}
+
+/// Locks `path` without waiting; `None` when another process holds it. The descriptor is
+/// close-on-exec, so a master ssh starts does not inherit the lock.
+fn try_lock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    // SAFETY: flock on an open descriptor; the lock goes with the file's close.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(f));
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EWOULDBLOCK) => Ok(None),
+        _ => Err(e),
+    }
+}
+
+/// The slot to take among the free ones, as (number, master up): the first whose master is up,
+/// so builds run one after another keep the fast start, else the first.
+fn choose(free: &[(u32, bool)]) -> Option<u32> {
+    free.iter().find(|f| f.1).or(free.first()).map(|f| f.0)
+}
+
+/// Takes a slot of `base`'s master: an idle one whose master is up (`up`), else a new one.
+/// Slots are used from 0 up, so the search ends at the first slot never used.
+pub fn take_slot(base: &Control, up: impl Fn(&Control) -> bool) -> Result<Slot> {
+    if let Some(dir) = base.socket.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut free = Vec::new();
+    for n in 0..SLOTS {
+        let c = base.slot(n);
+        let used = c.lock_path().exists() || c.socket.exists();
+        if !used && !free.is_empty() {
+            break;
+        }
+        if let Some(lock) = try_lock(&c.lock_path())? {
+            let warm = up(&c);
+            free.push((n, warm, c, lock));
+            if warm || !used {
+                break;
+            }
+        }
+    }
+    let states: Vec<(u32, bool)> = free.iter().map(|f| (f.0, f.1)).collect();
+    let n = choose(&states).ok_or_else(|| {
+        Error::Launch(format!(
+            "{}: all {SLOTS} connection slots are held",
+            base.socket.display()
+        ))
+    })?;
+    let (number, _, control, lock) = free.into_iter().find(|f| f.0 == n).expect("a chosen slot");
+    Ok(Slot {
+        control,
+        number,
+        _lock: lock,
+    })
+}
+
 /// Where acola keeps its master sockets: `~/.config/acola/ssh`.
 pub fn control_dir(home: &Path) -> PathBuf {
     settings::config_dir(home).join("ssh")
@@ -286,6 +379,8 @@ pub fn spawn(argv: &[String], terminal: Terminal) -> Result<Session> {
 #[derive(Debug, Clone)]
 pub struct Launcher {
     route: Route,
+    /// The connection slot whose master it uses, held while any clone lives (separate-flows F1).
+    slot: Option<std::sync::Arc<Slot>>,
     pub host: String,
     /// The variables RUN carries: ssh's `SendEnv` patterns, or LANG and LC_* for a connect
     /// command (D21).
@@ -301,9 +396,13 @@ impl Launcher {
         if host.is_empty() || host.starts_with('-') {
             return Err(Error::Launch(format!("{host:?} is not a host name")));
         }
+        let mut slot = None;
         let (route, send_env) = match via {
             Via::Ssh(words) => {
-                let control = Control::new(&control_dir(home), &words, host);
+                let base = Control::new(&control_dir(home), &words, host);
+                let held = take_slot(&base, |c| c.socket.exists())?;
+                let control = held.control.clone();
+                slot = Some(std::sync::Arc::new(held));
                 let version = version(&words)?;
                 let local = cipher::Local::this(&version);
                 let config = effective_config(&words, host)?;
@@ -321,9 +420,15 @@ impl Launcher {
         };
         Ok(Launcher {
             route,
+            slot,
             host: host.to_string(),
             send_env,
         })
+    }
+
+    /// The connection slot this launcher holds, for `--stats`; none for a connect command.
+    pub fn slot(&self) -> Option<u32> {
+        self.slot.as_ref().map(|s| s.number)
     }
 
     /// `ssh` or `connect`, for `--stats`.
@@ -658,6 +763,73 @@ mod tests {
         );
         let none = plan(&route(None), "box", "a");
         assert!(!none.join(" ").contains("Ciphers"));
+    }
+
+    #[test]
+    fn a_slot_whose_master_is_up_goes_first() {
+        assert_eq!(choose(&[(0, false), (2, true), (3, true)]), Some(2));
+        assert_eq!(choose(&[(1, false), (3, false)]), Some(1));
+        assert_eq!(choose(&[]), None);
+    }
+
+    /// separate-flows 2.2: concurrent sessions take slots of their own; a slot let go, or left
+    /// by a process that is gone, is taken again, the one whose master is up first.
+    #[test]
+    fn slots_are_held_alone_and_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Control::new(&dir.path().join("ssh"), &words(&["ssh"]), "h");
+        let up = |c: &Control| c.socket.exists();
+        let a = take_slot(&base, up).unwrap();
+        let b = take_slot(&base, up).unwrap();
+        assert_eq!((a.number, b.number), (0, 1));
+        assert_eq!(a.control, base);
+        assert_eq!(
+            b.control.socket,
+            PathBuf::from(format!("{}-1", base.socket.display()))
+        );
+        assert_ne!(a.control.log, b.control.log);
+        // Let go: slot 0 is free again, and taken before a new one.
+        drop(a);
+        let c = take_slot(&base, up).unwrap();
+        assert_eq!(c.number, 0);
+        // Slot 2 was used before (its lock file is left) and its master is still up: it goes
+        // before slot 3, never used.
+        drop(b);
+        std::fs::write(base.slot(2).lock_path(), "").unwrap();
+        std::fs::write(&base.slot(2).socket, "").unwrap();
+        let d = take_slot(&base, up).unwrap();
+        assert_eq!(d.number, 2);
+        let e = take_slot(&base, up).unwrap();
+        assert_eq!(e.number, 1, "a free slot before a never-used one");
+        let f = take_slot(&base, up).unwrap();
+        assert_eq!(f.number, 3);
+        drop((c, d, e, f));
+    }
+
+    /// separate-flows 2.2: two launchers to one host at once use two masters.
+    #[test]
+    fn two_concurrent_launchers_use_two_masters() {
+        let home = tempfile::tempdir().unwrap();
+        // `sh` stands in for ssh: `-V` and `-G` need no real one.
+        let via = || Via::Ssh(words(&["sh", "-c", "echo ciphers aes128-ctr", "ssh"]));
+        let a = Launcher::new(via(), "h", home.path(), false).unwrap();
+        let b = Launcher::new(via(), "h", home.path(), false).unwrap();
+        let path = |l: &Launcher| {
+            plan(&l.route, "h", "true")
+                .into_iter()
+                .find(|w| w.starts_with("ControlPath="))
+                .unwrap()
+        };
+        assert_ne!(path(&a), path(&b));
+        assert_eq!((a.slot(), b.slot()), (Some(0), Some(1)));
+        // A clone, e.g. for the session's lanes, keeps the slot.
+        let a2 = a.clone();
+        drop(a);
+        let c = Launcher::new(via(), "h", home.path(), false).unwrap();
+        assert_eq!(c.slot(), Some(2));
+        drop(a2);
+        let d = Launcher::new(via(), "h", home.path(), false).unwrap();
+        assert_eq!(d.slot(), Some(0));
     }
 
     #[test]
