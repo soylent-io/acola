@@ -8,6 +8,8 @@ pub mod fs;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 mod fuse;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+pub mod git;
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 pub mod lanes;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 mod meter;

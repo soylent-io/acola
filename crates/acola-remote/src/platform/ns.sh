@@ -5,7 +5,7 @@
 # sees the tree. fd 3 hands the FUSE descriptor back to the agent, then says which mode the
 # build got, `overlay` or `plain` (change overlay-mode V1), also left in
 # `$work/overlay/mounted`; MODE asks for `overlay`, `auto` (the same, taken by default) or
-# `plain`. SAME_PATH is the agent's request for the client's path (change
+# `plain`, or is `git` for a commit's checkout. SAME_PATH is the agent's request for the client's path (change
 # same-path).
 set -eu
 agent=$1 work=$2 mode=$3 same_path=$4 cwd=$5
@@ -17,6 +17,15 @@ mount -t tmpfs acola-run "$run"
 # Tools that read the home dir from passwd (Java's user.home) must get ours, not /root.
 awk -F: -v OFS=: -v h="$HOME" '$3 == 0 { $6 = h } 1' /etc/passwd >"$run/passwd"
 mount --bind "$run/passwd" /etc/passwd
+
+# A commit's checkout on this host's disk (change git-source G4): no mount, no fd 3.
+if [ "$mode" = git ]; then
+	base=$("$agent" agent --same-path "$work" "$work/checkout" "$same_path")
+	cd "$base/$cwd"
+	rc=0
+	"$agent" agent --exec "$@" </dev/null || rc=$?
+	exit "$rc"
+fi
 
 "$agent" agent --mount "$src"
 

@@ -18,11 +18,12 @@ use acola_link::lanes::{LaneSet, Router};
 use acola_link::{Error, Job, Result, WDataOut, codec};
 use acola_proto::hello::{OFFER, caps, cpu};
 use acola_proto::{
-    Class, Exit, HelloHead, Io, LocalMsg, Message, NodeRef, Plain, RemoteHello, RemoteMsg, Secret,
-    SigNum, Stat, Stream,
+    Class, Commit, CredNeeded, Exit, HelloHead, Io, LocalMsg, Message, NodeRef, Plain, RemoteHello,
+    RemoteMsg, Secret, SigNum, Stat, Stream,
 };
 
 use crate::fs::{CopyThread, Fs, Upstream};
+use crate::git::cred::Credential;
 use crate::lanes::LaneSocket;
 use crate::overlay::{self, Host, Keep, RealDisk};
 use crate::platform::{self, Launch};
@@ -50,6 +51,16 @@ pub struct Options {
     /// The agent's own binary.
     pub agent: PathBuf,
     pub read_only: bool,
+    /// Added to git's environment (change git-source): a test server's CA file.
+    pub git_env: Vec<(OsString, OsString)>,
+}
+
+/// What this agent offers: builds of a commit where it runs them (change git-source).
+fn offer() -> u64 {
+    match cfg!(target_os = "linux") {
+        true => OFFER,
+        false => OFFER & !caps::GIT,
+    }
 }
 
 /// The lanes as the file system's upstream: result data on the extra lanes, when there are.
@@ -116,6 +127,10 @@ struct Shared {
     lane_socket: OnceLock<LaneSocket>,
     /// The client decodes PLAIN (D5).
     client_plain: AtomicBool,
+    /// GIT: the repository's URL and the revision (change git-source G6).
+    git: Mutex<Option<(String, String)>>,
+    /// CRED's server and credential, until the fetch takes it (G7).
+    cred: Mutex<Option<(Vec<u8>, Option<Credential>)>>,
 }
 
 impl Shared {
@@ -319,7 +334,7 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
             };
             let (lane_socket, lane_token) = lanes.unzip();
             h.send(Job::message(&RemoteMsg::Hello(RemoteHello {
-                head: HelloHead::ours(OFFER),
+                head: HelloHead::ours(offer()),
                 system: std::env::consts::OS.as_bytes(),
                 arch: std::env::consts::ARCH.as_bytes(),
                 cpu: if acola_link::cipher::cpu_has_aes() {
@@ -387,6 +402,19 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
             }
         }
         LocalMsg::Bye(_) => s.bye.store(true, Ordering::SeqCst),
+        LocalMsg::Git(g) => {
+            let text = |b: &[u8]| {
+                String::from_utf8(b.to_vec()).map_err(|_| Error::Peer("GIT: not UTF-8".into()))
+            };
+            *s.git.lock().unwrap() = Some((text(g.url)?, text(g.rev)?));
+        }
+        LocalMsg::Cred(c) => {
+            let cred = c.login.as_ref().map(|l| Credential {
+                user: l.user.to_vec().into(),
+                secret: l.secret.0.to_vec().into(),
+            });
+            *s.cred.lock().unwrap() = Some((c.server.to_vec(), cred));
+        }
         _ => match s.fs.get() {
             Some(fs) => fs.on_msg(&msg),
             None => return Err(Error::Peer(format!("{} before HELLO", msg.name()))),
@@ -397,9 +425,15 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
 }
 
 fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
-    let ready = || s.fs.get().is_some() && s.run.lock().unwrap().is_some();
+    let ready = || {
+        s.fs.get().is_some() && (s.run.lock().unwrap().is_some() || s.git.lock().unwrap().is_some())
+    };
     if !s.wait(h, Duration::from_secs(600), ready) {
         return Ok(());
+    }
+    let git = s.git.lock().unwrap().take();
+    if let Some((url, rev)) = git {
+        return git_session(h, s, opts, &url, &rev);
     }
     let fs = s.fs.get().unwrap().clone();
     let run = s.run.lock().unwrap().take().unwrap();
@@ -446,27 +480,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
 
     let stop = Arc::new(AtomicBool::new(false));
     let finishing = Arc::new(AtomicBool::new(false));
-    let uploader = {
-        let (fs, stop, finishing, h) = (fs.clone(), stop.clone(), finishing.clone(), h.clone());
-        let router = Router::new(h.clone(), s.extra.clone());
-        thread::Builder::new()
-            .name("acola-upload".into())
-            .spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
-                    let full = fs.upload_step(finishing.load(Ordering::SeqCst), UPLOAD_ROOM);
-                    // A full class is refilled as soon as half of it has left, not at the next
-                    // tick: on a fast link 2 MiB leave in a few milliseconds. A stopped lane
-                    // ends the wait at once, so the tick is slept then.
-                    if full && !h.stopped() {
-                        router
-                            .lane(Class::U4)
-                            .wait_below(Class::U4, UPLOAD_ROOM / 2, UPLOAD_TICK);
-                    } else {
-                        thread::sleep(UPLOAD_TICK);
-                    }
-                }
-            })?
-    };
+    let uploader = uploader(h, s, &fs, &stop, &finishing)?;
 
     // What an earlier session left is settled before either mode mounts (V6, V7, V12), with no
     // union a killed agent left over the upper directory (freebsd-overlay G4). Held
@@ -530,6 +544,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         overlay: want_overlay && refusal.is_none(),
         quiet: !run.overlay_explicit,
         same_path: samepath::Request::new(run.same_path, run.same_path_explicit),
+        git: false,
     };
     let mut build = platform::launch(&launch)?;
     // What the build left ends, and where mounts outlive it they go, which ends the FUSE session;
@@ -799,24 +814,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
             c
         });
 
-    // Results: every written file journaled and uploaded, then EXIT after the last frame.
-    finishing.store(true, Ordering::SeqCst);
-    let drained = || {
-        fs.results_done()
-            && [Class::U1, Class::U3, Class::U4]
-                .iter()
-                .all(|&c| h.queued(c) == 0)
-            && s.extra.queued(Class::U4) == 0
-    };
-    let done = s.wait(h, Duration::from_secs(24 * 3600), drained);
-    stop.store(true, Ordering::SeqCst);
-    let _ = uploader.join();
-    if !done && s.extra.lost(Class::U4) {
-        return Err(Error::Peer("an extra lane ended during the session".into()));
-    }
-    // The extra lanes end before EXIT: the client takes the results as complete once each has
-    // reached its end (change ssh-lanes L7).
-    s.close_extra();
+    finish_results(h, s, &fs, &finishing, &stop, uploader)?;
     let stats = fs.stats();
     let mut list: Vec<(&str, u64)> = stats.list();
     list.extend(fuse_meter.list());
@@ -869,6 +867,290 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         warn(format!("overlay: {e}"));
     }
     drop(tree_lock);
+    Ok(())
+}
+
+/// The uploader: the file system's results go up as the link has room (D13), until `stop`.
+fn uploader(
+    h: &Handle,
+    s: &Arc<Shared>,
+    fs: &Arc<Fs>,
+    stop: &Arc<AtomicBool>,
+    finishing: &Arc<AtomicBool>,
+) -> io::Result<thread::JoinHandle<()>> {
+    let (fs, stop, finishing, h) = (fs.clone(), stop.clone(), finishing.clone(), h.clone());
+    let router = Router::new(h.clone(), s.extra.clone());
+    thread::Builder::new()
+        .name("acola-upload".into())
+        .spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let full = fs.upload_step(finishing.load(Ordering::SeqCst), UPLOAD_ROOM);
+                // A full class is refilled as soon as half of it has left, not at the next
+                // tick: on a fast link 2 MiB leave in a few milliseconds. A stopped lane ends
+                // the wait at once, so the tick is slept then.
+                if full && !h.stopped() {
+                    router
+                        .lane(Class::U4)
+                        .wait_below(Class::U4, UPLOAD_ROOM / 2, UPLOAD_TICK);
+                } else {
+                    thread::sleep(UPLOAD_TICK);
+                }
+            }
+        })
+}
+
+/// Results: every written file journaled and uploaded, the uploader stopped and the extra
+/// lanes closed, so EXIT can follow the last frame.
+fn finish_results(
+    h: &Handle,
+    s: &Arc<Shared>,
+    fs: &Fs,
+    finishing: &AtomicBool,
+    stop: &AtomicBool,
+    uploader: thread::JoinHandle<()>,
+) -> Result<()> {
+    finishing.store(true, Ordering::SeqCst);
+    let drained = || {
+        fs.results_done()
+            && [Class::U1, Class::U3, Class::U4]
+                .iter()
+                .all(|&c| h.queued(c) == 0)
+            && s.extra.queued(Class::U4) == 0
+    };
+    let done = s.wait(h, Duration::from_secs(24 * 3600), drained);
+    stop.store(true, Ordering::SeqCst);
+    let _ = uploader.join();
+    if !done && s.extra.lost(Class::U4) {
+        return Err(Error::Peer("an extra lane ended during the session".into()));
+    }
+    // The extra lanes end before EXIT: the client takes the results as complete once each has
+    // reached its end (change ssh-lanes L7).
+    s.close_extra();
+    Ok(())
+}
+
+/// Asks the client for a credential: CRED_NEEDED, then CRED (change git-source G7).
+struct Ask<'a> {
+    h: &'a Handle,
+    s: &'a Arc<Shared>,
+}
+
+impl crate::git::Asker for Ask<'_> {
+    fn ask(&mut self, server: &str) -> Option<Credential> {
+        *self.s.cred.lock().unwrap() = None;
+        self.h.send(Job::message(&RemoteMsg::CredNeeded(CredNeeded {
+            server: server.as_bytes(),
+        })));
+        let s = self.s;
+        s.wait(self.h, Duration::from_secs(600), || {
+            s.cred.lock().unwrap().is_some()
+        });
+        let (asked, cred) = s.cred.lock().unwrap().take()?;
+        // An answer for another server is no answer.
+        cred.filter(|_| asked == server.as_bytes())
+    }
+}
+
+/// COMMIT with an error: the session ends before the build.
+fn refuse_commit(h: &Handle, why: &str) {
+    h.send(Job::message(&RemoteMsg::Commit(Commit {
+        hash: b"",
+        config: None,
+        error: Some(why.as_bytes()),
+        fetched: None,
+        fetch_ms: 0,
+        checkout_ms: 0,
+        rewritten: 0,
+    })));
+}
+
+/// The pull rules of a build in a checkout: RUN's output directories, file globs and entries
+/// (change git-source G5).
+fn checkout_rules(run: &RunCmd) -> PullRules {
+    let dirs: Vec<PathBuf> = (run.outputs.iter())
+        .map(|d| PathBuf::from(OsString::from_vec(d.clone())))
+        .collect();
+    let globs: Vec<String> = (run.output_globs.iter())
+        .filter_map(|g| String::from_utf8(g.clone()).ok())
+        .collect();
+    let rules = run.pull.clone().unwrap_or_else(|| {
+        PullRules::new(&dirs, &[]).unwrap_or_else(|_| PullRules::new(&[], &[]).unwrap())
+    });
+    rules.clone().with_globs(&globs).unwrap_or(rules)
+}
+
+/// A session that builds a commit in the tree's checkout (change git-source G4 to G7): under
+/// the tree's exclusive lock, the agent fetches and checks out the commit and drops the
+/// credential, says COMMIT, then runs RUN's command there and sends the results.
+#[cfg(target_os = "linux")]
+fn git_session(h: &Handle, s: &Arc<Shared>, opts: &Options, url: &str, rev: &str) -> Result<()> {
+    use crate::git;
+    if opts.read_only {
+        refuse_commit(h, "-R does not build a commit");
+        return Ok(());
+    }
+    let fs = s.fs.get().unwrap().clone();
+    let work = s.work.get().unwrap().clone();
+    let paths = overlay::Paths { work: work.clone() };
+    let (tree_lock, _) = overlay::lock_tree(&paths, true, || {
+        say(
+            h,
+            "acola: another build of this tree runs on this host; waiting for it to end",
+        );
+    })?;
+    let g = git::Git {
+        agent: opts.agent.clone(),
+        extra_env: opts.git_env.clone(),
+    };
+    {
+        let (g, home) = (g.clone(), opts.home.clone());
+        thread::spawn(move || git::expire_all(&g, &home, std::time::SystemTime::now()));
+    }
+    let prepared = git::prepare(&g, &opts.home, &work, url, rev, &mut Ask { h, s });
+    let p = match prepared {
+        Ok(p) => p,
+        Err(why) => {
+            refuse_commit(h, &why);
+            return Ok(());
+        }
+    };
+    let ms = |d: Duration| d.as_millis() as u64;
+    h.send(Job::message(&RemoteMsg::Commit(Commit {
+        hash: p.fetched.hash.as_bytes(),
+        config: p.config.as_deref(),
+        error: None,
+        fetched: p.fetched.bytes,
+        fetch_ms: ms(p.fetched.took),
+        checkout_ms: ms(p.checkout_took),
+        rewritten: p.rewritten,
+    })));
+    if !s.wait(h, Duration::from_secs(600), || {
+        s.run.lock().unwrap().is_some()
+    }) {
+        return Ok(());
+    }
+    let run = s.run.lock().unwrap().take().unwrap();
+    let rules = checkout_rules(&run);
+    let stop = Arc::new(AtomicBool::new(false));
+    let finishing = Arc::new(AtomicBool::new(false));
+    let uploader = uploader(h, s, &fs, &stop, &finishing)?;
+    if s.client_plain.load(Ordering::Relaxed) {
+        h.send(Job::message(&RemoteMsg::Plain(Plain {
+            after: fs.journal_seq(),
+        })));
+    }
+    samepath::begin(&work)?;
+    let launch = Launch {
+        agent: opts.agent.clone(),
+        work: work.clone(),
+        cwd: PathBuf::new(),
+        argv: platform::with_profile(run.argv, &opts.home),
+        env: run.env,
+        umask: run.umask,
+        overlay: false,
+        quiet: true,
+        same_path: samepath::Request::new(run.same_path, run.same_path_explicit),
+        git: true,
+    };
+    let mut child = platform::launch_checkout(&launch)?;
+    let pgid = child.id();
+    {
+        let mut g = s.signal.lock().unwrap();
+        g.0 = Some(pgid);
+        if let Some(n) = g.1 {
+            platform::signal_build(pgid, n);
+        }
+    }
+    let moved = Arc::new(AtomicU64::new(0));
+    let out = pump(h, child.stdout.take().unwrap(), Stream::Stdout, &moved)?;
+    let err = pump(h, child.stderr.take().unwrap(), Stream::Stderr, &moved)?;
+    let forget = || s.signal.lock().unwrap().0 = None;
+    let status = loop {
+        {
+            let mut g = s.signal.lock().unwrap();
+            if let Some(st) = child.try_wait()? {
+                g.0 = None;
+                break Some(st);
+            }
+        }
+        if s.lost(h) {
+            forget();
+            platform::kill_build(&mut child);
+            let _ = child.wait();
+            break None;
+        }
+        if s.signal.lock().unwrap().1.is_some() {
+            forget();
+            let deadline = Instant::now() + platform::KILL_AFTER;
+            while Instant::now() < deadline && child.try_wait()?.is_none() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if child.try_wait()?.is_none() {
+                platform::kill_build(&mut child);
+            }
+            break Some(child.wait()?);
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let _ = out.join();
+    let _ = err.join();
+    let Some(status) = status else {
+        stop.store(true, Ordering::SeqCst);
+        let _ = uploader.join();
+        return Ok(());
+    };
+    let signal = || s.signal.lock().unwrap().1;
+    let stopped = || s.lost(h);
+    let mut client = Replay::new(&fs, &stopped);
+    let sent = git::results::send(
+        &g,
+        &work,
+        &rules,
+        &mut client,
+        &mut |w| say(h, &format!("acola: {w}")),
+        &|| signal().is_some(),
+    );
+    let counts = match sent {
+        Ok(c) => c,
+        Err(e) => {
+            say(h, &format!("acola: results: {e}"));
+            Default::default()
+        }
+    };
+    if let Some(n) = counts.stopped {
+        say(
+            h,
+            &format!("acola: results stopped with {n} to go; the next build finishes them"),
+        );
+    }
+    finish_results(h, s, &fs, &finishing, &stop, uploader)?;
+    let same_path = samepath::outcome(&work).map(|got| format!("{}{got}", acola_proto::SAME_PATH));
+    let late = signal().filter(|_| counts.stopped.is_some());
+    let list = counts.list();
+    h.send(Job::message(&RemoteMsg::Exit(Exit {
+        code: status.code().filter(|_| late.is_none()),
+        signal: late.or(status.signal()).map(|s| s as u32),
+        stats: (list.iter())
+            .map(|&(name, value)| Stat {
+                name: name.as_bytes(),
+                value,
+            })
+            .chain(same_path.iter().map(|name| Stat {
+                name: name.as_bytes(),
+                value: 1,
+            }))
+            .collect(),
+        cache: None,
+        waits: None,
+    })));
+    s.wait(h, Duration::from_secs(600), || s.bye.load(Ordering::SeqCst));
+    drop(tree_lock);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn git_session(h: &Handle, _: &Arc<Shared>, _: &Options, _: &str, _: &str) -> Result<()> {
+    refuse_commit(h, "this agent does not build commits on this system yet");
     Ok(())
 }
 
@@ -1136,7 +1418,13 @@ impl Drop for EndBuild<'_> {
 
 /// `acola-agent forget ID`: removes a tree's host state (D24).
 pub fn forget(home: &Path, id: &str) -> io::Result<bool> {
-    workdir::forget(&workdir::work_root(home), &tree_id(id)?)
+    let root = workdir::work_root(home);
+    let id = tree_id(id)?;
+    let uses = crate::git::uses_of(&workdir::tree_dir(&root, &id));
+    let forgot = workdir::forget(&root, &id)?;
+    // Its repository's cache, when no other tree uses it (change git-source).
+    crate::git::forget_cache(home, uses)?;
+    Ok(forgot)
 }
 
 fn tree_id(id: &str) -> io::Result<[u8; 16]> {
@@ -1151,11 +1439,16 @@ pub fn drop_outputs(home: &Path, id: &str) -> io::Result<bool> {
     if !dir.is_dir() {
         return Ok(false);
     }
-    let paths = overlay::Paths { work: dir };
+    let paths = overlay::Paths { work: dir.clone() };
     let _lock = overlay::lock_tree(&paths, true, || {
         eprintln!("acola-agent: a build of this tree runs; waiting for it to end");
     })?;
-    overlay::drop_outputs(&RealDisk, &paths)
+    let git = crate::git::Git {
+        agent: std::env::current_exe()?,
+        extra_env: Vec::new(),
+    };
+    let checkout = crate::git::drop_outputs(&git, &dir)?;
+    Ok(overlay::drop_outputs(&RealDisk, &paths)? || checkout)
 }
 
 #[cfg(test)]
@@ -1255,6 +1548,7 @@ mod tests {
             home: home.path().into(),
             agent: PathBuf::new(),
             read_only: false,
+            git_env: Vec::new(),
         };
         let agent = thread::spawn(move || run(opts, agent_in, agent_out));
         let client = Link::start(

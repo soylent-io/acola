@@ -30,7 +30,7 @@ pub use frame::{Frame, MAX_FRAME, flags, header_len, put_header};
 pub use hello::{Agreed, PROTOCOL_VERSION, negotiate};
 pub use message::Message;
 pub use messages::*;
-pub use wire::{NodeRef, Secret};
+pub use wire::{NodeRef, Secret, SecretBytes};
 
 /// Prefix of the EXIT statistics that name a FUSE option the agent's kernel did not grant.
 pub const FUSE_SKIPPED: &str = "fuse_skipped ";

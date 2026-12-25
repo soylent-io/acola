@@ -533,6 +533,7 @@ mod tests {
             overlay: mode == "overlay",
             quiet: false,
             same_path: crate::samepath::Request::new(None, false),
+            git: false,
         };
         start(&l).unwrap()
     }

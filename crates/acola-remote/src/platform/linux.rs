@@ -131,6 +131,35 @@ pub fn launch(l: &Launch) -> io::Result<Build> {
     }
 }
 
+/// Starts a build in the tree's checkout of a commit (change git-source G4): the namespaces of
+/// [`launch`] without a mount. Its stdout and stderr are piped.
+pub fn launch_checkout(l: &Launch) -> io::Result<Child> {
+    fs::create_dir_all(l.work.join(RUN_DIR))?;
+    let mut cmd = Command::new("unshare");
+    cmd.args([
+        "--user",
+        "--map-root-user",
+        "--mount",
+        "--propagation",
+        "private",
+        "--pid",
+        "--fork",
+        "--kill-child",
+        "--mount-proc",
+        "sh",
+        "-c",
+        SCRIPT,
+        "acola-ns",
+    ]);
+    script_args(&mut cmd, l);
+    // SAFETY: prctl is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| cvt(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL)).map(drop));
+    }
+    cmd.spawn()
+        .map_err(|e| io::Error::new(e.kind(), format!("starting unshare: {e}")))
+}
+
 /// `acola agent --mount SRC`, inside the namespace: mounts FUSE on `src` and sends the
 /// descriptor over fd 3.
 pub fn mount_helper(src: &Path) -> io::Result<()> {

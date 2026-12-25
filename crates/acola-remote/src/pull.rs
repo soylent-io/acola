@@ -42,7 +42,7 @@ pub enum Entry {
 }
 
 impl Entry {
-    fn executable(&self) -> bool {
+    pub(crate) fn executable(&self) -> bool {
         matches!(self, Entry::File { mode, .. } if mode & 0o111 != 0)
     }
 }
@@ -76,6 +76,8 @@ pub struct Counts {
     pub removed: u64,
     /// Removed on the host, changed locally: kept.
     pub left: u64,
+    /// Changed locally, and the build wrote it again: kept, the build's version beside it.
+    pub aside: u64,
     pub failed: u64,
     /// Requests the pull sent to the client.
     pub round_trips: u64,
@@ -84,13 +86,14 @@ pub struct Counts {
 }
 
 impl Counts {
-    pub fn list(&self) -> [(&'static str, u64); 7] {
+    pub fn list(&self) -> [(&'static str, u64); 8] {
         [
             ("pull_sent", self.sent),
             ("pull_bytes", self.bytes),
             ("pull_unchanged", self.unchanged),
             ("pull_removed", self.removed),
             ("pull_left", self.left),
+            ("pull_aside", self.aside),
             ("pull_failed", self.failed),
             ("pull_round_trips", self.round_trips),
         ]
@@ -124,10 +127,6 @@ pub fn pull_until(
     warn: &mut dyn FnMut(String),
     stop: &dyn Fn() -> bool,
 ) -> Counts {
-    let path = manifest_path(work);
-    let mut old = read_manifest(&path).unwrap_or_default();
-    old.retain(|rel, _| !dropped.contains(rel));
-    let requests = client.requests();
     let mut found = Vec::new();
     for dir in rules.dirs() {
         scan(work, rules, dir, &mut found, warn);
@@ -137,6 +136,113 @@ pub fn pull_until(
     if rules.has_globs() {
         scan(work, rules, Path::new(""), &mut found, warn);
     }
+    let scope = Outputs { work, rules };
+    sync(
+        &scope,
+        &manifest_path(work),
+        found,
+        dropped,
+        client,
+        warn,
+        stop,
+    )
+}
+
+/// Where the files of a sync are on the host, and what a file that came back before and is not
+/// found now means.
+pub(crate) trait Scope {
+    /// The host's copy of `rel`.
+    fn host(&self, rel: &Path) -> PathBuf;
+    /// A file that came back before and was not found now: none when it is removed locally if
+    /// it is gone from the host and the local copy is the one that came back.
+    fn gone(&self, rel: &Path, entry: &Entry) -> Option<Gone>;
+    /// What a file still on the host and not found now is.
+    fn still_there(&self) -> Gone;
+    /// The directory `rel` is in, when a removal may leave it empty to remove.
+    fn parent_below(&self, rel: &Path) -> Option<PathBuf>;
+    /// A local file that is not the copy that came back is kept, the build's beside it.
+    fn guards_local(&self) -> bool;
+}
+
+/// The output directories of a tree (pull-files).
+struct Outputs<'a> {
+    work: &'a Path,
+    rules: &'a PullRules,
+}
+
+impl Scope for Outputs<'_> {
+    fn host(&self, rel: &Path) -> PathBuf {
+        host_dir(self.work, rel)
+    }
+    fn gone(&self, rel: &Path, entry: &Entry) -> Option<Gone> {
+        // Kept by a file glob, which applies only in the overlay mode: not this session's to
+        // judge.
+        if self.rules.dir_of(rel).is_none() && !self.rules.has_globs() {
+            return Some(Gone::Kept);
+        }
+        // No longer pulled: the local copy is the user's now.
+        (!self.rules.pulls(rel, entry.executable())).then_some(Gone::Forgotten)
+    }
+    fn still_there(&self) -> Gone {
+        // Still on the host, or not known to be gone.
+        Gone::Kept
+    }
+    fn parent_below(&self, rel: &Path) -> Option<PathBuf> {
+        parent_below(self.rules, rel)
+    }
+    fn guards_local(&self) -> bool {
+        false
+    }
+}
+
+/// The checkout of a commit (change git-source G5): what the walk found comes back; a file
+/// that is no longer a result while still on the host is the user's now.
+pub(crate) struct Checkout<'a> {
+    pub dir: &'a Path,
+}
+
+impl Scope for Checkout<'_> {
+    fn host(&self, rel: &Path) -> PathBuf {
+        self.dir.join(rel)
+    }
+    fn gone(&self, _: &Path, _: &Entry) -> Option<Gone> {
+        None
+    }
+    fn still_there(&self) -> Gone {
+        Gone::Forgotten
+    }
+    fn parent_below(&self, rel: &Path) -> Option<PathBuf> {
+        rel.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
+    fn guards_local(&self) -> bool {
+        true
+    }
+}
+
+/// The name a build's version of `rel` takes when the local file is kept.
+pub(crate) fn aside(rel: &[u8]) -> Vec<u8> {
+    [rel, b".acola-build"].concat()
+}
+
+/// Sends `found` to `client` unless it has it, removes local copies of files that came back
+/// before and are gone, and keeps the manifest at `manifest`. `dropped`: entries that are not
+/// acola's any more (overlay-mode V6). Problems go to `warn`; none stops the sync. Ends between
+/// files once `stop` says so.
+pub(crate) fn sync(
+    scope: &dyn Scope,
+    manifest: &Path,
+    mut found: Vec<(Vec<u8>, Entry)>,
+    dropped: &[Vec<u8>],
+    client: &mut dyn Client,
+    warn: &mut dyn FnMut(String),
+    stop: &dyn Fn() -> bool,
+) -> Counts {
+    let path = manifest;
+    let mut old = read_manifest(path).unwrap_or_default();
+    old.retain(|rel, _| !dropped.contains(rel));
+    let requests = client.requests();
     found.sort_by(|a, b| a.0.cmp(&b.0));
     let mut counts = Counts::default();
     let mut new = Manifest::new();
@@ -146,7 +252,15 @@ pub fn pull_until(
             counts.stopped = Some((total - i) as u64);
             break;
         }
-        match put(work, client, &rel, &entry, &mut counts) {
+        match put(
+            scope,
+            client,
+            &rel,
+            &entry,
+            old.get(&rel),
+            &mut counts,
+            warn,
+        ) {
             Ok(()) => {
                 new.insert(rel, entry);
             }
@@ -156,16 +270,16 @@ pub fn pull_until(
             }
         }
     }
-    // Directories the removals may have left empty, below their output directory.
+    // Directories the removals may have left empty.
     let mut emptied = BTreeSet::new();
     for (rel, entry) in &old {
         if new.contains_key(rel) {
             continue;
         }
-        match removed(work, rules, client, rel, entry, stop) {
+        match removed(scope, client, rel, entry, stop) {
             Ok(Gone::Removed) => {
                 counts.removed += 1;
-                emptied.extend(parent_below(rules, path_of(rel)));
+                emptied.extend(scope.parent_below(path_of(rel)));
             }
             Ok(Gone::Left) => {
                 counts.left += 1;
@@ -193,13 +307,13 @@ pub fn pull_until(
     // Deepest first: a directory sorts after the directories above it.
     while let Some(d) = emptied.pop_last() {
         match client.remove_dir_if_empty(d.as_os_str().as_bytes()) {
-            Ok(true) => emptied.extend(parent_below(rules, &d)),
+            Ok(true) => emptied.extend(scope.parent_below(&d)),
             Ok(false) => {}
             Err(e) => warn(format!("pull: {}: {e}", d.display())),
         }
     }
     if new != old
-        && let Err(e) = write_manifest(&path, &new)
+        && let Err(e) = write_manifest(path, &new)
     {
         warn(format!("pull: {}: {e}", path.display()));
     }
@@ -315,31 +429,55 @@ fn has(
     })
 }
 
-/// Sends `entry` to `rel` unless the client has it.
+/// Sends `entry` to `rel` unless the client has it. Where `scope` guards local files, one
+/// that is not `old`, the copy that came back before, stays and the build's goes beside it,
+/// once.
 fn put(
-    work: &Path,
+    scope: &dyn Scope,
     client: &mut dyn Client,
     rel: &[u8],
     entry: &Entry,
+    old: Option<&Entry>,
     counts: &mut Counts,
+    warn: &mut dyn FnMut(String),
 ) -> io::Result<()> {
     let seen = client.stat(rel)?;
     if has(client, rel, seen.as_ref(), entry)? {
         counts.unchanged += 1;
         return Ok(());
     }
+    let mut target = rel.to_vec();
+    if scope.guards_local() && seen.is_some() {
+        let ours = match old {
+            Some(o) => has(client, rel, seen.as_ref(), o)?,
+            None => false,
+        };
+        if !ours {
+            if old == Some(entry) {
+                counts.unchanged += 1;
+                return Ok(());
+            }
+            target = aside(rel);
+            counts.aside += 1;
+            warn(format!(
+                "{}: changed here; kept; the build's version is in {}",
+                show(rel),
+                show(&target)
+            ));
+        }
+    }
     match entry {
         Entry::File { mode, size, mtime } => {
-            client.put_file(rel, &host_dir(work, path_of(rel)), *mode, *mtime)?;
+            client.put_file(&target, &scope.host(path_of(rel)), *mode, *mtime)?;
             counts.bytes += size;
         }
-        Entry::Symlink(target) => client.put_symlink(rel, target)?,
+        Entry::Symlink(target_path) => client.put_symlink(&target, target_path)?,
     }
     counts.sent += 1;
     Ok(())
 }
 
-enum Gone {
+pub(crate) enum Gone {
     Removed,
     Left,
     /// Not acola's to remove any more: dropped from the manifest only.
@@ -350,29 +488,22 @@ enum Gone {
     Held,
 }
 
-/// A file pulled before and not pulled now: removed locally when the build removed it, it would
-/// still be pulled, and the local copy is the one that came back.
+/// A file that came back before and not now: removed locally when the scope says so, it is
+/// gone from the host, and the local copy is the one that came back.
 fn removed(
-    work: &Path,
-    rules: &PullRules,
+    scope: &dyn Scope,
     client: &mut dyn Client,
     rel: &[u8],
     entry: &Entry,
     stop: &dyn Fn() -> bool,
 ) -> io::Result<Gone> {
     let path = path_of(rel);
-    // Kept by a file glob, which applies only in the overlay mode: not this session's to judge.
-    if rules.dir_of(path).is_none() && !rules.has_globs() {
-        return Ok(Gone::Kept);
+    if let Some(g) = scope.gone(path, entry) {
+        return Ok(g);
     }
-    // No longer pulled: the local copy is the user's now.
-    if !rules.pulls(path, entry.executable()) {
-        return Ok(Gone::Forgotten);
-    }
-    match fs::symlink_metadata(host_dir(work, path)) {
+    match fs::symlink_metadata(scope.host(path)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        // Still on the host, or not known to be gone.
-        _ => return Ok(Gone::Kept),
+        _ => return Ok(scope.still_there()),
     }
     let Some(seen) = client.stat(rel)? else {
         return Ok(Gone::Forgotten);

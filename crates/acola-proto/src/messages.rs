@@ -4,7 +4,7 @@
 //! Fields are encoded in the order listed; the encoding and evolution rules are in
 //! `protocol.md`. A row with two classes `[reply | push]` uses the first when its `req` is set.
 
-use crate::wire::{NodeRef, Secret};
+use crate::wire::{NodeRef, Secret, SecretBytes};
 
 protocol! {
     enums {
@@ -198,6 +198,12 @@ protocol! {
             capabilities: u64,
         }
 
+        /// A user name and its secret, for one server (change git-source G7).
+        Login<'a> {
+            user: &'a [u8],
+            secret: SecretBytes<'a>,
+        }
+
         // ---- shared bodies ----
         /// Bytes received on a lane, every 16 KiB or 5 ms (D8).
         Ack {
@@ -372,6 +378,22 @@ protocol! {
             errno: u32,
         }
 
+        /// A build of a repository's commit, which the agent fetches itself (change git-source
+        /// G1, G6). Sent after HELLO, before RUN.
+        GitSource<'a> {
+            /// An `https://` URL without a user or password.
+            url: &'a [u8],
+            /// A full commit hash, a branch or a tag.
+            rev: &'a [u8],
+        }
+        /// The answer to CRED_NEEDED (G7).
+        Cred<'a> {
+            /// CRED_NEEDED's server.
+            server: &'a [u8],
+            /// None: the client has no credential for it.
+            login: Option<Login<'a>>,
+        }
+
         // ---- remote → local bodies ----
         RemoteHello<'a> {
             /// Never moves (D5).
@@ -511,6 +533,27 @@ protocol! {
         Plain {
             after: u64,
         }
+        /// The server refused an anonymous fetch: the agent asks for a credential, once (G7).
+        CredNeeded<'a> {
+            /// `HOST` or `HOST:PORT` of the URL.
+            server: &'a [u8],
+        }
+        /// The commit GIT resolved to, checked out, or why not (G6). RUN may follow it.
+        Commit<'a> {
+            /// The full commit hash, in hex; empty with an error.
+            hash: &'a [u8],
+            /// The commit's `.acola`; none when it has none.
+            config: Option<&'a [u8]>,
+            /// Why the build cannot run; none when it can.
+            error: Option<&'a [u8]>,
+            /// Bytes fetched; none when the commit was in the cache (G9).
+            fetched: Option<u64>,
+            /// Milliseconds the fetch and the checkout took.
+            fetch_ms: u64,
+            checkout_ms: u64,
+            /// Files the checkout wrote.
+            rewritten: u64,
+        }
         /// The build's end; sent after the last IO frame (D21).
         Exit<'a> {
             /// Exit code, if the build exited.
@@ -548,6 +591,9 @@ protocol! {
         /// C2 when it answers a READ, C4 when pushed (the predictor may demote it to C5).
         0x18 DATA Data(Data<'a>) [C2 | C4] required;
         0x20 PLAN Plan(Plan) [C3] required;
+        /// Codes 0x50 and up: change git-source.
+        0x50 GIT Git(GitSource<'a>) [C0] optional;
+        0x51 CRED Cred(Cred<'a>) [C0] optional;
     }
 
     /// Messages from the remote side (the agent) to the local side (acola).
@@ -583,5 +629,8 @@ protocol! {
         0x37 SETATTR SetAttr(SetAttr) [U3] required;
         0x38 CLOSE_WRITE CloseWrite(CloseWrite) [U3] required;
         0x40 WDATA WData(WData<'a>) [U4] required;
+        /// Codes 0x50 and up: change git-source.
+        0x50 CRED_NEEDED CredNeeded(CredNeeded<'a>) [U0] optional;
+        0x51 COMMIT Commit(Commit<'a>) [U0] optional;
     }
 }

@@ -1,0 +1,805 @@
+//! Builds of a repository's commit that the build host fetches itself (change git-source): a
+//! bare cache per repository under `~/.acola/git` (G3), a checkout per tree whose objects come
+//! from it (G4), and the results the build left in that checkout (G5). `git` runs isolated from
+//! the host account's settings (G8); credentials reach it only through [`cred`] (G7).
+
+pub mod cred;
+pub mod results;
+#[doc(hidden)]
+pub mod test_server;
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use cred::{Askpass, Credential};
+
+/// Caches and refs unused this long go (G3).
+pub const MAX_AGE: Duration = crate::workdir::MAX_AGE;
+
+/// The checkout below a tree's host directory.
+pub const CHECKOUT: &str = "checkout";
+/// What came back from the checkout, below a tree's host directory (G5).
+pub const SENT: &str = "checkout.sent";
+/// The tree's repository and commit: `CACHE-NAME HASH`, below its host directory.
+const USES: &str = "git-commit";
+/// Each cached commit's last use, by hash, below its cache.
+const USED_DIR: &str = "acola-used";
+
+/// `~/.acola/git`.
+pub fn cache_root(home: &Path) -> PathBuf {
+    home.join(".acola/git")
+}
+
+/// The cache's directory name for `url`.
+pub fn cache_name(url: &str) -> String {
+    format!(
+        "{}.git",
+        acola_proto::hex(&blake3::hash(url.as_bytes()).as_bytes()[..16])
+    )
+}
+
+/// `HOST[:PORT]` of an `https://` URL with no user or password; an error says what is wrong.
+pub fn server_of(url: &str) -> Result<&str, String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("{url}: not an https:// URL"))?;
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    if authority.contains('@') {
+        return Err(format!("{url}: a URL with a user or password is refused"));
+    }
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("{url}: no server"));
+    }
+    Ok(authority)
+}
+
+/// A full commit hash: 40 or 64 hex digits.
+pub fn is_full_hash(rev: &str) -> bool {
+    matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Hex that may be an abbreviated hash.
+fn may_be_short_hash(rev: &str) -> bool {
+    (4..40).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A branch or tag name git would take as one argument, not an option.
+fn valid_ref(rev: &str) -> bool {
+    !rev.is_empty()
+        && !rev.starts_with(['-', '/', '.'])
+        && !rev.ends_with(['/', '.'])
+        && !rev.contains("..")
+        && !rev.contains("@{")
+        && !rev.ends_with(".lock")
+        && rev
+            .chars()
+            .all(|c| !c.is_control() && !" ~^:?*[\\".contains(c))
+}
+
+/// `git` isolated from the host account (G8).
+#[derive(Clone, Debug)]
+pub struct Git {
+    /// The agent's binary, git's askpass helper.
+    pub agent: PathBuf,
+    /// Added to git's environment, e.g. a test server's CA file.
+    pub extra_env: Vec<(OsString, OsString)>,
+}
+
+/// A failed git command: its stderr, redacted, and whether the server asked for access.
+#[derive(Debug)]
+pub struct Failed {
+    pub text: String,
+    pub auth: bool,
+}
+
+/// git's words for a server that wants a credential, or refused one (`LC_ALL=C`).
+fn needs_auth(stderr: &str) -> bool {
+    [
+        "could not read Username",
+        "could not read Password",
+        "Authentication failed",
+        "terminal prompts disabled",
+        "returned error: 401",
+        "returned error: 403",
+        "HTTP Basic: Access denied",
+    ]
+    .iter()
+    .any(|p| stderr.contains(p))
+}
+
+impl Git {
+    /// `git -C dir ARGS`, with the host account's settings, hooks, templates and other
+    /// protocols out of reach.
+    pub fn command(&self, dir: &Path) -> Command {
+        let mut c = Command::new("git");
+        for (k, _) in std::env::vars_os() {
+            if k.as_encoded_bytes().starts_with(b"GIT_") {
+                c.env_remove(k);
+            }
+        }
+        c.env_remove("SSH_ASKPASS")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_TEMPLATE_DIR", "")
+            .env("LC_ALL", "C")
+            .envs(self.extra_env.iter().map(|(k, v)| (k, v)))
+            .arg("-C")
+            .arg(dir);
+        for kv in [
+            "core.hooksPath=/dev/null",
+            "core.attributesFile=/dev/null",
+            "core.excludesFile=/dev/null",
+            "core.fsmonitor=false",
+            "credential.helper=",
+            "protocol.allow=never",
+            "protocol.https.allow=always",
+            "submodule.fetchJobs=1",
+            "gc.auto=0",
+            "maintenance.auto=false",
+        ] {
+            c.arg("-c").arg(kv);
+        }
+        c.stdin(Stdio::null());
+        c
+    }
+
+    /// Runs `git -C dir ARGS`; its stderr redacted of `cred`'s secret on failure.
+    fn run(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        server: Option<&str>,
+        cred: Option<&Arc<Credential>>,
+    ) -> Result<Output, Failed> {
+        let mut cmd = self.command(dir);
+        cmd.args(args);
+        let askpass = match (server, cred) {
+            (Some(s), Some(c)) => {
+                let a = Askpass::start(s, c.clone()).map_err(|e| Failed {
+                    text: format!("askpass: {e}"),
+                    auth: false,
+                })?;
+                a.attach(&mut cmd, &self.agent);
+                Some(a)
+            }
+            _ => None,
+        };
+        let out = cmd.output().map_err(|e| Failed {
+            text: format!("git: {e}"),
+            auth: false,
+        });
+        drop(askpass);
+        let out = out?;
+        if out.status.success() {
+            return Ok(out);
+        }
+        let text = cred::redact(
+            String::from_utf8_lossy(&out.stderr).trim(),
+            cred.map(|c| &**c),
+        );
+        Err(Failed {
+            auth: needs_auth(&text),
+            text: if text.is_empty() {
+                format!("git {}: {}", args.first().unwrap_or(&""), out.status)
+            } else {
+                text
+            },
+        })
+    }
+
+    /// [`Git::run`] for a command that needs no credential; its stdout.
+    fn out(&self, dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+        self.run(dir, args, None, None)
+            .map(|o| o.stdout)
+            .map_err(|f| f.text)
+    }
+}
+
+/// Asks the client for a credential for a server (CRED_NEEDED, CRED).
+pub trait Asker {
+    fn ask(&mut self, server: &str) -> Option<Credential>;
+}
+
+/// The credential of a session: none until a server refuses an anonymous fetch, then asked for
+/// once, and only for the repository's server (G7).
+pub struct Creds<'a> {
+    server: String,
+    asker: &'a mut dyn Asker,
+    held: Option<Arc<Credential>>,
+    asked: bool,
+}
+
+impl<'a> Creds<'a> {
+    pub fn new(server: &str, asker: &'a mut dyn Asker) -> Creds<'a> {
+        Creds {
+            server: server.to_string(),
+            asker,
+            held: None,
+            asked: false,
+        }
+    }
+
+    /// Runs `f`, with the credential once the server asked for one; the error names the server
+    /// and how to set a credential.
+    fn with<T>(
+        &mut self,
+        mut f: impl FnMut(Option<&Arc<Credential>>) -> Result<T, Failed>,
+    ) -> Result<T, String> {
+        loop {
+            match f(self.held.as_ref()) {
+                Ok(v) => return Ok(v),
+                Err(e) if e.auth && !self.asked => {
+                    self.asked = true;
+                    self.held = self.asker.ask(&self.server).map(Arc::new);
+                    if self.held.is_none() {
+                        return Err(no_access(&self.server, false));
+                    }
+                }
+                Err(e) if e.auth => return Err(no_access(&self.server, self.held.is_some())),
+                Err(e) => return Err(e.text),
+            }
+        }
+    }
+
+    /// Overwrites the credential (G7): before the build starts.
+    pub fn drop_credential(&mut self) {
+        self.held = None;
+    }
+
+    pub fn asked(&self) -> bool {
+        self.asked
+    }
+}
+
+/// Why a fetch had no access, and how to set a credential.
+fn no_access(server: &str, rejected: bool) -> String {
+    let why = match rejected {
+        true => format!("{server} rejected the credential"),
+        false => format!(
+            "{server} needs a credential (the repository is private or does not exist), and the client has none"
+        ),
+    };
+    format!(
+        "{why}; set one with credential_command in [git.\"{server}\"] of ~/.config/acola/config.toml, or in git's credential helper"
+    )
+}
+
+/// A held `flock`, released when dropped.
+struct Lock {
+    _file: File,
+}
+
+fn lock(path: &Path, exclusive: bool, wait: bool) -> io::Result<Option<Lock>> {
+    let f = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    let op = (if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    }) | if wait { 0 } else { libc::LOCK_NB };
+    // SAFETY: a valid descriptor.
+    if unsafe { libc::flock(f.as_raw_fd(), op) } != 0 {
+        let e = io::Error::last_os_error();
+        return match e.raw_os_error() {
+            Some(libc::EWOULDBLOCK) if !wait => Ok(None),
+            _ => Err(e),
+        };
+    }
+    Ok(Some(Lock { _file: f }))
+}
+
+fn private_dir(dir: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+/// Bytes below `dir`.
+fn du(dir: &Path) -> u64 {
+    let mut n = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => stack.push(e.path()),
+                Ok(m) => n += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    n
+}
+
+/// A repository's cache, locked while it fetches.
+pub struct Cache {
+    pub dir: PathBuf,
+}
+
+/// What a fetch did (G9).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    pub hash: String,
+    /// Bytes added to the cache; none when the commit was there.
+    pub bytes: Option<u64>,
+    pub took: Duration,
+}
+
+impl Cache {
+    pub fn open(home: &Path, url: &str) -> io::Result<Cache> {
+        let root = cache_root(home);
+        private_dir(&root)?;
+        Ok(Cache {
+            dir: root.join(cache_name(url)),
+        })
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.dir.with_extension("lock")
+    }
+
+    fn ensure(&self, git: &Git) -> Result<(), String> {
+        if self.dir.join("HEAD").is_file() {
+            return Ok(());
+        }
+        private_dir(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
+        git.out(&self.dir, &["init", "-q", "--bare"]).map(drop)
+    }
+
+    /// Whether the cache holds `hash` as a commit.
+    fn has(&self, git: &Git, hash: &str) -> bool {
+        let spec = format!("{hash}^{{commit}}");
+        git.run(&self.dir, &["cat-file", "-e", &spec], None, None)
+            .is_ok()
+    }
+
+    /// Fetches `rev` of `url` at depth 1, unless it is a hash the cache holds, and keeps it
+    /// under `refs/acola/HASH` so the next fetch gets only what a later commit adds.
+    pub fn fetch(
+        &self,
+        git: &Git,
+        url: &str,
+        rev: &str,
+        creds: &mut Creds,
+    ) -> Result<Fetched, String> {
+        let _lock = lock(&self.lock_path(), true, true).map_err(|e| format!("cache lock: {e}"))?;
+        self.ensure(git)?;
+        let start = Instant::now();
+        let server = server_of(url)?.to_string();
+        let objects = self.dir.join("objects");
+        let before = du(&objects);
+        let hash = if is_full_hash(rev) {
+            let hash = rev.to_ascii_lowercase();
+            if self.has(git, &hash) {
+                self.used(&hash);
+                return Ok(Fetched {
+                    hash,
+                    bytes: None,
+                    took: start.elapsed(),
+                });
+            }
+            let refspec = format!("+{hash}:refs/acola/{hash}");
+            creds
+                .with(|c| {
+                    let args = [
+                        "fetch",
+                        "-q",
+                        "--depth",
+                        "1",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        url,
+                        &refspec,
+                    ];
+                    git.run(&self.dir, &args, Some(&server), c)
+                })
+                .map_err(|e| not_found(e, rev, &server))?;
+            hash
+        } else {
+            if !valid_ref(rev) {
+                return Err(format!("{rev}: not a commit hash, branch or tag"));
+            }
+            creds
+                .with(|c| {
+                    let args = ["fetch", "-q", "--depth", "1", "--no-tags", url, rev];
+                    git.run(&self.dir, &args, Some(&server), c)
+                })
+                .map_err(|e| not_found(e, rev, &server))?;
+            let out = git.out(
+                &self.dir,
+                &["rev-parse", "--verify", "-q", "FETCH_HEAD^{commit}"],
+            )?;
+            let hash = String::from_utf8_lossy(&out).trim().to_string();
+            if !is_full_hash(&hash) {
+                return Err(format!("{rev}: no commit"));
+            }
+            let r = format!("refs/acola/{hash}");
+            git.out(&self.dir, &["update-ref", &r, &hash])?;
+            hash
+        };
+        self.used(&hash);
+        Ok(Fetched {
+            bytes: Some(du(&objects).saturating_sub(before)),
+            hash,
+            took: start.elapsed(),
+        })
+    }
+
+    /// Marks `hash` used now.
+    fn used(&self, hash: &str) {
+        let dir = self.dir.join(USED_DIR);
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(dir.join(hash), b"");
+    }
+
+    /// The commit's file at `path`; none when it has none.
+    fn show(&self, git: &Git, hash: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+        let spec = format!("{hash}:{path}");
+        match git.run(&self.dir, &["cat-file", "-e", &spec], None, None) {
+            Ok(_) => git.out(&self.dir, &["cat-file", "blob", &spec]).map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Refs unused for `max_age` that no checkout uses go, then unreferenced objects; a cache
+    /// left without refs is removed (G3). Skipped while another session holds the cache.
+    pub fn expire(
+        &self,
+        git: &Git,
+        in_use: &BTreeSet<String>,
+        now: SystemTime,
+        max_age: Duration,
+    ) -> io::Result<bool> {
+        let Some(_lock) = lock(&self.lock_path(), true, false)? else {
+            return Ok(false);
+        };
+        let used = self.dir.join(USED_DIR);
+        let mut dropped = false;
+        let mut left = 0;
+        for e in fs::read_dir(&used).into_iter().flatten().flatten() {
+            let hash = e.file_name().to_string_lossy().into_owned();
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age > max_age);
+            if old && !in_use.contains(&hash) && is_full_hash(&hash) {
+                let r = format!("refs/acola/{hash}");
+                let _ = git.out(&self.dir, &["update-ref", "-d", &r]);
+                let _ = fs::remove_file(e.path());
+                dropped = true;
+            } else {
+                left += 1;
+            }
+        }
+        if left == 0 && self.dir.exists() {
+            fs::remove_dir_all(&self.dir)?;
+            let _ = fs::remove_file(self.lock_path());
+            return Ok(true);
+        }
+        if dropped {
+            let _ = git.out(
+                &self.dir,
+                &["-c", "gc.reflogExpire=now", "gc", "-q", "--prune=now"],
+            );
+        }
+        Ok(dropped)
+    }
+}
+
+fn not_found(e: String, rev: &str, server: &str) -> String {
+    let missing = [
+        "couldn't find remote ref",
+        "not our ref",
+        "unadvertised object",
+        "no such remote ref",
+    ]
+    .iter()
+    .any(|p| e.contains(p));
+    match missing {
+        true if is_full_hash(rev) => format!("{server} has no commit {rev}"),
+        true if may_be_short_hash(rev) => format!(
+            "{rev} is not a branch or tag on {server}; an abbreviated hash does not do: give the full commit hash"
+        ),
+        true => format!("{server} has no branch or tag {rev}"),
+        false => e,
+    }
+}
+
+/// Resolves a submodule URL of `.gitmodules` against the repository's URL.
+fn resolve_url(base: &str, url: &str) -> String {
+    if !(url.starts_with("./") || url.starts_with("../")) {
+        return url.to_string();
+    }
+    let mut parts: Vec<&str> = base.trim_end_matches('/').split('/').collect();
+    for c in url.split('/') {
+        match c {
+            "." => {}
+            ".." => {
+                if parts.len() > 3 {
+                    parts.pop();
+                }
+            }
+            c => parts.push(c),
+        }
+    }
+    parts.join("/")
+}
+
+/// The submodules of `.gitmodules` text that are refused: name and why (G8).
+pub fn refused_submodules(base: &str, entries: &[(String, String)]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|(name, url)| {
+            let url = resolve_url(base, url);
+            server_of(&url)
+                .err()
+                .map(|why| format!("submodule {name}: {why}; only https:// is fetched"))
+        })
+        .collect()
+}
+
+/// `submodule.NAME.url VALUE` lines of `git config --get-regexp`.
+fn submodule_urls(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(' ')?;
+            let name = k.strip_prefix("submodule.")?.strip_suffix(".url")?;
+            Some((name.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+/// A commit fetched and checked out, ready to build (G6).
+#[derive(Debug, Default)]
+pub struct Prepared {
+    pub fetched: Fetched,
+    /// The commit's `.acola`.
+    pub config: Option<Vec<u8>>,
+    pub checkout_took: Duration,
+    pub rewritten: u64,
+}
+
+/// Fetches `rev` of `url` into the cache, checks it out in `work`'s checkout with its
+/// submodules, and drops the credential (G3, G4, G7, G8). Held under the tree's exclusive lock.
+pub fn prepare(
+    git: &Git,
+    home: &Path,
+    work: &Path,
+    url: &str,
+    rev: &str,
+    asker: &mut dyn Asker,
+) -> Result<Prepared, String> {
+    let mut creds = Creds::new(server_of(url)?, asker);
+    let result = prepare_with(git, home, work, url, rev, &mut creds);
+    creds.drop_credential();
+    result
+}
+
+fn prepare_with(
+    git: &Git,
+    home: &Path,
+    work: &Path,
+    url: &str,
+    rev: &str,
+    creds: &mut Creds,
+) -> Result<Prepared, String> {
+    let server = server_of(url)?;
+    let cache = Cache::open(home, url).map_err(|e| format!("git cache: {e}"))?;
+    let fetched = cache.fetch(git, url, rev, creds)?;
+    let hash = fetched.hash.clone();
+    let modules = cache.show(git, &hash, ".gitmodules")?;
+    let urls = match &modules {
+        Some(_) => {
+            let blob = format!("--blob={hash}:.gitmodules");
+            let out = git
+                .run(
+                    &cache.dir,
+                    &["config", &blob, "--get-regexp", r"^submodule\..*\.url$"],
+                    None,
+                    None,
+                )
+                .map(|o| o.stdout)
+                .unwrap_or_default();
+            submodule_urls(&String::from_utf8_lossy(&out))
+        }
+        None => Vec::new(),
+    };
+    if let Some(why) = refused_submodules(url, &urls).into_iter().next() {
+        return Err(why);
+    }
+    let lfs = git
+        .run(
+            &cache.dir,
+            &[
+                "grep",
+                "-q",
+                "-e",
+                "filter=lfs",
+                &hash,
+                "--",
+                ".gitattributes",
+                ":(glob)**/.gitattributes",
+            ],
+            None,
+            None,
+        )
+        .is_ok();
+    if lfs
+        && git
+            .run(&cache.dir, &["lfs", "version"], None, None)
+            .is_err()
+    {
+        return Err(
+            "the commit stores files in Git LFS (filter=lfs), and git-lfs is not on the build host; install it there"
+                .into(),
+        );
+    }
+    let start = Instant::now();
+    let rewritten = checkout(git, &cache, work, url, &hash)?;
+    if !urls.is_empty() {
+        creds.with(|c| {
+            let args = [
+                "submodule",
+                "update",
+                "-q",
+                "--init",
+                "--recursive",
+                "--depth",
+                "1",
+                "--force",
+            ];
+            git.run(&work.join(CHECKOUT), &args, Some(server), c)
+        })?;
+    }
+    if lfs {
+        creds.with(|c| git.run(&work.join(CHECKOUT), &["lfs", "pull"], Some(server), c))?;
+    }
+    let checkout_took = start.elapsed();
+    fs::write(work.join(USES), format!("{} {hash}\n", cache_name(url)))
+        .map_err(|e| format!("{USES}: {e}"))?;
+    let config = fs::read(work.join(CHECKOUT).join(acola_tools::config::FILE)).ok();
+    Ok(Prepared {
+        fetched,
+        config,
+        checkout_took,
+        rewritten,
+    })
+}
+
+/// Puts the checkout at `hash`: a repository of its own whose objects come from the cache;
+/// tracked files at the commit, untracked ones left (G4). Returns the files it wrote.
+fn checkout(git: &Git, cache: &Cache, work: &Path, url: &str, hash: &str) -> Result<u64, String> {
+    let dir = work.join(CHECKOUT);
+    let err = |e: io::Error| format!("{}: {e}", dir.display());
+    if !dir.join(".git/HEAD").is_file() {
+        private_dir(&dir).map_err(err)?;
+        git.out(&dir, &["init", "-q"])?;
+    }
+    let info = dir.join(".git/objects/info");
+    fs::create_dir_all(&info).map_err(err)?;
+    let objects = cache.dir.join("objects");
+    fs::write(info.join("alternates"), format!("{}\n", objects.display())).map_err(err)?;
+    // The cache's shallow commits, so history stops where the cache's does.
+    match fs::read(cache.dir.join("shallow")) {
+        Ok(s) => fs::write(dir.join(".git/shallow"), s).map_err(err)?,
+        Err(_) => {
+            let _ = fs::remove_file(dir.join(".git/shallow"));
+        }
+    }
+    git.out(&dir, &["config", "remote.origin.url", url])?;
+    let has_head = git
+        .out(&dir, &["rev-parse", "-q", "--verify", "HEAD"])
+        .is_ok();
+    let changed = match has_head {
+        true => git.out(
+            &dir,
+            &["diff", "--name-only", "-z", "--no-renames", hash, "--"],
+        )?,
+        false => git.out(&dir, &["ls-tree", "-r", "-z", "--name-only", hash])?,
+    };
+    let rewritten = changed.split(|&b| b == 0).filter(|p| !p.is_empty()).count() as u64;
+    git.out(&dir, &["checkout", "-q", "--force", "--detach", hash])?;
+    Ok(rewritten)
+}
+
+/// Hashes of commits the trees' checkouts use, by cache name.
+fn in_use(home: &Path) -> std::collections::BTreeMap<String, BTreeSet<String>> {
+    let mut m: std::collections::BTreeMap<String, BTreeSet<String>> = Default::default();
+    for e in fs::read_dir(crate::workdir::work_root(home))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if let Ok(text) = fs::read_to_string(e.path().join(USES))
+            && let Some((cache, hash)) = text.trim().split_once(' ')
+        {
+            m.entry(cache.to_string())
+                .or_default()
+                .insert(hash.to_string());
+        }
+    }
+    m
+}
+
+/// Expires every cache (G3).
+pub fn expire_all(git: &Git, home: &Path, now: SystemTime) {
+    let uses = in_use(home);
+    let none = BTreeSet::new();
+    for e in fs::read_dir(cache_root(home))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".git") || !e.path().is_dir() {
+            continue;
+        }
+        let cache = Cache { dir: e.path() };
+        let _ = cache.expire(git, uses.get(&name).unwrap_or(&none), now, MAX_AGE);
+    }
+}
+
+/// After `acola --forget` removed the tree at `work`, which used `uses`: its repository's cache
+/// goes too when no other tree uses it (spec "Fetched source at rest").
+pub fn forget_cache(home: &Path, uses: Option<String>) -> io::Result<()> {
+    let Some(name) = uses.and_then(|u| u.split_whitespace().next().map(str::to_string)) else {
+        return Ok(());
+    };
+    if name.contains('/') || !name.ends_with(".git") || in_use(home).contains_key(&name) {
+        return Ok(());
+    }
+    let cache = Cache {
+        dir: cache_root(home).join(&name),
+    };
+    let Some(_lock) = lock(&cache.lock_path(), true, true)? else {
+        return Ok(());
+    };
+    match fs::remove_dir_all(&cache.dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let _ = fs::remove_file(cache.lock_path());
+    Ok(())
+}
+
+/// The `git-commit` file of the tree at `work`, read before it is removed.
+pub fn uses_of(work: &Path) -> Option<String> {
+    fs::read_to_string(work.join(USES)).ok()
+}
+
+/// `acola --drop-outputs` for a tree built from a commit: the checkout's untracked files go, and
+/// with them the record of what came back, so the client's copies stay; false: no checkout.
+pub fn drop_outputs(git: &Git, work: &Path) -> io::Result<bool> {
+    let dir = work.join(CHECKOUT);
+    if !dir.join(".git").exists() {
+        return Ok(false);
+    }
+    git.out(&dir, &["clean", "-q", "-ffdx"])
+        .map_err(io::Error::other)?;
+    match fs::remove_file(work.join(SENT)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(true),
+    }
+}
+
+#[cfg(test)]
+mod tests;

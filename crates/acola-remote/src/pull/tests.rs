@@ -448,3 +448,101 @@ fn an_unreadable_directory_leaves_the_rest_and_the_manifest() {
     let (n, _) = h.pull(&rules, &mut c);
     assert_eq!(n.removed, 1);
 }
+
+/// A checkout's results (change git-source G5): `found` as the walk would give it.
+fn sync_checkout(dir: &Path, client: &mut Fake, files: &[&str]) -> (Counts, Vec<String>) {
+    let found = files
+        .iter()
+        .map(|f| {
+            let m = fs::metadata(dir.join(f)).unwrap();
+            let entry = Entry::File {
+                mode: m.permissions().mode() & 0o7777,
+                size: m.len(),
+                mtime: wire_time(m.modified().unwrap()),
+            };
+            (f.as_bytes().to_vec(), entry)
+        })
+        .collect();
+    let mut warnings = Vec::new();
+    let manifest = dir.join(".sent");
+    let scope = Checkout { dir };
+    let c = sync(
+        &scope,
+        &manifest,
+        found,
+        &[],
+        client,
+        &mut |w| warnings.push(w),
+        &|| false,
+    );
+    (c, warnings)
+}
+
+#[test]
+fn checkout_results_come_back_once_and_go_when_gone() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    fs::create_dir_all(dir.join("out")).unwrap();
+    fs::write(dir.join("out/app"), "v1").unwrap();
+    fs::write(dir.join("a.o"), "o").unwrap();
+    let mut c = Fake::default();
+    let (n, w) = sync_checkout(dir, &mut c, &["out/app", "a.o"]);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!((n.sent, n.unchanged), (2, 0));
+    assert_eq!(c.take_log(), ["put a.o", "put out/app"]);
+    // Unchanged since: nothing is sent.
+    let (n, _) = sync_checkout(dir, &mut c, &["out/app", "a.o"]);
+    assert_eq!((n.sent, n.unchanged), (0, 2));
+    // Gone from the checkout: removed on the client, and its emptied directory too.
+    fs::remove_file(dir.join("out/app")).unwrap();
+    let (n, _) = sync_checkout(dir, &mut c, &["a.o"]);
+    assert_eq!(n.removed, 1);
+    assert_eq!(c.take_log(), ["rm out/app", "rmdir out"]);
+    // Still in the checkout but no longer a result: the client's copy is the user's now.
+    let (n, _) = sync_checkout(dir, &mut c, &[]);
+    assert_eq!(n.removed, 0);
+    assert!(c.take_log().is_empty() && c.file("a.o").is_some());
+}
+
+#[test]
+fn a_result_changed_on_the_client_is_kept() {
+    // Spec "A result edited locally".
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    fs::write(dir.join("gen.h"), "v1").unwrap();
+    let mut c = Fake::default();
+    sync_checkout(dir, &mut c, &["gen.h"]);
+    c.objs.insert(
+        b"gen.h".to_vec(),
+        Obj::File {
+            mode: 0o644,
+            mtime: 1,
+            data: b"mine".to_vec(),
+        },
+    );
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    fs::write(dir.join("gen.h"), "v2").unwrap();
+    let (n, w) = sync_checkout(dir, &mut c, &["gen.h"]);
+    assert_eq!(c.file("gen.h"), Some(&b"mine"[..]));
+    assert_eq!(c.file("gen.h.acola-build"), Some(&b"v2"[..]));
+    assert_eq!(n.aside, 1);
+    assert!(w[0].contains("changed here; kept"), "{w:?}");
+    // The same build output again: set aside once, not at every build.
+    c.take_log();
+    let (n, _) = sync_checkout(dir, &mut c, &["gen.h"]);
+    assert_eq!((n.sent, n.aside), (0, 0));
+    assert!(c.take_log().is_empty());
+    // A file of the user's where a result first lands is kept too.
+    fs::write(dir.join("new.h"), "build").unwrap();
+    c.objs.insert(
+        b"new.h".to_vec(),
+        Obj::File {
+            mode: 0o644,
+            mtime: 1,
+            data: b"user".to_vec(),
+        },
+    );
+    sync_checkout(dir, &mut c, &["gen.h", "new.h"]);
+    assert_eq!(c.file("new.h"), Some(&b"user"[..]));
+    assert_eq!(c.file("new.h.acola-build"), Some(&b"build"[..]));
+}
