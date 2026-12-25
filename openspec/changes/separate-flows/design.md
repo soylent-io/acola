@@ -52,7 +52,10 @@
   and brings its master up on a thread of its own (`ssh … true`) while lane 0 starts; the lanes
   open after the agent's HELLO as in change ssh-lanes, through a forward on that master or the
   stub over it. `lanes` (setting and `--lanes`) now counts bulk lanes, 1 by default, at most
-  `LANES_MAX` − 1. With no slot free, the session runs on lane 0 alone.
+  `LANES_MAX` − 1. With no slot free, the session runs on lane 0 alone. The bulk slot's ssh runs
+  with `BatchMode=yes` and `ConnectTimeout=10` (after the user's words, which win): it never asks
+  on the terminal while lane 0's ssh may, and its wait is bounded; a host that needs a password or
+  a touch runs on lane 0 alone.
 - A small read then waits only behind control frames and other small replies in its own
   connection's buffers. The two flows still meet at the path's bottleneck; pacing (F3) keeps that
   queue short.

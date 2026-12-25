@@ -58,6 +58,9 @@ impl Control {
     }
 }
 
+/// The bulk connection's ssh options, after the user's own words, so the user's win.
+const BULK_OPTIONS: [&str; 4] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
+
 /// Slots tried before giving up.
 const SLOTS: u32 = 64;
 
@@ -428,6 +431,19 @@ impl Launcher {
             };
             *control = held.control.clone();
             l.slot = Some(std::sync::Arc::new(held));
+        }
+        Ok(Some(l))
+    }
+
+    /// The session's bulk connection (separate-flows F2): [`Launcher::another`], whose ssh never
+    /// asks on the terminal and gives up connecting after 10 s, as lane 0's may be asking at the
+    /// same time; without it the session runs on lane 0 alone.
+    pub fn bulk(&self) -> Result<Option<Launcher>> {
+        let Some(mut l) = self.another()? else {
+            return Ok(None);
+        };
+        if let Route::Ssh { words, .. } = &mut l.route {
+            words.extend(BULK_OPTIONS.map(String::from));
         }
         Ok(Some(l))
     }
@@ -844,10 +860,16 @@ mod tests {
         drop(a2);
         let d = own();
         assert_eq!(d.slot(), Some(0));
-        // A session's bulk connection: a slot of its own.
-        let bulk = d.another().unwrap().unwrap();
+        // A session's bulk connection: a slot of its own, and no prompt.
+        let bulk = d.bulk().unwrap().unwrap();
         assert_eq!(bulk.slot(), Some(2));
         assert_ne!(path(&bulk), path(&d));
+        let argv = plan(&bulk.route, "h", "true").join(" ");
+        assert!(
+            argv.contains("-o BatchMode=yes -o ConnectTimeout=10"),
+            "{argv}"
+        );
+        assert!(!plan(&d.route, "h", "true").join(" ").contains("BatchMode"));
         drop(b);
     }
 

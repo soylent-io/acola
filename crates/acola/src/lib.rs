@@ -578,8 +578,9 @@ fn run_build(
         same_path_explicit: same_path_set == Some(true),
         host_overlay: host_config.overlay == Some(true),
         // The bulk lanes' own connection (separate-flows F2), brought up beside lane 0's; with
-        // no slot free, lane 0 carries everything.
-        dial: launcher.another()?.map(|bulk| -> lanes::MakeDial {
+        // no slot free, lane 0 carries everything. It never prompts and connects within 10 s, so
+        // the dial's wait for it is bounded.
+        dial: launcher.bulk()?.map(|bulk| -> lanes::MakeDial {
             let b = bulk.clone();
             let warm = std::thread::spawn(move || b.warm());
             let agent = reach.agent().to_string();
