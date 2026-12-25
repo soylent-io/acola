@@ -585,8 +585,10 @@ fn run_build(
             let warm = std::thread::spawn(move || b.warm());
             let agent = reach.agent().to_string();
             Box::new(move |socket: &str| {
-                // A failed warm-up leaves the forward to fail and the stub to try.
-                let _ = warm.join();
+                // A failed or stopped warm-up leaves the forward to fail and the stub to try.
+                if let Ok(Ok(w)) = warm.join() {
+                    w.finish(WARM_LIMIT);
+                }
                 Box::new(ssh::LaneDial::new(bulk, &agent, socket))
                     as Box<dyn acola_link::lanes::Dial + Send>
             })
@@ -713,6 +715,9 @@ fn breadth_threads(tree: Option<bool>, host: &settings::HostSettings) -> Result<
         n => Ok(n.unwrap_or(1)),
     }
 }
+
+/// How long the first bulk lane waits for its master to come up.
+const WARM_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The session's bulk lanes, beside lane 0: `--lanes`, else the host's `lanes`, else 1 (D4,
 /// separate-flows F2).

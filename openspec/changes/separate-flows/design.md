@@ -54,8 +54,9 @@
   stub over it. `lanes` (setting and `--lanes`) now counts bulk lanes, 1 by default, at most
   `LANES_MAX` − 1. With no slot free, the session runs on lane 0 alone. The bulk slot's ssh runs
   with `BatchMode=yes` and `ConnectTimeout=10` (after the user's words, which win): it never asks
-  on the terminal while lane 0's ssh may, and its wait is bounded; a host that needs a password or
-  a touch runs on lane 0 alone.
+  on the terminal while lane 0's ssh may; a host that needs a password runs on lane 0 alone. The
+  first lane waits at most 15 s for the bulk master (a key's touch nobody gives), then that ssh is
+  stopped and the lanes fall back as when it fails.
 - A small read then waits only behind control frames and other small replies in its own
   connection's buffers. The two flows still meet at the path's bottleneck; pacing (F3) keeps that
   queue short.

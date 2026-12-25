@@ -58,6 +58,34 @@ impl Control {
     }
 }
 
+/// An ssh bringing a master up; stopped when dropped before it ends.
+pub struct Warming(Option<Child>);
+
+impl Warming {
+    /// Waits up to `limit` for the master to be up: an ssh that waits longer, e.g. for a key's
+    /// touch, is stopped, and the lanes on it fall back as when it fails.
+    pub fn finish(mut self, limit: std::time::Duration) {
+        let Some(child) = &mut self.0 else { return };
+        let end = std::time::Instant::now() + limit;
+        while std::time::Instant::now() < end {
+            if !matches!(child.try_wait(), Ok(None)) {
+                self.0 = None;
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Warming {
+    fn drop(&mut self) {
+        if let Some(c) = &mut self.0 {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
 /// The bulk connection's ssh options, after the user's own words, so the user's win.
 const BULK_OPTIONS: [&str; 4] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
 
@@ -448,17 +476,14 @@ impl Launcher {
         Ok(Some(l))
     }
 
-    /// Brings the master up, so the session's next ssh command on it starts at once; nothing
-    /// for a connect command.
-    pub fn warm(&self) -> Result<()> {
+    /// Starts bringing the master up, so the session's next ssh command on it starts at once;
+    /// nothing for a connect command. See [`Warming::finish`].
+    pub fn warm(&self) -> Result<Warming> {
         if matches!(self.route, Route::Connect { .. }) {
-            return Ok(());
+            return Ok(Warming(None));
         }
-        let mut s = self.spawn("true", Terminal::Shared)?;
-        drop(s.stdin);
-        std::io::copy(&mut s.stdout, &mut std::io::sink())?;
-        s.child.wait()?;
-        Ok(())
+        let s = self.spawn("true", Terminal::Shared)?;
+        Ok(Warming(Some(s.child)))
     }
 
     /// The connection slot this launcher holds, for `--stats`; none for a connect command.
@@ -871,6 +896,20 @@ mod tests {
         );
         assert!(!plan(&d.route, "h", "true").join(" ").contains("BatchMode"));
         drop(b);
+    }
+
+    /// separate-flows 2.3: a warm-up that takes too long is stopped, one that ends is waited
+    /// for.
+    #[test]
+    fn a_slow_warm_up_is_stopped() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let w = Warming(Some(Command::new("sleep").arg("30").spawn().unwrap()));
+        w.finish(Duration::from_millis(100));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let w = Warming(Some(Command::new("true").spawn().unwrap()));
+        w.finish(Duration::from_secs(10));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
