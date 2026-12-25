@@ -1245,8 +1245,14 @@ fn tree_command(args: &[String], drop: bool) -> ExitCode {
         return fail("acola", "HOME is not set");
     };
     let r = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let root = tree_root(&std::env::current_dir()?);
-        let registry = Registry::at(Registry::default_dir()?);
+        let cwd = std::env::current_dir()?;
+        let data_dir = Registry::default_dir()?;
+        // A commit's results directory is its own tree, inside whatever tree holds it.
+        let root = match cwd.canonicalize() {
+            Ok(c) if git::is_results_dir(&data_dir, &c) => c,
+            _ => tree_root(&cwd),
+        };
+        let registry = Registry::at(&data_dir);
         let id = match registry.entries()?.into_iter().find(|e| e.path == root) {
             Some(e) => e.id_hex(),
             None => return Err(format!("{}: no tree known here", root.display()).into()),

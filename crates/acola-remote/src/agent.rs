@@ -60,6 +60,7 @@ fn git_for(opts: &Options) -> crate::git::Git {
     crate::git::Git {
         agent: opts.agent.clone(),
         extra_env: opts.git_env.clone(),
+        cancel: None,
     }
 }
 
@@ -933,8 +934,36 @@ fn git_session(h: &Handle, s: &Arc<Shared>, opts: &Options, url: &str, rev: &str
             "acola: another build of this tree runs on this host; waiting for it to end",
         );
     })?;
+    // A lost link or a signal kills the fetch and checkout, which hold the tree's lock.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let prepared = {
+        let g = git::Git {
+            cancel: Some(cancel.clone()),
+            ..git_for(opts)
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        let watch = {
+            let (s, h, cancel, done) = (s.clone(), h.clone(), cancel.clone(), done.clone());
+            thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    if s.lost(&h) || s.signal.lock().unwrap().1.is_some() {
+                        cancel.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+        let p = git::prepare(&g, &opts.home, &work, url, rev, &mut Ask { h, s });
+        done.store(true, Ordering::SeqCst);
+        let _ = watch.join();
+        p
+    };
+    if cancel.load(Ordering::SeqCst) {
+        refuse_commit(h, "interrupted before the build");
+        return Ok(());
+    }
     let g = git_for(opts);
-    let prepared = git::prepare(&g, &opts.home, &work, url, rev, &mut Ask { h, s });
     let p = match prepared {
         Ok(p) => p,
         Err(why) => {
@@ -1441,6 +1470,7 @@ pub fn drop_outputs(home: &Path, id: &str) -> io::Result<bool> {
     let git = crate::git::Git {
         agent: std::env::current_exe()?,
         extra_env: Vec::new(),
+        cancel: None,
     };
     let checkout = crate::git::drop_outputs(&git, &dir)?;
     Ok(overlay::drop_outputs(&RealDisk, &paths)? || checkout)

@@ -15,6 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use cred::{Askpass, Credential};
@@ -83,6 +84,8 @@ pub struct Git {
     pub agent: PathBuf,
     /// Added to git's environment, e.g. a test server's CA file.
     pub extra_env: Vec<(OsString, OsString)>,
+    /// Set when the session ends: a running git is killed.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 /// A failed git command: its stderr, redacted, and whether the server asked for access.
@@ -123,7 +126,10 @@ impl Git {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_TEMPLATE_DIR", "")
             .env("LC_ALL", "C")
+            .env_remove("XDG_CONFIG_HOME")
             .envs(self.extra_env.iter().map(|(k, v)| (k, v)))
+            // No file of the account's home, `.netrc` included: git ignores what it cannot reach.
+            .env("HOME", "/dev/null")
             .arg("-C")
             .arg(dir);
         for kv in [
@@ -165,7 +171,7 @@ impl Git {
             }
             _ => None,
         };
-        let out = cmd.output().map_err(|e| Failed {
+        let out = output(cmd, self.cancel.as_deref()).map_err(|e| Failed {
             text: format!("git: {e}"),
             auth: false,
         });
@@ -194,6 +200,60 @@ impl Git {
             .map(|o| o.stdout)
             .map_err(|f| f.text)
     }
+}
+
+/// Removes the `*.lock` files git leaves in `gitdir` when it is killed, outside `objects`.
+fn clear_locks(gitdir: &Path) {
+    let mut stack = vec![gitdir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_dir() && e.file_name() != "objects" {
+                stack.push(e.path());
+            } else if t.is_file() && e.file_name().as_encoded_bytes().ends_with(b".lock") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// `cmd`'s output, its process group killed once `cancel` is set.
+fn output(mut cmd: Command, cancel: Option<&AtomicBool>) -> io::Result<Output> {
+    let Some(cancel) = cancel else {
+        return cmd.output();
+    };
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let read = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = r.read_to_end(&mut b);
+            b
+        })
+    };
+    let out = read(Box::new(child.stdout.take().unwrap()));
+    let err = read(Box::new(child.stderr.take().unwrap()));
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if cancel.load(Ordering::SeqCst) {
+            // SAFETY: kill has no memory preconditions; the group is the child's own.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Ok(Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
 }
 
 /// Asks the client for a credential for a server (CRED_NEEDED, CRED).
@@ -332,6 +392,8 @@ impl Cache {
     ) -> Result<Fetched, String> {
         let _lock = lock(&self.lock_path(), true).map_err(|e| format!("cache lock: {e}"))?;
         self.ensure(git, url)?;
+        // Held here, no git runs in the cache: a lock file is a killed fetch's.
+        clear_locks(&self.dir);
         let start = Instant::now();
         let full = is_full_hash(rev);
         let hash = rev.to_ascii_lowercase();
@@ -619,6 +681,19 @@ pub fn prepare(
 fn checkout(git: &Git, cache: &Cache, work: &Path, url: &str, hash: &str) -> Result<u64, String> {
     let dir = work.join(CHECKOUT);
     let err = |e: io::Error| format!("{}: {e}", dir.display());
+    // Another repository's checkout, from a results directory emptied and taken again: none
+    // of it, nor what came back from it, is this build's.
+    if dir.join(".git/HEAD").is_file() {
+        let origin = git
+            .out(&dir, &["config", "remote.origin.url"])
+            .unwrap_or_default();
+        if origin.trim_ascii() != url.as_bytes() {
+            fs::remove_dir_all(&dir).map_err(err)?;
+            let _ = fs::remove_file(work.join(SENT));
+        }
+    }
+    // Under the tree's lock: a lock file is a killed git's.
+    clear_locks(&dir.join(".git"));
     if !dir.join(".git/HEAD").is_file() {
         private_dir(&dir).map_err(err)?;
         git.out(&dir, &["init", "-q"])?;

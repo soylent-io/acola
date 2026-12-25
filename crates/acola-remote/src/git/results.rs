@@ -100,7 +100,10 @@ fn result(
     let key = rel.as_os_str().as_bytes();
     let t = e.file_type()?;
     if t.is_dir() {
-        let skip = index.gitlinks.contains(key) || (rules.keeps(rel) && !rules.reaches(rel));
+        // A submodule's directory, also one a later commit dropped: its `.git` is a file.
+        let skip = index.gitlinks.contains(key)
+            || e.path().join(".git").is_file()
+            || (rules.keeps(rel) && !rules.reaches(rel));
         return Ok((!skip).then_some(Found::Dir));
     }
     // Outside what stays on the host, the index decides, before any stat.

@@ -25,6 +25,7 @@ impl Env {
         let git = Git {
             agent: PathBuf::from("/nonexistent"),
             extra_env: server.git_env(),
+            cancel: None,
         };
         Some(Env { dir, server, git })
     }
@@ -426,6 +427,13 @@ fn submodules_on_the_same_server_and_refusals() {
     let rules = PullRules::new(&[], &[]).unwrap();
     let found = results::walk(&e.git, &co, &rules, &mut |w| panic!("{w}")).unwrap();
     assert!(found.is_empty(), "{found:?}");
+    // A later commit drops the submodule: its directory stays, and its files are no results.
+    sh_git(&src, &["rm", "-q", "lib"]);
+    let dropped = e.commit(&src, "main", &[]);
+    e.prepare(&work, &url, &dropped).unwrap();
+    assert!(co.join("lib/lib.c").exists());
+    let found = results::walk(&e.git, &co, &rules, &mut |w| panic!("{w}")).unwrap();
+    assert!(found.is_empty(), "{found:?}");
     // A submodule over another protocol stops the build before it starts.
     sh_git(
         &src,
@@ -533,3 +541,54 @@ fn drop_outputs_cleans_the_checkout() {
 }
 
 use std::os::unix::fs::PermissionsExt;
+
+#[test]
+fn another_repositorys_checkout_starts_over() {
+    let Some(e) = Env::new() else { return };
+    let (_, a) = e.repo("a", &[("a.c", b"a")]);
+    let (_, b) = e.repo("b", &[("b.c", b"b")]);
+    let work = e.work("t");
+    e.prepare(&work, &e.server.url("a"), &a).unwrap();
+    let co = work.join(CHECKOUT);
+    fs::write(co.join("a.o"), b"o").unwrap();
+    fs::write(work.join(SENT), b"").unwrap();
+    e.prepare(&work, &e.server.url("b"), &b).unwrap();
+    assert!(co.join("b.c").exists());
+    assert!(!co.join("a.o").exists() && !co.join("a.c").exists());
+    assert!(!work.join(SENT).exists());
+}
+
+#[test]
+fn a_killed_git_leaves_no_lock_and_cancel_kills() {
+    let d = tempfile::tempdir().unwrap();
+    let g = d.path().join(".git");
+    fs::create_dir_all(g.join("objects/pack")).unwrap();
+    fs::create_dir_all(g.join("refs/acola")).unwrap();
+    for f in [
+        "index.lock",
+        "shallow.lock",
+        "refs/acola/x.lock",
+        "objects/pack/keep.lock",
+        "HEAD",
+    ] {
+        fs::write(g.join(f), b"").unwrap();
+    }
+    clear_locks(&g);
+    assert!(!g.join("index.lock").exists() && !g.join("shallow.lock").exists());
+    assert!(!g.join("refs/acola/x.lock").exists());
+    assert!(g.join("objects/pack/keep.lock").exists() && g.join("HEAD").exists());
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let start = std::time::Instant::now();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let out = output(cmd, Some(&cancel)).unwrap();
+        assert!(!out.status.success());
+    });
+    assert!(start.elapsed() < Duration::from_secs(10));
+}

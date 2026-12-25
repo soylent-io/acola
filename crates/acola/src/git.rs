@@ -99,6 +99,11 @@ fn recorded(data_dir: &Path, path: &Path) -> Option<String> {
         .next_back()
 }
 
+/// Whether `path` is a results directory acola made, which is its own tree.
+pub fn is_results_dir(data_dir: &Path, path: &Path) -> bool {
+    recorded(data_dir, path).is_some()
+}
+
 fn record(data_dir: &Path, path: &Path, url: &str) -> io::Result<()> {
     if recorded(data_dir, path).as_deref() == Some(url) {
         return Ok(());
@@ -347,6 +352,7 @@ mod tests {
         assert_eq!(p, out.canonicalize().unwrap());
         std::fs::write(out.join("app"), b"x").unwrap();
         assert_eq!(results_dir(&out, url, &data).unwrap(), p);
+        assert!(is_results_dir(&data, &p) && !is_results_dir(&data, d.path()));
         // Another repository's: refused, nothing changed.
         let e = results_dir(&out, "https://h/o/other", &data).unwrap_err();
         assert!(e.contains("did not make it"), "{e}");

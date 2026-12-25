@@ -175,8 +175,9 @@ pub fn helper(fd: &str, prompt: &str) -> io::Result<()> {
 
 /// `text` with every copy of the secret replaced.
 pub fn redact(text: &str, cred: Option<&Credential>) -> String {
-    match cred.and_then(|c| std::str::from_utf8(&c.secret).ok()) {
-        Some(s) if !s.is_empty() => text.replace(s, "<credential>"),
+    // Lossy as the text is, so a secret that is not UTF-8 is found too.
+    match cred.map(|c| String::from_utf8_lossy(&c.secret)) {
+        Some(s) if !s.is_empty() => text.replace(&*s, "<credential>"),
         _ => text.to_string(),
     }
 }
@@ -226,6 +227,12 @@ mod tests {
             "a <credential> b <credential>"
         );
         assert_eq!(redact("a tok", None), "a tok");
+        let odd = Credential {
+            user: Zeroizing::new(b"u".to_vec()),
+            secret: Zeroizing::new(b"t\xffk".to_vec()),
+        };
+        let shown = String::from_utf8_lossy(b"x t\xffk y").into_owned();
+        assert_eq!(redact(&shown, Some(&odd)), "x <credential> y");
         assert_eq!(format!("{c:?}"), "Credential(<hidden>)");
     }
 

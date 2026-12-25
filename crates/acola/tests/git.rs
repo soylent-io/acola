@@ -51,6 +51,7 @@ fn private() -> Option<(Env, String)> {
     let git = Git {
         agent: PathBuf::from(env!("CARGO_BIN_EXE_acola")),
         extra_env: server.git_env(),
+        cancel: None,
     };
     let d = dir.path();
     server.bare("lib");
@@ -177,4 +178,33 @@ fn no_credential_or_a_rejected_one_names_the_server() {
     assert!(err.contains("rejected the credential"), "{err}");
     assert!(!err.contains("tok-wrong-1"), "{err}");
     assert_eq!(wrong.asked.get(), 1);
+}
+
+/// The host account's `.netrc` does not answer for the client (G8).
+#[test]
+fn the_accounts_netrc_is_not_used() {
+    let Some((mut e, _)) = private() else { return };
+    let account = e.dir.path().join("account");
+    fs::create_dir_all(&account).unwrap();
+    fs::write(
+        account.join(".netrc"),
+        format!("machine localhost login u password {MARKER}\n"),
+    )
+    .unwrap();
+    e.git.extra_env.push(("HOME".into(), account.into()));
+    let home = e.dir.path().join("home");
+    let work = home.join(".acola/work/n");
+    fs::create_dir_all(&work).unwrap();
+    let mut none = client(None);
+    let err = prepare(
+        &e.git,
+        &home,
+        &work,
+        &e.server.url("main"),
+        "main",
+        &mut none,
+    )
+    .unwrap_err();
+    assert!(err.contains("needs a credential"), "{err}");
+    assert_eq!(none.asked.get(), 1);
 }
