@@ -44,10 +44,21 @@
   connection's buffers. The two flows still meet at the path's bottleneck; pacing (F3) keeps that
   queue short.
 
-## F3. Bulk pacing stays as it is
+## F3. Bulk pacing stays as it is, with two corrections to its estimates
 
-- Bulk lanes use native-protocol D8's pacer unchanged. In the simulator (task 1.4) it meets the bound
+- Bulk lanes use native-protocol D8's pacer. In the simulator (task 1.4) it meets the bound
   for small reads once large replies go through it (F5).
+- Task 1.5 adds two corrections, without which a reply paced after idle is slower than sent whole:
+  - Trains: the frames sent from idle form a train; its rate is the bytes acknowledged over the
+    time between its first and its later ACKs, for at most one round trip, once 64 KiB are
+    acknowledged. It counts as a delivery-rate sample (it may raise the estimate, as app-limited
+    samples do) and is the path rate F5's budget uses. A whole reply's train measures the
+    bottleneck; a paced one its pacing rate, which start-up's gain of 2 doubles per reply.
+  - Frame time: a round trip longer than the minimum by up to one bulk frame's real time (8 KiB is
+    22 ms at 0.37 MB/s, beyond D5's 4 ms) is no queue while the lane has at most a BDP in flight.
+    Before, every RTT sample on the slow path read as a queue and pacing ran at 0.9×. Counting the
+    frame time also with more than a BDP in flight lets 2 large reads raise small reads' p95 at
+    0.37 MB/s from 183 to 228–337 ms (task 1.5).
 - Rejected: LEDBAT-like pacing to a 25 ms delay target. With it a large read got 27% of a 0.37 MB/s
   path after the path's round trip grew by half (79% without), 3% of a 6 MB/s one (80%), and under
   half the rate where the rate varies (96–99%); beside a TCP flow at 0.37 MB/s, 20% against 65%. It shortened small
@@ -68,9 +79,12 @@
 
 - [v] Now every reply to a READ is C2: it skips the pacing rate, and a client sends it as whole
   DATA messages of up to 256 KiB, never cut (native-protocol D7). One is 0.7 s at 0.37 MB/s.
-- A reply to a READ of more than 64 KiB goes in a class of its own between C2 and C3: before pushes,
-  after small reads, on F2's lane, paced (F3), and cut into bulk frames (8–256 KiB by the path's
-  rate). A reply of up to 64 KiB stays C2.
+- A reply to a READ goes in a class of its own between C2 and C3 (before pushes, after small reads,
+  on F2's lane, paced (F3), and cut into bulk frames of 8–256 KiB by the path's rate) unless it is
+  at most 64 KiB, or the data replies outstanding with it take at most 50 ms at the path's
+  estimated rate (task 1.5). Outstanding: bytes in flight and queued as replies, on both lanes.
+  The rate is the larger of the lanes' path rates (F3); before any estimate, 6 MB/s on a WAN and
+  1 GB/s on a LAN (D6's priors). The whole READ goes one way, never split between the classes.
 - The size decides, not whether a process waits: the agent reads ahead in chunks of 256 KiB, up to
   32 at once, so read-ahead is always large except for a file's tail. Rejected: a read-ahead flag
   in READ, with the chunk a process waits for left in C2. That chunk alone is 0.7 s of queue on the
@@ -89,11 +103,18 @@
   1423 to 161 ms (task 1.4). So it is built first; F1 and F2 add the remaining gain, with several
   large reads or a varying rate, at the cost of a slower first start.
 - A lone large read keeps 94% of a 0.37 MB/s path and all of a 6 MB/s one.
-- A lower limit than 64 KiB is worse: at 16 KiB a 64 KiB read takes 270 instead of 131 ms at 6 MB/s.
-- [?] Replies just above the limit get slower on a fast path: serial 256 KiB reads take 248 instead
-  of 164 ms at 6 MB/s, as the pacer has not learned the rate when each one starts. Task 1.5 looks
-  for a rule that avoids it, e.g. a reply stays C2 while the data replies outstanding take less than
-  about 50 ms at the path's rate. F5 is not built before.
+- A lower limit than 64 KiB is worse: at 16 KiB a 64 KiB read takes 270 instead of 131 ms at 6 MB/s
+  (task 1.4, without F3's corrections).
+- [v] With all replies above 64 KiB bulk, replies just above the limit got slower: serial 256 KiB
+  reads took 248 instead of 164 ms at 6 MB/s and 1106 instead of 839 ms at 0.37 MB/s (task 1.5).
+  The budget alone did not help: the pacer's estimate came only from app-limited samples, about a
+  reply's size over the round trip (0.82 MB/s on the 6 MB/s path), so every reply was over budget,
+  and bulk replies were paced at that rate. Two pacer changes (F3) and the budget fix it.
+- Cost of the budget: whole replies of a serial reader queue up to 50 ms ahead of other sessions'
+  small reads. At 6 MB/s a serial 256 KiB reader raises another session's small reads to 164 ms
+  (RTT + 43 ms; 121 ms with every large reply bulk). A 25 ms budget keeps them at 121 ms but leaves
+  serial 256 KiB reads at 212 ms instead of 164 (mean). Reads with read-ahead are not affected:
+  their outstanding data is always over budget.
 
 ## What this does not fix
 
@@ -220,3 +241,30 @@
     counts a slow path's real frame time and has a 16 KiB floor gets that 5% back but makes small
     reads wait about 20 ms longer (p50 183 ms), so it was not taken.
   - [v] In commit 8c584bc: the prototypes of F3 and F4 as first planned, and their variants.
+- [v] Simulator, task 1.5, 2026-12-25 (`sim` `serial_reads_rules` and `large_reads_variants`, release
+  build, 1.4's paths): one session reads files of one size one after another; mean / p95 per read in
+  ms, F1 + F2 + F5 (Lanes); "64 KiB rule" is every reply above 64 KiB bulk, without F3's
+  corrections; "chosen" is the 50 ms budget per READ with them:
+
+| Serial reads | 0.37 MB/s now | 64 KiB rule | chosen | 6 MB/s now | 64 KiB rule | chosen |
+|---|---|---|---|---|---|---|
+| 64 KiB | 308 / 308 | 308 / 308 | 308 / 308 | 131 / 131 | 131 / 131 | 131 / 131 |
+| 128 KiB | 485 / 485 | 533 / 649 | 497 / 531 | 142 / 142 | 281 / 350 | 142 / 142 |
+| 256 KiB | 839 / 839 | 934 / 1122 | 866 / 961 | 164 / 164 | 249 / 251 | 164 / 164 |
+| 512 KiB | 1548 / 1548 | 1679 / 2077 | 1614 / 1846 | 208 / 208 | 256 / 261 | 208 / 209 |
+| 1 MiB | 2965 / 2965 | 3269 / 4206 | 3202 / 3946 | 295 / 295 | 295 / 296 | 295 / 295 |
+
+  - Means within 10% everywhere (+8% for 1 MiB at 0.37 MB/s, the worst); p50 within 0.4%. The p95
+    stays up to 33% over on the slow path: a read that starts in a drain phase.
+  - Tried and dropped: the budget with the pacer as it was (no change: every reply over budget);
+    a 25 ms budget (serial 256 KiB at 6 MB/s: 212 / 274); the budget per 256 KiB chunk instead of
+    per READ (512 KiB at 6 MB/s 253–307 ms, as the chunks after the first went paced on a lane
+    that had not learned the rate); trains without frame time (128 KiB at 0.37 MB/s 553 ms, +14%);
+    frame time always (2 large reads at 0.37 MB/s: small reads' p95 337 ms) or up to a BDP and a
+    frame in flight (228 ms).
+  - 1.4's loads with the chosen rule, small reads p50 / p95 and the large reads' rate, Lanes: at
+    0.37 MB/s 1 large 161 / 162, 0.338; 2 large 161 / 183; 4 large 327 / 353; a large read alone
+    0.349 (Paced 0.352, was 0.345); at 6 MB/s 1 large 126 / 130; 2 large 128 / 133; 4 large
+    153 / 167 (was 138 / 166). With the path's RTT grown by half the large read keeps 0.276 MB/s
+    (was 0.29) and 4.78 MB/s; the rest as in 1.4. The bound holds where it held.
+  - Task 1.2's load is unchanged: demand p50 / p95 127 / 131 ms in both variants.

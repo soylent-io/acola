@@ -135,7 +135,16 @@ pub struct Pacer {
     cycle_start: Duration,
     /// The last RTT sample: when it came, and the RTT.
     last_rtt: Option<(Duration, Duration)>,
+    /// The train being acknowledged: its first ACK's time and bytes received then.
+    train: Option<(Duration, u64)>,
+    /// The last frame went when nothing was in flight: its first ACK starts a train.
+    from_idle: bool,
+    /// Rates of trains: bytes acknowledged over the time between a train's first and last ACK.
+    train_rate: Filter<f64>,
 }
+
+/// A train's rate is taken once this much of it is acknowledged.
+const TRAIN_MIN: u64 = 64 << 10;
 
 impl Default for Pacer {
     fn default() -> Self {
@@ -163,6 +172,9 @@ impl Pacer {
             full_rounds: 0,
             cycle_start: Duration::ZERO,
             last_rtt: None,
+            train: None,
+            from_idle: false,
+            train_rate: Filter::new(true),
         }
     }
 
@@ -174,6 +186,14 @@ impl Pacer {
     /// The delivery rate in bytes per second: the maximum over the last 10 round trips.
     pub fn rate(&self) -> Option<f64> {
         self.max_rate.peek()
+    }
+
+    /// The path's rate: the larger of the delivery rate and the rate of the last trains.
+    pub fn path_rate(&self) -> Option<f64> {
+        match (self.rate(), self.train_rate.peek()) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// When the last RTT sample came.
@@ -231,7 +251,13 @@ impl Pacer {
             return false;
         };
         let spacing = Duration::from_secs_f64(ACK_BYTES as f64 / rate).min(ACK_DELAY);
-        last > min + cut_time(min) + spacing
+        let own = self.bdp().is_some_and(|b| self.in_flight() as f64 <= b);
+        let frame = if own {
+            cut_time(min).max(Duration::from_secs_f64(self.cut() as f64 / rate))
+        } else {
+            cut_time(min)
+        };
+        last > min + frame + spacing
     }
 
     /// Bytes per second bulk frames are paced at; none before the first rate sample.
@@ -303,6 +329,9 @@ impl Pacer {
             // other bytes, so in-flight bytes are not a sign of activity.)
             self.delivered_at = now;
         }
+        if self.in_flight() == 0 && sample {
+            self.from_idle = true;
+        }
         self.sent += n as u64;
         if sample {
             self.records.push_back(Sent {
@@ -370,6 +399,31 @@ impl Pacer {
             newest = self.records.pop_front();
         }
         self.delivered_at = now;
+        let window = self
+            .rtt()
+            .map_or(RATE_WINDOW_MIN, |r| (r * RATE_ROUNDS).max(RATE_WINDOW_MIN));
+        match self.train {
+            Some((t0, a0)) => {
+                let span = now.saturating_sub(t0).as_secs_f64();
+                if received - a0 >= TRAIN_MIN && span > 0.0 {
+                    let rate = (received - a0) as f64 / span;
+                    self.train_rate.insert(now, rate);
+                    if self.rate().is_none_or(|m| rate > m) {
+                        self.max_rate.insert(now, rate);
+                    }
+                }
+            }
+            None if std::mem::take(&mut self.from_idle) => self.train = Some((now, received)),
+            None => {}
+        }
+        self.train_rate.get(now, window);
+        let long = match (self.train, self.rtt()) {
+            (Some((t0, _)), Some(rtt)) => now.saturating_sub(t0) > rtt,
+            _ => false,
+        };
+        if self.in_flight() == 0 || long {
+            self.train = None;
+        }
         let Some(r) = newest else {
             return;
         };
@@ -381,9 +435,6 @@ impl Pacer {
                 self.max_rate.insert(now, rate);
             }
         }
-        let window = self
-            .rtt()
-            .map_or(RATE_WINDOW_MIN, |r| (r * RATE_ROUNDS).max(RATE_WINDOW_MIN));
         self.max_rate.get(now, window);
         if received >= self.round_end {
             self.round_end = self.sent;
@@ -541,5 +592,57 @@ mod tests {
         // On a short round trip the phase is one RTT.
         p.on_rtt(Duration::ZERO, 2 * MS);
         assert_eq!(p.gain(Duration::from_micros(2500)), DRAIN_GAIN);
+    }
+
+    /// A burst sent from idle and delivered at the path's rate gives that rate, though the
+    /// burst is shorter than a round trip and its delivery-rate samples are app-limited.
+    #[test]
+    fn a_train_from_idle_gives_the_path_rate() {
+        let mut p = Pacer::new();
+        let t0 = Duration::from_secs(1);
+        for _ in 0..16 {
+            p.on_send(t0, 16 << 10, true);
+        }
+        // 256 KiB arrive at 6 MB/s after a 121 ms round trip, an ACK per 16 KiB.
+        let gap = Duration::from_secs_f64(16384.0 / 6e6);
+        for k in 1..=16u32 {
+            p.on_ack(t0 + 121 * MS + gap * k, u64::from(k) * 16384);
+        }
+        let rate = p.path_rate().unwrap();
+        assert!((rate - 6e6).abs() < 0.01 * 6e6, "{rate}");
+        assert_eq!(p.rate(), Some(rate));
+        assert!(p.train.is_none());
+    }
+
+    /// Data already in flight when a burst starts does not start a train.
+    #[test]
+    fn no_train_without_idle() {
+        let mut p = Pacer::new();
+        let t0 = Duration::from_secs(1);
+        p.on_send(t0, 16 << 10, true);
+        p.from_idle = false;
+        p.on_ack(t0 + 100 * MS, 1000);
+        assert!(p.train.is_none());
+    }
+
+    /// On a slow path one bulk frame takes longer than D5's cut time: a round trip longer by
+    /// that frame is no queue while the lane has no more than a BDP in flight.
+    #[test]
+    fn a_slow_frame_is_no_queue() {
+        let mut p = Pacer::new();
+        let min = 135 * MS;
+        p.on_rtt(Duration::ZERO, min);
+        p.max_rate.insert(Duration::ZERO, 0.37e6);
+        // An 8 KiB frame is 22 ms at 0.37 MB/s; ACK spacing 5 ms.
+        p.last_rtt = Some((Duration::ZERO, min + 25 * MS));
+        p.on_send(Duration::ZERO, 40_000, true);
+        assert!(!p.queued());
+        p.on_send(Duration::ZERO, 20_000, true);
+        assert!(
+            p.queued(),
+            "beyond a BDP in flight the frame time does not count"
+        );
+        p.last_rtt = Some((Duration::ZERO, min + 8 * MS));
+        assert!(!p.queued());
     }
 }

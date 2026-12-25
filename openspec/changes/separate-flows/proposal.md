@@ -22,8 +22,9 @@ Measurement).
 - Each session has two flows: control and small demand (lane 0: control, small reads, listings,
   results' journal) on one connection, bulk (large reads, pushed contents, result data) on another.
   A small read never waits behind bulk data in ssh's or TCP's buffers, even in a single build.
-- Replies to reads of more than 64 KiB, read-ahead included, are bulk: cut into small frames, paced,
-  after small reads and before pushes.
+- Replies to reads of more than 64 KiB, read-ahead included, are bulk (cut into small frames, paced,
+  after small reads and before pushes) unless the session's outstanding data replies with them take
+  at most 50 ms at the path's rate. The pacer learns that rate also from bursts sent after idle.
 - **BREAKING** for the start time: a session's first start on a host opens its own connections,
   about 1.8 s over ssh against 0.3 s through a shared master now; a reused idle connection keeps
   the fast start for builds run one after another.

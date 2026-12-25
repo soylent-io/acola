@@ -919,6 +919,11 @@ mod tests {
         apart: bool,
         /// The session has a bulk lane for them (F2).
         lanes: bool,
+        /// Which large replies are bulk (task 1.5).
+        rule: Rule,
+        /// The bulk lane's outstanding bytes and rate estimate, for the rule.
+        bulk_outstanding: u64,
+        bulk_rate: Option<f64>,
         /// Bytes of a small read.
         size: u64,
         req: u64,
@@ -943,8 +948,34 @@ mod tests {
     }
 
     const FILE_CHUNK: u64 = 256 << 10;
-    /// Replies above this are bulk (F5).
+    /// Replies up to this are never bulk (F5).
     const LIMIT: u64 = 64 << 10;
+
+    /// Which replies above [`LIMIT`] are bulk (task 1.5).
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    enum Rule {
+        /// All of them.
+        #[default]
+        Size,
+        /// Those with which the outstanding data replies would take longer than this at the
+        /// path's estimated rate; with no estimate yet, `guess` bytes/s (0: bulk).
+        Budget(Duration, f64),
+    }
+
+    impl Rule {
+        fn bulk(self, n: u64, outstanding: u64, rate: Option<f64>) -> bool {
+            if n <= LIMIT {
+                return false;
+            }
+            match self {
+                Rule::Size => true,
+                Rule::Budget(t, guess) => {
+                    let rate = rate.unwrap_or(guess);
+                    (outstanding + n) as f64 > rate * t.as_secs_f64()
+                }
+            }
+        }
+    }
 
     impl App for End {
         fn frame(&mut self, now: Duration, ty: u8, body: &[u8], out: &mut Outbound) -> Result<()> {
@@ -953,6 +984,17 @@ mod tests {
                 let RemoteMsg::Read(r) = RemoteMsg::decode(ty, body)? else {
                     unreachable!()
                 };
+                let p = out.pacer();
+                let queued: usize = s.replies.iter().map(Job::remaining).sum();
+                let outstanding = p.in_flight()
+                    + (out.queued(Class::C2) + out.queued(Class::C4) + queued) as u64
+                    + s.bulk_outstanding;
+                let rate = match (p.path_rate(), s.bulk_rate) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                // Size decides per chunk, Budget per READ.
+                let bulk_read = s.rule.bulk(r.length, outstanding, rate);
                 let mut at = r.offset;
                 while at < r.offset + r.length {
                     let n = (r.offset + r.length - at).min(FILE_CHUNK) as usize;
@@ -965,7 +1007,11 @@ mod tests {
                         raw: true,
                         bytes,
                     };
-                    if n as u64 > LIMIT && s.apart {
+                    let bulk = match s.rule {
+                        Rule::Size => s.rule.bulk(n as u64, 0, None),
+                        Rule::Budget(..) => bulk_read,
+                    };
+                    if s.apart && bulk {
                         s.replies.push(
                             Job::data(DataOut {
                                 req: Some(r.req),
@@ -1016,6 +1062,10 @@ mod tests {
                 if self.bulk || !s.lanes {
                     s.replies.drain(..).for_each(|j| out.send(j));
                 }
+                if self.bulk {
+                    s.bulk_outstanding = out.pacer().in_flight() + out.queued(Class::C4) as u64;
+                    s.bulk_rate = out.pacer().path_rate();
+                }
                 return;
             }
             if self.bulk {
@@ -1057,120 +1107,172 @@ mod tests {
         Lanes,
     }
 
+    /// A load of the 1.4 simulation: sessions as (large, small), the first session's read
+    /// size in KiB if not 4, and an event ("tcp", "longer", "varies").
+    type Load = (&'static str, &'static [(bool, bool)], u64, &'static str);
+    const LARGE: (bool, bool) = (true, false);
+    const SMALL: (bool, bool) = (false, true);
+    /// The bottleneck's queue and the send buffers give the waits measured in task 1.1.
+    const PATHS: [(f64, Duration, usize, usize); 2] = [
+        (0.37e6, Duration::from_millis(135), 64 << 10, 64 << 10),
+        (6e6, Duration::from_millis(121), 256 << 10, 512 << 10),
+    ];
+
+    /// Runs `load` on a path of [`PATHS`] for 60 s after 15 s; one line of results.
+    fn run_load(
+        (rate, rtt, limit, buffer): (f64, Duration, usize, usize),
+        (name, sessions, kib, event): Load,
+        v: Variant,
+        rule: Rule,
+    ) -> String {
+        let mut rng = Rng(0x5eed);
+        let noise: Vec<u8> = (0..FILE_CHUNK).map(|_| rng.next_u64() as u8).collect();
+        let sec = Duration::from_secs;
+        let mut net: Net<End, End> = Net::new(rate, rtt, limit, buffer);
+        if event == "tcp" {
+            net.add_cross();
+        }
+        let mut all = vec![];
+        for (k, &(large, small)) in sessions.iter().enumerate() {
+            let start = sec(2) * k as u32;
+            let s: Shared = Default::default();
+            *s.borrow_mut() = Reading {
+                large,
+                small,
+                apart: v != Variant::Now,
+                lanes: !matches!(v, Variant::Now | Variant::Paced),
+                rule,
+                size: if k == 0 { kib << 10 } else { 4 << 10 },
+                window: 1,
+                ..Default::default()
+            };
+            let end = |bulk, content: &[u8]| End {
+                s: s.clone(),
+                bulk,
+                content: content.to_vec(),
+            };
+            let (l, r) = (end(false, &noise), end(false, &[]));
+            let shared = matches!(v, Variant::Now | Variant::Paced);
+            if shared && k > 0 {
+                net.add_shared(fixed(), l, r, start, 0).unwrap();
+            } else {
+                net.add(fixed(), l, r, start).unwrap();
+                if !shared {
+                    let (l, r) = (end(true, &noise), end(true, &[]));
+                    net.add(fixed(), l, r, start).unwrap();
+                }
+            }
+            all.push(s);
+        }
+        let (from, to) = (sec(15), sec(75));
+        net.run_until(from).unwrap();
+        let before: Vec<_> = all
+            .iter()
+            .map(|s| (s.borrow().got, s.borrow().waits.len()))
+            .collect();
+        if event == "longer" {
+            net.set_rtt(rtt * 3 / 2);
+        }
+        while event == "varies" && net.now < to {
+            let fast = (net.now.as_millis() / 500).is_multiple_of(2);
+            net.up.rate = rate * if fast { 1.5 } else { 0.5 };
+            net.run_until(net.now + 500 * MS).unwrap();
+        }
+        net.run_until(to).unwrap();
+        let mut line = format!("{name:24} {:6}", format!("{v:?}"));
+        for (s, (got, n)) in all.iter().zip(before) {
+            let s = s.borrow();
+            if s.large {
+                let r = (s.got - got) as f64 / (to - from).as_secs_f64() / 1e6;
+                line += &format!(" | large {r:.3} MB/s");
+            }
+            if s.small {
+                let mut w = s.waits[n..].to_vec();
+                w.sort();
+                if w.is_empty() {
+                    line += " | no small read ended";
+                    continue;
+                }
+                let p = |q: f64| w[((w.len() - 1) as f64 * q) as usize].as_millis();
+                let mean = w.iter().sum::<Duration>() / w.len() as u32;
+                line += &format!(
+                    " | small mean {} p50 {} p95 {} max {} ms, {} reads",
+                    mean.as_millis(),
+                    p(0.5),
+                    p(0.95),
+                    p(1.0),
+                    w.len()
+                );
+            }
+        }
+        line
+    }
+
     /// separate-flows task 1.4: small serial reads beside large reads with read-ahead. Run with
     /// `cargo test --release -p acola-link -- --ignored --nocapture large_reads`.
     #[test]
     #[ignore]
     fn large_reads_variants() {
-        let mut rng = Rng(0x5eed);
-        let noise: Vec<u8> = (0..FILE_CHUNK).map(|_| rng.next_u64() as u8).collect();
-        let sec = Duration::from_secs;
-        // Name, sessions as (large, small), a competing flow, the path's RTT rising by half.
-        type Load = (&'static str, &'static [(bool, bool)], &'static str);
-        const LARGE: (bool, bool) = (true, false);
-        const SMALL: (bool, bool) = (false, true);
         let loads: [Load; 12] = [
-            ("small alone", &[SMALL], ""),
-            ("large alone", &[LARGE], ""),
-            ("large + small", &[LARGE, SMALL], ""),
-            ("2 large + small", &[LARGE, LARGE, SMALL], ""),
-            ("4 large + small", &[LARGE, LARGE, LARGE, LARGE, SMALL], ""),
-            ("64 KiB reads + small", &[SMALL, SMALL], "64"),
-            ("256 KiB reads + small", &[SMALL, SMALL], "256"),
-            ("256 KiB reads", &[SMALL], "256"),
-            ("one session both", &[(true, true)], ""),
-            ("large + small, TCP", &[LARGE, SMALL], "tcp"),
-            ("large + small, RTT x1.5", &[LARGE, SMALL], "longer"),
-            ("large + small, rate varies", &[LARGE, SMALL], "varies"),
+            ("small alone", &[SMALL], 4, ""),
+            ("large alone", &[LARGE], 4, ""),
+            ("large + small", &[LARGE, SMALL], 4, ""),
+            ("2 large + small", &[LARGE, LARGE, SMALL], 4, ""),
+            (
+                "4 large + small",
+                &[LARGE, LARGE, LARGE, LARGE, SMALL],
+                4,
+                "",
+            ),
+            ("64 KiB reads + small", &[SMALL, SMALL], 64, ""),
+            ("256 KiB reads + small", &[SMALL, SMALL], 256, ""),
+            ("256 KiB reads", &[SMALL], 256, ""),
+            ("one session both", &[(true, true)], 4, ""),
+            ("large + small, TCP", &[LARGE, SMALL], 4, "tcp"),
+            ("large + small, RTT x1.5", &[LARGE, SMALL], 4, "longer"),
+            ("large + small, rate varies", &[LARGE, SMALL], 4, "varies"),
         ];
-        // The bottleneck's queue and the send buffers give the waits measured in task 1.1.
-        let paths = [
-            (0.37e6, 135 * MS, 64 << 10, 64 << 10),
-            (6e6, 121 * MS, 256 << 10, 512 << 10),
-        ];
-        for (rate, rtt, limit, buffer) in paths {
-            println!("path {:.2} MB/s, {} ms", rate / 1e6, rtt.as_millis());
-            for (name, sessions, event) in loads {
+        for path in PATHS {
+            println!("path {:.2} MB/s, {} ms", path.0 / 1e6, path.1.as_millis());
+            for load in loads {
                 for v in [Variant::Now, Variant::Paced, Variant::Lanes] {
-                    let mut net: Net<End, End> = Net::new(rate, rtt, limit, buffer);
-                    if event == "tcp" {
-                        net.add_cross();
+                    println!("{}", run_load(path, load, v, RULE));
+                }
+            }
+        }
+    }
+
+    /// The rule task 1.5 chose.
+    const RULE: Rule = Rule::Budget(Duration::from_millis(50), 6e6);
+
+    /// separate-flows task 1.5: serial reads of 64 KiB to 1 MiB, and 1.4's loads with a large
+    /// read, under each candidate rule. Run with
+    /// `cargo test --release -p acola-link -- --ignored --nocapture serial_reads`.
+    #[test]
+    #[ignore]
+    fn serial_reads_rules() {
+        let serial: [Load; 5] = [
+            ("64 KiB reads", &[SMALL], 64, ""),
+            ("128 KiB reads", &[SMALL], 128, ""),
+            ("256 KiB reads", &[SMALL], 256, ""),
+            ("512 KiB reads", &[SMALL], 512, ""),
+            ("1 MiB reads", &[SMALL], 1024, ""),
+        ];
+        let bounded: [Load; 3] = [
+            ("large + small", &[LARGE, SMALL], 4, ""),
+            ("2 large + small", &[LARGE, LARGE, SMALL], 4, ""),
+            ("256 KiB reads + small", &[SMALL, SMALL], 256, ""),
+        ];
+        let ms = Duration::from_millis;
+        let rules = [Rule::Size, Rule::Budget(ms(25), 6e6), RULE];
+        for path in PATHS {
+            println!("path {:.2} MB/s, {} ms", path.0 / 1e6, path.1.as_millis());
+            for load in serial.iter().chain(&bounded) {
+                println!("{}", run_load(path, *load, Variant::Now, Rule::Size));
+                for rule in rules {
+                    for v in [Variant::Paced, Variant::Lanes] {
+                        println!("  {rule:?} {}", run_load(path, *load, v, rule));
                     }
-                    let mut all = vec![];
-                    for (k, &(large, small)) in sessions.iter().enumerate() {
-                        let start = sec(2) * k as u32;
-                        let s: Shared = Default::default();
-                        *s.borrow_mut() = Reading {
-                            large,
-                            small,
-                            apart: v != Variant::Now,
-                            lanes: !matches!(v, Variant::Now | Variant::Paced),
-                            // The first session's reads, in KiB.
-                            size: match event.parse::<u64>() {
-                                Ok(kib) if k == 0 => kib << 10,
-                                _ => 4 << 10,
-                            },
-                            window: 1,
-                            ..Default::default()
-                        };
-                        let end = |bulk, content: &[u8]| End {
-                            s: s.clone(),
-                            bulk,
-                            content: content.to_vec(),
-                        };
-                        let (l, r) = (end(false, &noise), end(false, &[]));
-                        let shared = matches!(v, Variant::Now | Variant::Paced);
-                        if shared && k > 0 {
-                            net.add_shared(fixed(), l, r, start, 0).unwrap();
-                        } else {
-                            net.add(fixed(), l, r, start).unwrap();
-                            if !shared {
-                                let (l, r) = (end(true, &noise), end(true, &[]));
-                                net.add(fixed(), l, r, start).unwrap();
-                            }
-                        }
-                        all.push(s);
-                    }
-                    let (from, to) = (sec(15), sec(75));
-                    net.run_until(from).unwrap();
-                    let before: Vec<_> = all
-                        .iter()
-                        .map(|s| (s.borrow().got, s.borrow().waits.len()))
-                        .collect();
-                    if event == "longer" {
-                        net.set_rtt(rtt * 3 / 2);
-                    }
-                    while event == "varies" && net.now < to {
-                        let fast = (net.now.as_millis() / 500).is_multiple_of(2);
-                        net.up.rate = rate * if fast { 1.5 } else { 0.5 };
-                        net.run_until(net.now + 500 * MS).unwrap();
-                    }
-                    net.run_until(to).unwrap();
-                    let mut line = format!("{name:24} {:6}", format!("{v:?}"));
-                    for (s, (got, n)) in all.iter().zip(before) {
-                        let s = s.borrow();
-                        if s.large {
-                            let r = (s.got - got) as f64 / (to - from).as_secs_f64() / 1e6;
-                            line += &format!(" | large {r:.3} MB/s");
-                        }
-                        if s.small {
-                            let mut w = s.waits[n..].to_vec();
-                            w.sort();
-                            if w.is_empty() {
-                                line += " | no small read ended";
-                                continue;
-                            }
-                            let p = |q: f64| w[((w.len() - 1) as f64 * q) as usize].as_millis();
-                            line += &format!(
-                                " | small p50 {} p95 {} max {} ms, {} reads",
-                                p(0.5),
-                                p(0.95),
-                                p(1.0),
-                                w.len()
-                            );
-                        }
-                    }
-                    println!("{line}");
                 }
             }
         }

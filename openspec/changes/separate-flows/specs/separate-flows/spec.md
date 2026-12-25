@@ -20,14 +20,19 @@ once its bulk connection is up.
 - **THEN** the read's frames wait behind no result data in ssh's or TCP's buffers
 
 ### Requirement: Large reads are bulk
-The reply to a read of more than 64 KiB, read-ahead included, SHALL be sent as bulk data: in bulk
-frames, paced, after small reads and before pushed contents.
+The reply to a read, read-ahead included, SHALL be sent as bulk data (in bulk frames, paced, after
+small reads and before pushed contents) when it is over 64 KiB and the session's data replies
+outstanding with it would take more than 50 ms at the path's estimated rate.
 
 #### Scenario: A small read during a large one
 - **WHEN** one session reads a large file, another session to the same host reads small files, and
   nothing else uses the link
 - **THEN** 95% of the small reads' round trips stay within the empty path's RTT plus 25 ms and two
   bulk frames
+
+#### Scenario: Serial reads
+- **WHEN** a build reads files of 64 KiB to 1 MiB one after another and nothing else uses the link
+- **THEN** each read takes on average at most 10% longer than when every reply is sent whole
 
 #### Scenario: A large read alone
 - **WHEN** a build reads a large file and nothing else uses the link
