@@ -34,26 +34,23 @@ impl Control {
         {
             h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
         }
-        let socket = dir.join(format!("{h:016x}"));
+        Control::at(dir.join(format!("{h:016x}")))
+    }
+
+    fn at(socket: PathBuf) -> Control {
         Control {
             log: socket.with_extension("log"),
             socket,
         }
     }
-}
 
-impl Control {
     /// Connection slot `n` (separate-flows F1): slot 0 is the master's own socket, slot `n`
     /// `<socket>-n`.
     pub fn slot(&self, n: u32) -> Control {
         if n == 0 {
             return self.clone();
         }
-        let socket = PathBuf::from(format!("{}-{n}", self.socket.display()));
-        Control {
-            log: socket.with_extension("log"),
-            socket,
-        }
+        Control::at(PathBuf::from(format!("{}-{n}", self.socket.display())))
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -76,63 +73,48 @@ pub struct Slot {
 /// Locks `path` without waiting; `None` when another process holds it. The descriptor is
 /// close-on-exec, so a master ssh starts does not inherit the lock.
 fn try_lock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
-    use std::os::fd::AsRawFd;
     let f = std::fs::File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .open(path)?;
-    // SAFETY: flock on an open descriptor; the lock goes with the file's close.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(f));
-    }
-    let e = std::io::Error::last_os_error();
-    match e.raw_os_error() {
-        Some(libc::EWOULDBLOCK) => Ok(None),
-        _ => Err(e),
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
 }
 
-/// The slot to take among the free ones, as (number, master up): the first whose master is up,
-/// so builds run one after another keep the fast start, else the first.
-fn choose(free: &[(u32, bool)]) -> Option<u32> {
-    free.iter().find(|f| f.1).or(free.first()).map(|f| f.0)
-}
-
-/// Takes a slot of `base`'s master: an idle one whose master is up (`up`), else a new one.
-/// Slots are used from 0 up, so the search ends at the first slot never used.
-pub fn take_slot(base: &Control, up: impl Fn(&Control) -> bool) -> Result<Slot> {
-    if let Some(dir) = base.socket.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut free = Vec::new();
-    for n in 0..SLOTS {
-        let c = base.slot(n);
-        let used = c.lock_path().exists() || c.socket.exists();
-        if !used && !free.is_empty() {
+/// Takes a slot of `base`'s master: the first free one whose master is up (its socket exists),
+/// so builds run one after another keep the fast start, else the first free one; `None` when
+/// all are held. Slots are used from 0 up, so the search ends at the first slot never used.
+pub fn take_slot(base: &Control) -> Result<Option<Slot>> {
+    make_dir(base)?;
+    let mut first = None;
+    for number in 0..SLOTS {
+        let control = base.slot(number);
+        let up = control.socket.exists();
+        let used = up || control.lock_path().exists();
+        if !used && first.is_some() {
             break;
         }
-        if let Some(lock) = try_lock(&c.lock_path())? {
-            let warm = up(&c);
-            free.push((n, warm, c, lock));
-            if warm || !used {
-                break;
-            }
+        let Some(lock) = try_lock(&control.lock_path())? else {
+            continue;
+        };
+        let slot = Slot {
+            control,
+            number,
+            _lock: lock,
+        };
+        if up {
+            return Ok(Some(slot));
+        }
+        first.get_or_insert(slot);
+        if !used {
+            break;
         }
     }
-    let states: Vec<(u32, bool)> = free.iter().map(|f| (f.0, f.1)).collect();
-    let n = choose(&states).ok_or_else(|| {
-        Error::Launch(format!(
-            "{}: all {SLOTS} connection slots are held",
-            base.socket.display()
-        ))
-    })?;
-    let (number, _, control, lock) = free.into_iter().find(|f| f.0 == n).expect("a chosen slot");
-    Ok(Slot {
-        control,
-        number,
-        _lock: lock,
-    })
+    Ok(first)
 }
 
 /// Where acola keeps its master sockets: `~/.config/acola/ssh`.
@@ -286,14 +268,7 @@ pub fn master_pid(ssh: &[String], control: &Control, host: &str) -> Option<u32> 
 /// Prepares the master's directory and log: with no master running a new one logs from an
 /// empty file; a long log is cut to its last cipher line.
 pub fn prepare(control: &Control, running: bool) -> Result<()> {
-    if let Some(dir) = control.socket.parent() {
-        std::fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-    }
+    make_dir(control)?;
     let size = std::fs::metadata(&control.log).map_or(0, |m| m.len());
     if !running {
         std::fs::write(&control.log, "")?;
@@ -303,6 +278,19 @@ pub fn prepare(control: &Control, running: bool) -> Result<()> {
             .map(|c| format!("debug1: kex: server->client cipher: {c} (kept by acola)\n"))
             .unwrap_or_default();
         std::fs::write(&control.log, keep)?;
+    }
+    Ok(())
+}
+
+/// The masters' directory, the user's alone.
+fn make_dir(control: &Control) -> Result<()> {
+    if let Some(dir) = control.socket.parent() {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
     Ok(())
 }
@@ -379,8 +367,9 @@ pub fn spawn(argv: &[String], terminal: Terminal) -> Result<Session> {
 #[derive(Debug, Clone)]
 pub struct Launcher {
     route: Route,
-    /// The connection slot whose master it uses, held while any clone lives (separate-flows F1),
-    /// and the master's slot 0, which other slots are named after.
+    /// The connection slot whose master it uses, held while any clone lives (separate-flows F1);
+    /// none: slot 0's master, shared, as a command other than a build uses it. And slot 0,
+    /// which other slots are named after.
     slot: Option<std::sync::Arc<Slot>>,
     base: Option<Control>,
     pub host: String,
@@ -398,13 +387,11 @@ impl Launcher {
         if host.is_empty() || host.starts_with('-') {
             return Err(Error::Launch(format!("{host:?} is not a host name")));
         }
-        let (mut slot, mut base) = (None, None);
+        let mut base = None;
         let (route, send_env) = match via {
             Via::Ssh(words) => {
                 let master = Control::new(&control_dir(home), &words, host);
-                let held = take_slot(&master, |c| c.socket.exists())?;
-                let control = held.control.clone();
-                slot = Some(std::sync::Arc::new(held));
+                let control = master.clone();
                 base = Some(master);
                 let version = version(&words)?;
                 let local = cipher::Local::this(&version);
@@ -423,46 +410,39 @@ impl Launcher {
         };
         Ok(Launcher {
             route,
-            slot,
+            slot: None,
             base,
             host: host.to_string(),
             send_env,
         })
     }
 
-    /// The same way to the host over another connection of its own: over ssh another slot's
-    /// master (separate-flows F2); a connect command runs again anyway.
-    pub fn another(&self) -> Result<Launcher> {
+    /// The same way to the host over a connection no other session uses: over ssh a slot's
+    /// master (separate-flows F1, F2), `None` when all are held; a connect command runs again
+    /// anyway.
+    pub fn another(&self) -> Result<Option<Launcher>> {
         let mut l = self.clone();
         if let (Some(base), Route::Ssh { control, .. }) = (&self.base, &mut l.route) {
-            let held = take_slot(base, |c| c.socket.exists())?;
+            let Some(held) = take_slot(base)? else {
+                return Ok(None);
+            };
             *control = held.control.clone();
             l.slot = Some(std::sync::Arc::new(held));
         }
-        Ok(l)
+        Ok(Some(l))
     }
 
     /// Brings the master up, so the session's next ssh command on it starts at once; nothing
     /// for a connect command.
     pub fn warm(&self) -> Result<()> {
-        let Route::Ssh { control, .. } = &self.route else {
-            return Ok(());
-        };
-        if self.master_pid().is_some() {
+        if matches!(self.route, Route::Connect { .. }) {
             return Ok(());
         }
-        prepare(control, false)?;
-        let argv = plan(&self.route, &self.host, "true");
-        let status = command(&argv)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(launch_error(&argv))?;
-        match status.success() {
-            true => Ok(()),
-            false => Err(Error::Launch(format!("{}: {status}", argv[0]))),
-        }
+        let mut s = self.spawn("true", Terminal::Shared)?;
+        drop(s.stdin);
+        std::io::copy(&mut s.stdout, &mut std::io::sink())?;
+        s.child.wait()?;
+        Ok(())
     }
 
     /// The connection slot this launcher holds, for `--stats`; none for a connect command.
@@ -804,22 +784,14 @@ mod tests {
         assert!(!none.join(" ").contains("Ciphers"));
     }
 
-    #[test]
-    fn a_slot_whose_master_is_up_goes_first() {
-        assert_eq!(choose(&[(0, false), (2, true), (3, true)]), Some(2));
-        assert_eq!(choose(&[(1, false), (3, false)]), Some(1));
-        assert_eq!(choose(&[]), None);
-    }
-
     /// separate-flows 2.2: concurrent sessions take slots of their own; a slot let go, or left
     /// by a process that is gone, is taken again, the one whose master is up first.
     #[test]
     fn slots_are_held_alone_and_reused() {
         let dir = tempfile::tempdir().unwrap();
         let base = Control::new(&dir.path().join("ssh"), &words(&["ssh"]), "h");
-        let up = |c: &Control| c.socket.exists();
-        let a = take_slot(&base, up).unwrap();
-        let b = take_slot(&base, up).unwrap();
+        let a = take_slot(&base).unwrap().unwrap();
+        let b = take_slot(&base).unwrap().unwrap();
         assert_eq!((a.number, b.number), (0, 1));
         assert_eq!(a.control, base);
         assert_eq!(
@@ -829,18 +801,18 @@ mod tests {
         assert_ne!(a.control.log, b.control.log);
         // Let go: slot 0 is free again, and taken before a new one.
         drop(a);
-        let c = take_slot(&base, up).unwrap();
+        let c = take_slot(&base).unwrap().unwrap();
         assert_eq!(c.number, 0);
         // Slot 2 was used before (its lock file is left) and its master is still up: it goes
         // before slot 3, never used.
         drop(b);
         std::fs::write(base.slot(2).lock_path(), "").unwrap();
         std::fs::write(&base.slot(2).socket, "").unwrap();
-        let d = take_slot(&base, up).unwrap();
+        let d = take_slot(&base).unwrap().unwrap();
         assert_eq!(d.number, 2);
-        let e = take_slot(&base, up).unwrap();
+        let e = take_slot(&base).unwrap().unwrap();
         assert_eq!(e.number, 1, "a free slot before a never-used one");
-        let f = take_slot(&base, up).unwrap();
+        let f = take_slot(&base).unwrap().unwrap();
         assert_eq!(f.number, 3);
         drop((c, d, e, f));
     }
@@ -851,28 +823,32 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         // `sh` stands in for ssh: `-V` and `-G` need no real one.
         let via = || Via::Ssh(words(&["sh", "-c", "echo ciphers aes128-ctr", "ssh"]));
-        let a = Launcher::new(via(), "h", home.path(), false).unwrap();
-        let b = Launcher::new(via(), "h", home.path(), false).unwrap();
+        let shared = Launcher::new(via(), "h", home.path(), false).unwrap();
+        let own = || shared.another().unwrap().unwrap();
         let path = |l: &Launcher| {
             plan(&l.route, "h", "true")
                 .into_iter()
                 .find(|w| w.starts_with("ControlPath="))
                 .unwrap()
         };
+        // A command other than a build shares slot 0's master; sessions hold their own.
+        assert_eq!(shared.slot(), None);
+        let (a, b) = (own(), own());
         assert_ne!(path(&a), path(&b));
+        assert_eq!(path(&a), path(&shared));
         assert_eq!((a.slot(), b.slot()), (Some(0), Some(1)));
         // A clone, e.g. for the session's lanes, keeps the slot.
         let a2 = a.clone();
         drop(a);
-        let c = Launcher::new(via(), "h", home.path(), false).unwrap();
-        assert_eq!(c.slot(), Some(2));
+        assert_eq!(own().slot(), Some(2));
         drop(a2);
-        let d = Launcher::new(via(), "h", home.path(), false).unwrap();
+        let d = own();
         assert_eq!(d.slot(), Some(0));
         // A session's bulk connection: a slot of its own.
-        let bulk = d.another().unwrap();
-        assert_eq!(bulk.slot(), Some(3), "b and c hold 1 and 2");
+        let bulk = d.another().unwrap().unwrap();
+        assert_eq!(bulk.slot(), Some(2));
         assert_ne!(path(&bulk), path(&d));
+        drop(b);
     }
 
     #[test]

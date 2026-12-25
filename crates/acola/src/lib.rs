@@ -483,7 +483,10 @@ fn run_build(
     let data_dir = Registry::default_dir()?;
     let entry = Registry::at(&data_dir).identify(&root, now)?;
     let tree = Arc::new(Tree::open(&root)?);
-    let launcher = reach.launcher(home, host)?;
+    // A connection of the session's own (separate-flows F1); with every slot held, slot 0's
+    // master, shared.
+    let shared = reach.launcher(home, host)?;
+    let launcher = shared.another()?.unwrap_or(shared);
     // The agent reports an invalid `.acola`; here it only means the defaults.
     let tree_config = acola_tools::Config::load(&root);
     let tree_config_ok = tree_config.is_ok();
@@ -576,7 +579,7 @@ fn run_build(
         host_overlay: host_config.overlay == Some(true),
         // The bulk lanes' own connection (separate-flows F2), brought up beside lane 0's; with
         // no slot free, lane 0 carries everything.
-        dial: launcher.another().ok().map(|bulk| -> lanes::MakeDial {
+        dial: launcher.another()?.map(|bulk| -> lanes::MakeDial {
             let b = bulk.clone();
             let warm = std::thread::spawn(move || b.warm());
             let agent = reach.agent().to_string();

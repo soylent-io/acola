@@ -34,7 +34,8 @@
   lock goes with the process, so a lock file left behind by one that is gone is free. A session
   takes the first free slot whose socket exists (its master is up), else the first free one;
   slots are used from 0 up, so the search ends at the first slot never used, at most 64.
-  Commands other than a build (`--install`, `bench`) hold a slot for their run too.
+  Commands other than a build (`--install`, `--forget`, `bench`) take no slot: they use slot 0's
+  master, shared, as before. With every slot held, a build does the same.
 - Rejected: one master for all sessions with priority between them. ssh has no priority between
   channels, and one TCP flow keeps one queue.
 
