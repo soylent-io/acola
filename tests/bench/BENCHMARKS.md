@@ -334,3 +334,31 @@ run. Bytes are counted before compression.
 | release | copy-back | 15.4 s | 3.7 s (3.7–5.7) |
 | release | wall | 650.4 s (650.3–651.7) | 638.9 s (637.1–640.5) |
 | release | result bytes received | 320.7 MB | 14.0 MB (10.7–43.8) |
+
+## Building a commit with `--git`
+
+The build host fetches the commit itself (change git-source), against the same commits from a full
+clone on the client, 26.12.7, 2026-12-25: Nushell from its public repository, `cargo build --release
+--locked`, `target/` kept on the host, crates downloaded beforehand. Client VM → builder VM over a link
+shaped to 100 ms and 48 Mbit/s each way; the host's own link to the repository's server is not shaped.
+Medians (ranges) of 3 rounds in alternating order, each from no state of the tree or the repository on
+the host. Bytes are over the client's link: `--stats` counts them before compression, the interface
+counters after it and with ssh.
+
+| Build | Figure | Local clone | `--git` |
+|---|---|---|---|
+| first (0.117.0's parent commit) | wall | 294.4 s (289.9–329.9) | 131.5 s (131.1–131.6) |
+| | `--stats` sent / received | 29.6 MB / 108 kB | 10 kB / 22 kB |
+| | interface sent / received | 32.0 MB / 1.9 MB | 190 kB / 227 kB |
+| | host's fetch | – | 5.9 MB in 1.1 s |
+| no-op (same commit) | wall | 356.2 s (327.5–358.3) | 54.5 s (54.4–54.5) |
+| | `--stats` sent / received | 29.6 MB / 86 kB | 3 kB / 0.5 kB |
+| | interface sent / received | 31.9 MB / 1.7 MB | 62 kB / 63 kB |
+| | host's fetch | – | none |
+| step (0.117.0, 2 files) | wall | 299.3 s (296.2–300.2) | 86.3 s (86.2–86.4) |
+| | `--stats` sent / received | 28.3 MB / 88 kB | 5 kB / 3 kB |
+| | interface sent / received | 30.5 MB / 1.8 MB | 89 kB / 93 kB |
+| | host's fetch | – | 84 kB in 0.2 s |
+
+Both sides compiled the same number of crates: 592, 2 and 35. The no-op compiles `nu-cmd-lang` and
+`nu` again on both sides.

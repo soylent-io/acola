@@ -213,5 +213,11 @@
   against a local server with 100 files (`git::tests`).
 - 2.4's session test is the client's, against a fake agent; the agent's side of the results is
   checked by the smoke suite.
-- Not run: 3.1 (needs the user's confirmation and a credential), 4.1, 4.2; `git lfs pull` with
+- 3.1, public repository part, 26.12.7 (v26.12.7's code), client VM to builder VM at 100 ms and
+  48 Mbit/s, medians of 3 (table in `tests/bench/BENCHMARKS.md`): first build 294.4 → 131.5 s, no-op
+  356.2 → 54.5 s, one-commit step 299.3 → 86.3 s, local clone → `--git`; `--git` sent and received
+  under 35 kB per build by `--stats`, the clone 28–30 MB. `--git` was faster in every round: the bound
+  is met. All 18 builds exited 0, every `--git` first build fetched, and each step's `nu` reported the
+  right commit. FUSE io_uring was enabled on the builder.
+- Not run: 3.1's private repository (needs a credential from the user), 4.1, 4.2; `git lfs pull` with
   git-lfs installed (none on the build host).
