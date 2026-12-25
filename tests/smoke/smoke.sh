@@ -338,9 +338,6 @@ git_checks() {
 	check "git: a rebuild builds nothing" grep -q "Nothing to be done\|is up to date" "$tmp/git2.log"
 	gitrun $git_b "$g" "$build" >"$tmp/git3.log" 2>&1
 	check "git: the next commit rewrites its one changed file" grep -q "git: $git_b, fetched .*, 1 files rewritten" "$tmp/git3.log"
-	a=$(sed -n 's/.*fetched \([0-9]*\) bytes.*/\1/p' "$tmp/git1.log")
-	b=$(sed -n 's/.*fetched \([0-9]*\) bytes.*/\1/p' "$tmp/git3.log")
-	check "git: the next commit fetches less (${b:-?} of ${a:-?} bytes)" test "${b:-1}" -lt "${a:-0}"
 	check "git: the next commit is rebuilt and comes back" grep -q "^$(sum "$g/kilo")  kilo" "$tmp/git3.log"
 	short=$(echo $git_a | cut -c1-10)
 	gitrun "$short" "$tmp/git-short" true >"$tmp/git4.log" 2>&1

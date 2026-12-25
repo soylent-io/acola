@@ -208,3 +208,69 @@ fn the_accounts_netrc_is_not_used() {
     assert!(err.contains("needs a credential"), "{err}");
     assert_eq!(none.asked.get(), 1);
 }
+
+/// A submodule on another server gets no credential (G8): that server takes the same login, and
+/// still serves nothing, so the build stops naming the failure.
+#[test]
+fn a_submodule_on_another_server_gets_no_credential() {
+    let Some((e, _)) = private() else { return };
+    let other_dir = e.dir.path().join("other");
+    fs::create_dir_all(&other_dir).unwrap();
+    let Some(other) = Server::start(&other_dir, Some(("u", MARKER))).unwrap() else {
+        return;
+    };
+    other.bare("lib");
+    let d = e.dir.path();
+    sh_git(
+        &d.join("src-lib"),
+        &[
+            "push",
+            "-q",
+            other.root.join("lib.git").to_str().unwrap(),
+            "HEAD:main",
+        ],
+    );
+    let main = d.join("src-main");
+    sh_git(
+        &main,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.lib.url",
+            &other.url("lib"),
+        ],
+    );
+    sh_git(&main, &["commit", "-q", "-am", "elsewhere"]);
+    sh_git(
+        &main,
+        &[
+            "push",
+            "-q",
+            e.server.root.join("main.git").to_str().unwrap(),
+            "HEAD:main",
+        ],
+    );
+    let mut git = e.git.clone();
+    // Both servers' certificates: the second's CA file goes last, so give git a bundle.
+    let bundle = d.join("bundle.pem");
+    let mut pems = Vec::new();
+    for (_, ca) in e.server.git_env().into_iter().chain(other.git_env()) {
+        pems.extend(fs::read(ca).unwrap());
+    }
+    fs::write(&bundle, pems).unwrap();
+    git.extra_env = vec![("GIT_SSL_CAINFO".into(), bundle.into())];
+    let home = d.join("home");
+    let work = home.join(".acola/work/o");
+    fs::create_dir_all(&work).unwrap();
+    let mut c = client(Some(("u", MARKER)));
+    let err = prepare(&git, &home, &work, &e.server.url("main"), "main", &mut c).unwrap_err();
+    assert_eq!(*c.servers.borrow(), [e.server.server()]);
+    assert!(!other.requests().is_empty(), "{err}");
+    assert!(
+        other.requests().iter().all(|r| r.status == 401),
+        "{:?}",
+        other.requests()
+    );
+    assert!(!err.contains(MARKER), "{err}");
+}

@@ -167,12 +167,22 @@
   `protocol.https.allow=always`, `LC_ALL=C`. `.gitmodules` URLs are checked before the checkout,
   relative ones resolved against the repository's URL; nested submodules rest on the protocol
   setting. The checkout's `remote.origin.url` is the repository's URL.
-- [v] 2026-12-25: a host account whose `.gitconfig` and XDG config redirect the URL and set a
-  hooks path changed nothing; a submodule over ssh was refused naming it; LFS without `git-lfs`
+- git runs with `HOME=/dev/null`, so no file of the account's home is read, `.netrc` included
+  (git's curl reads it for any server).
+- A lost link or a signal kills git's process group during the fetch and checkout, which hold the
+  tree's lock; the `*.lock` files a killed git leaves are removed under the cache's and the
+  tree's lock before the next run. A checkout whose `remote.origin.url` is another repository's
+  (a results directory emptied and taken again) starts over, and its `checkout.sent` goes.
+- [v] 2026-12-25: a host account whose `.gitconfig`, XDG config and `.netrc` redirect the URL,
+  set a hooks path and hold a login changed nothing; a submodule on another server that takes
+  the same login got no credential (`crates/acola/tests/git.rs`); a submodule over ssh was refused naming it; LFS without `git-lfs`
   was refused (`git::tests`). [?] With `git-lfs` installed: `git lfs pull` after the checkout,
   not tested (no `git-lfs` on the build host; tasks 2.7).
 
 ### G9. `--stats`
+
+- The bytes fetched are those of the packs a fetch added (`fetch.unpackLimit=1`): a thin pack is
+  stored completed with its bases, so the number can exceed what crossed the link.
 
 - `git: <hash>, cached | fetched N bytes in T s, checkout T s, N files rewritten`; results as now.
 
@@ -190,3 +200,18 @@
 
 - Unit tests: revision and URL parsing, directory rules, the results list, credential flow and
   redaction, over a fake `git` runner. Tests with real `git` use a local HTTPS server, no network.
+
+## Results (2026-12-25)
+
+- Tasks 1.1 and 2.1–2.10 done on the development host, a Linux build host (git 2.53, no
+  git-lfs): gate green (fmt, clippy, workspace tests); the smoke suite 0 failed, 0 skipped, with
+  the git checks against a small public repository's commit and its child (build, a rebuild
+  that fetches and builds nothing, the next commit with one file rewritten and its result back,
+  an abbreviated hash refused, a branch named, `--forget` removing checkout and cache).
+- The smoke suite's commits change their repository's one large source file, so a later
+  commit's fetch is not smaller there; that a later commit fetches only what it adds is checked
+  against a local server with 100 files (`git::tests`).
+- 2.4's session test is the client's, against a fake agent; the agent's side of the results is
+  checked by the smoke suite.
+- Not run: 3.1 (needs the user's confirmation and a credential), 4.1, 4.2; `git lfs pull` with
+  git-lfs installed (none on the build host).
