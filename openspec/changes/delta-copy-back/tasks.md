@@ -17,7 +17,7 @@ suite on a Linux build host.
 
 ## 3. Gate
 
-- [ ] 3.1 Over a WAN link: copy-back time and bytes of an incremental build of the corpus's Rust workspace after a one-line change, with and without the delta, from `--stats`; waits for the user's confirmation; record in design.md
+- [x] 3.1 Over a WAN link: copy-back time and bytes of an incremental build of the corpus's Rust workspace after a one-line change, with and without the delta, from `--stats`; waits for the user's confirmation; record in design.md
 
 ## 4. Later environments
 

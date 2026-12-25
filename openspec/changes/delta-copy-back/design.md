@@ -158,3 +158,13 @@ to 16 bytes), on 256 MiB of random data, one core:
 From the older Intel Mac client to the development host over the WAN link: 0 failed, 0
 skipped. The new check rewrote the first byte of a 2 MiB file on the host; it came back as a
 delta of 1448 literal bytes and matched the build's file.
+
+### Task 3.1: an incremental build over a WAN link (2026-12-25)
+
+The corpus's Rust workspace after a one-line change, client VM to builder VM over a link shaped to
+100 ms and 48 Mbit/s each way, overlay mode, medians of 3 rounds: copy-back takes 13.2 s instead of
+26.12.6's 74.1 s (dev) and 3.7 s instead of 15.4 s (release), wall 656.0 instead of 718.0 s and
+638.9 instead of 650.4 s. 22 and 18 files came as deltas, none was fetched again, and every output
+matched the host's hash. The client sent 3.35 MB and 1.24 MB of signatures and other pushed data.
+The builds themselves take 631–642 s on both, most of it serial waits for file data. The table is
+in `tests/bench/BENCHMARKS.md`.

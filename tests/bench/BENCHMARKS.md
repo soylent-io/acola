@@ -284,3 +284,53 @@ match either way). Earlier FUSE measurements: [fuse-requests.md](fuse-requests.m
 | Linux `allmodconfig` | fuse-no-open, io_uring | 1365.0, 1367.3 s | 0.30–0.32M | 2% |
 | curl | base | 24.6, 24.9, 25.0 s | 100k | 0% |
 | curl | fuse-no-open | 24.6, 24.6, 24.8 s | 4.6k | 0% |
+
+## Large and small reads on one link
+
+Paced large reads and connections of each session's own (change separate-flows) against 26.12.6,
+2026-12-25. The bulk is a command that reads one large file from the client's tree, or writes one
+result; the small reads are 4 KiB files read one after another by other sessions of the same
+client. "Beside" columns count the reads issued while the bulk ran. 1 and 2 lanes: the data
+connections of a session, 2 by default. Medians (range where it is wide).
+
+Client VM → builder VM over a link shaped to 100 ms and 48 Mbit/s each way, no random loss; 150 MB of
+bulk, 3 rounds; commits e716857 (1 lane) and a30542e (2 lanes):
+
+| Load | Figure | 26.12.6 | 1 lane | 2 lanes |
+|---|---|---|---|---|
+| small reads alone | p95 wait | 101 ms | 101 ms | 101 ms |
+| a large read alone | rate | 5.60 MB/s | 5.53 MB/s | 5.21 MB/s |
+| a large read, one session of small reads | p95 wait beside it | 356–367 ms | 109 ms | 124 ms (121–184) |
+| the same | the large read's rate | 5.61 MB/s | 5.36 MB/s | 5.34 MB/s |
+| a large read, two sessions of small reads | p95 wait beside it | 356 ms | 110 ms | 121 ms (117–166) |
+| a 150 MB result, two sessions of small reads | p95 wait beside it | 111 ms | 110 ms | 115 ms |
+| the same | copy-back | 27.8 s | 27.6 s | 28.5 s |
+
+Mac on Wi-Fi → a general Linux build host through a port-forward, 127 ms round trip; 40 MB of bulk, 8
+rounds in rotating order; commit a30542e with `--lanes 1` and 2, and 26.12.6's client, all against
+a30542e's agent:
+
+| Load | Figure | 26.12.6 | 1 lane | 2 lanes |
+|---|---|---|---|---|
+| a large read alone | rate | 4.7 MB/s (3.4–11.4) | 5.7 MB/s (4.4–7.7) | 6.6 MB/s (2.6–8.5) |
+| a large read, one session of small reads | the large read's rate | 3.8 MB/s (2.9–8.3) | 6.6 MB/s (5.1–7.9) | 7.3 MB/s (6.1–9.1) |
+| the same | p50 wait beside it | 311 ms | 128 ms | 128 ms |
+| the same | p95 wait beside it | 383 ms (279–542) | 135 ms (130–143) | 147 ms (134–268) |
+
+## Delta copy-back
+
+Results that replace a file the client has come back as deltas (change delta-copy-back), against
+26.12.6, 2026-12-25: Nushell (the corpus's pin) with its `target/` in the client's tree and
+`incremental/` kept on the host, rebuilt after one changed line in `crates/nu-engine/src/env.rs`.
+Overlay mode, client VM → builder VM over a link shaped to 100 ms and 48 Mbit/s each way; medians
+(ranges) of 3 rounds in rotating order, commit c5f0b60. The client's files matched the host's in every
+run. Bytes are counted before compression.
+
+| Build | Figure | 26.12.6 | delta-copy-back |
+|---|---|---|---|
+| dev | copy-back | 74.1 s (74.0–74.1) | 13.2 s (12.9–14.8) |
+| dev | wall | 718.0 s (717.1–718.6) | 656.0 s (655.6–659.2) |
+| dev | result bytes received | 2335.5 MB | 9.3 MB (9.3–20.7) |
+| release | copy-back | 15.4 s | 3.7 s (3.7–5.7) |
+| release | wall | 650.4 s (650.3–651.7) | 638.9 s (637.1–640.5) |
+| release | result bytes received | 320.7 MB | 14.0 MB (10.7–43.8) |
