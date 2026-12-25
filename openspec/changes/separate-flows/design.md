@@ -172,8 +172,14 @@
   and a port-forward, medians of 5: `acola HOST -- true` takes 3.06 s with a cold slot and 0.73 s
   with a warm one; a plain `ssh HOST true` on a new connection 1.72 s, two opened in parallel
   1.77 s. Opening the bulk connection beside lane 0 adds no start time; a cold slot costs about
-  2.3 s over a warm one on this link. [?] The same between the client VM and the builder VM
-  (task 1.3 stays open for it).
+  2.3 s over a warm one on this link.
+- [v] Task 1.3, 2026-12-25, the client VM to the builder VM over the WAN link (netem 100 ms,
+  48 Mbit/s), medians of 5 rounds, all runs passing: `acola HOST -- true` takes 2.175 s with a
+  cold slot and 0.460 s with a warm one on 26.12.6; 2.206 s and 0.490 s on this change at
+  c093c2e, which brings the bulk connection up beside lane 0. A plain `ssh HOST true` on a new
+  connection takes 1.904 s, two opened in parallel 1.928 s. So the second connection costs about
+  30 ms at the start; `true` ends before the bulk connection is up, so this is the cost of
+  starting it, not the time until it is usable.
 
 ## Measurement
 
