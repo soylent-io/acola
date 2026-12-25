@@ -5,7 +5,7 @@ suite on a Linux build host.
 
 ## 1. Measurements
 
-- [ ] 1.1 The bytes a delta would send (design.md D1, D2): pairs of consecutive outputs of incremental builds, each after a one-line source change, measured with `rsync --no-whole-file --stats` between two local copies: a Swift package's debug test binary cross-built for macOS, a Rust workspace's test binaries and rlibs, and a C project's objects and linked binary; also how many outputs of 1 MiB or more are written under a temporary name; record in design.md; the user decides whether groups 2 and 3 are built
+- [x] 1.1 The bytes a delta would send (design.md D1, D2): pairs of consecutive outputs of incremental builds, each after a one-line source change, measured with `rsync --no-whole-file --stats` between two local copies: a Swift package's debug test binary cross-built for macOS, a Rust workspace's test binaries and rlibs, and a C project's objects and linked binary; also how many outputs of 1 MiB or more are written under a temporary name; record in design.md; the user decides whether groups 2 and 3 are built
 - [ ] 1.2 Rolling checksum and signature speed (D2, D4) on a many-core Linux build host, a 2-CPU build host and an older Intel Mac client; record in design.md and set the link-rate threshold
 
 ## 2. Implementation
