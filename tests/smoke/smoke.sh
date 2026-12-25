@@ -310,6 +310,48 @@ overlay_checks() {
 	check "overlay: a plain build removes a directory the mode emptied" test "$?" -eq 0
 }
 
+# Builds of a commit without a local clone (change git-source), from a small public
+# repository: two commits in a row, each changing its one source file.
+git_repo=antirez/kilo
+git_a=0099562d0e79aea0c6deedfa1ee0ef4a3a8883b7
+git_b=7709a04ae8520c5b04d261616098cebf742f5a23
+git_checks() {
+	if $proto; then
+		skip "git source" "prototype: no --git"
+		return
+	fi
+	g=$tmp/git-out
+	# gitrun REV OUT CMD: a build of the commit into OUT, with --stats.
+	# shellcheck disable=SC2086
+	gitrun() { (cd "$tmp" && timeout $tkill 300 "$rb" --stats --git "$git_repo@$1" --out "$2" "$host" sh -c "$3"); }
+	sum() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
+	build="$mk && sha256sum kilo"
+	gitrun $git_a "$g" "$build" >"$tmp/git1.log" 2>&1
+	rc=$?
+	check "git: a commit builds without a clone (exit $rc)" test "$rc" -eq 0
+	check "git: its result comes back" exe "$g/kilo"
+	check "git: the first build fetches" grep -q "git: $git_a, fetched" "$tmp/git1.log"
+	check "git: the result is the host's" grep -q "^$(sum "$g/kilo")  kilo" "$tmp/git1.log"
+	check "git: no source file comes back" test ! -e "$g/kilo.c" -a ! -e "$g/Makefile"
+	gitrun $git_a "$g" "$build" >"$tmp/git2.log" 2>&1
+	check "git: a rebuild fetches nothing" grep -q "git: $git_a, cached" "$tmp/git2.log"
+	check "git: a rebuild builds nothing" grep -q "is up to date" "$tmp/git2.log"
+	gitrun $git_b "$g" "$build" >"$tmp/git3.log" 2>&1
+	check "git: the next commit rewrites its one changed file" grep -q "git: $git_b, fetched .*, 1 files rewritten" "$tmp/git3.log"
+	a=$(sed -n 's/.*fetched \([0-9]*\) bytes.*/\1/p' "$tmp/git1.log")
+	b=$(sed -n 's/.*fetched \([0-9]*\) bytes.*/\1/p' "$tmp/git3.log")
+	check "git: the next commit fetches less (${b:-?} of ${a:-?} bytes)" test "${b:-1}" -lt "${a:-0}"
+	check "git: the next commit is rebuilt and comes back" grep -q "^$(sum "$g/kilo")  kilo" "$tmp/git3.log"
+	short=$(echo $git_a | cut -c1-10)
+	gitrun "$short" "$tmp/git-short" true >"$tmp/git4.log" 2>&1
+	check "git: an abbreviated hash is refused" grep -q "give the full commit hash" "$tmp/git4.log"
+	gitrun master "$tmp/git-branch" true >"$tmp/git5.log" 2>&1
+	check "git: a branch's commit is named" grep -q "acola: master is [0-9a-f]\{40\}" "$tmp/git5.log"
+	for d in git-short git-branch git-out; do (cd "$tmp/$d" && "$rb" --forget "$host") >/dev/null 2>&1; done
+	left=$(remote "grep -lx 'https://github.com/$git_repo' ~/.acola/git/*/acola-url 2>/dev/null | wc -l" | tr -d ' ')
+	check "git: --forget removes the checkout and the cache" test "$left" = 0
+}
+
 go_checks() {
 	run hello-go "$host" sh -c 'command -v go >/dev/null || exit 99; go build -o bin/hello .' 2>/dev/null
 	if [ $? -eq 99 ]; then skip "Go build" "no go on $host"; else
@@ -333,7 +375,7 @@ lang_checks() { # lang_checks NAME TOOL
 set -m
 ( workspace_checks; : >"$tmp/group0.end" ) | tee "$tmp/group0.out" &
 n=0
-for g in hello_c_checks output_checks overlay_checks go_checks "lang_checks rust cargo" "lang_checks java mvn"; do
+for g in hello_c_checks output_checks overlay_checks git_checks go_checks "lang_checks rust cargo" "lang_checks java mvn"; do
 	n=$((n + 1))
 	( $g; : >"$tmp/group$n.end" ) >"$tmp/group$n.out" 2>&1 &
 done

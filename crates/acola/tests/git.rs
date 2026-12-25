@@ -147,10 +147,12 @@ fn holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
             let p = e.path();
             match e.file_type() {
                 Ok(t) if t.is_dir() => stack.push(p),
-                Ok(t) if t.is_file() => {
-                    if fs::read(&p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle)) {
-                        hits.push(p);
-                    }
+                Ok(t)
+                    if t.is_file()
+                        && fs::read(&p)
+                            .is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle)) =>
+                {
+                    hits.push(p)
                 }
                 _ => {}
             }

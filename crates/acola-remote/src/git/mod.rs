@@ -32,6 +32,8 @@ pub const SENT: &str = "checkout.sent";
 const USES: &str = "git-commit";
 /// Each cached commit's last use, by hash, below its cache.
 const USED_DIR: &str = "acola-used";
+/// The repository's URL, below its cache.
+const URL_FILE: &str = "acola-url";
 
 /// `~/.acola/git`.
 pub fn cache_root(home: &Path) -> PathBuf {
@@ -355,12 +357,15 @@ impl Cache {
         self.dir.with_extension("lock")
     }
 
-    fn ensure(&self, git: &Git) -> Result<(), String> {
+    fn ensure(&self, git: &Git, url: &str) -> Result<(), String> {
         if self.dir.join("HEAD").is_file() {
             return Ok(());
         }
-        private_dir(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
-        git.out(&self.dir, &["init", "-q", "--bare"]).map(drop)
+        let err = |e: io::Error| format!("{}: {e}", self.dir.display());
+        private_dir(&self.dir).map_err(err)?;
+        git.out(&self.dir, &["init", "-q", "--bare"])?;
+        // Which repository it holds, for people.
+        fs::write(self.dir.join(URL_FILE), format!("{url}\n")).map_err(err)
     }
 
     /// Whether the cache holds `hash` as a commit.
@@ -380,7 +385,7 @@ impl Cache {
         creds: &mut Creds,
     ) -> Result<Fetched, String> {
         let _lock = lock(&self.lock_path(), true, true).map_err(|e| format!("cache lock: {e}"))?;
-        self.ensure(git)?;
+        self.ensure(git, url)?;
         let start = Instant::now();
         let server = server_of(url)?.to_string();
         let objects = self.dir.join("objects");
