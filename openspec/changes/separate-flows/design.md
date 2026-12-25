@@ -51,7 +51,8 @@
 - Task 1.5 adds two corrections, without which a reply paced after idle is slower than sent whole:
   - Trains: the frames sent from idle form a train; its rate is the bytes acknowledged over the
     time between its first and its later ACKs, for at most one round trip, once 64 KiB are
-    acknowledged. It is a delivery-rate sample, kept whether or not the sender was app-limited;
+    acknowledged over at least 20 ms (four ACK delays: ACKs bunched on the way back cannot make a
+    train look fast, and a LAN, whose round trip is shorter, has none). It is a delivery-rate sample, kept whether or not the sender was app-limited;
     F5's budget uses the larger estimate of the session's lanes. A whole reply's train measures
     the bottleneck; a paced one its pacing rate, which start-up's gain of 2 doubles per reply.
   - Frame time: a round trip longer than the minimum by up to one bulk frame's real time (8 KiB is
@@ -93,7 +94,9 @@
   the bulk lane may arrive before or after INVAL and other replies on lane 0; DATA carries its
   version. [v] An older reply arriving late does not take a file back to its old version: the agent
   takes a reply's version only when it is newer (versions are ctimes), and its store keeps a
-  chunk's newer version over an older reply or push, whose readers ask again (task 2.1, 2026-12-25, `acola-remote` test
+  chunk's newer version over an older reply or push, whose readers ask again. A lower version
+  that answers a request sent after the higher one was learned is taken: the local clock went
+  back (task 2.1, 2026-12-25, `acola-remote` test
   `an_older_reply_after_a_newer_one_keeps_the_newer_version`). The agent has no handler for INVAL
   yet: it learns a newer version only from replies and listings, so the test has a newer reply
   come first.

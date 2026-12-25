@@ -2010,12 +2010,18 @@ fn chunks_in_parts_of_two_interleaved_replies() {
     assert_eq!(now(&ra).unwrap(), ca);
     assert_eq!(now(&rb).unwrap(), cb);
 
+    // A part before the chunk's start: the chunk is dropped and its reader asks again.
     let rx = read("c", 100);
     let r = reads(&t).remove(0);
     let p = parts(&r, 22, 1_000, &cc, 16 << 10);
     send_part(&t, r.req, &p[1]);
     for q in &p {
         send_part(&t, r.req, q);
+    }
+    pending(&rx);
+    let again = reads(&t).remove(0);
+    for q in parts(&again, 22, 1_000, &cc, 16 << 10) {
+        send_part(&t, again.req, &q);
     }
     assert_eq!(now(&rx).unwrap(), &cc[..100]);
 }
@@ -2072,4 +2078,26 @@ fn a_whole_read_in_parts_restarted_at_a_new_version() {
     let (done, read) = answer();
     t.fs.read(f, 0, 100, done);
     assert_eq!(now(&read).unwrap(), b"xyz");
+}
+
+/// separate-flows 2.1: after the local clock went back, a reply to a request sent once the
+/// higher version was known brings the lower one.
+#[test]
+fn a_lower_version_asked_for_later_is_taken() {
+    let t = setup();
+    listed(&t, &[(b"f", 25, Kind::File, 5)]);
+    let f = ino(&t, ROOT, "f");
+    let (done, first) = answer();
+    t.fs.read(f, 0, 10, done);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 25, 2_000, 0, true, b"hello");
+    assert_eq!(now(&first).unwrap(), b"hello");
+    // Gone from the store (a test can't evict): the next read asks at the lower version.
+    t.fs.forget_chunks_for_tests(f);
+    let (done, rx) = answer();
+    t.fs.read(f, 0, 10, done);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 25, 1_500, 0, true, b"world");
+    assert_eq!(now(&rx).unwrap(), b"world");
+    assert_eq!(t.fs.getattr(f).unwrap().ctime, 1_500);
 }

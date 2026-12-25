@@ -308,6 +308,9 @@ struct Node {
     nlink: u32,
     /// The local version (D3) of the content in the store.
     version: u64,
+    /// The first request sent after `version` was learned: a reply to it may bring a lower
+    /// version (the local clock went back); one to an earlier request is stale.
+    version_req: u64,
     target: Box<[u8]>,
     /// (parent, name) for each name; the first is the one journal operations use.
     names: Vec<(Ino, Box<[u8]>)>,
@@ -374,40 +377,56 @@ struct Chunks {
     end: Option<u64>,
     /// Chunks arriving in parts (PACED_READS): each one's version and bytes so far.
     parts: HashMap<u64, (u64, Vec<u8>)>,
+    /// Chunks whose parts were dropped: their later parts are ignored.
+    dropped: HashSet<u64>,
+}
+
+/// What a piece did to its chunk.
+enum Piece {
+    /// The chunk is whole: its number and bytes.
+    Whole(u64, Arc<[u8]>),
+    /// Its parts were dropped: it counts as arrived, and its readers ask again.
+    Dropped(u64),
+    /// More parts are to come, or the piece is ignored.
+    Pending,
 }
 
 impl Chunks {
-    /// Takes a piece of chunk `offset / CHUNK`; returns the chunk once it is whole: the piece
-    /// itself when it is one, else its parts so far. The parts of one reply come in order; a
-    /// part that does not follow the ones before, or is of another version, is dropped.
-    fn piece(&mut self, d: &acola_proto::Data<'_>) -> Option<(u64, Arc<[u8]>)> {
+    /// Takes a piece of chunk `offset / CHUNK`: the chunk is whole when the piece is all of
+    /// it, or ends the parts before it. The parts of one reply come in order; a part that does
+    /// not follow the ones before, or is of another version, drops the chunk.
+    fn piece(&mut self, d: &acola_proto::Data<'_>) -> Piece {
         let c = d.offset / CHUNK;
         let start = c * CHUNK;
         let end = d.offset + d.bytes.len() as u64;
         let whole = end == start + CHUNK || d.eof;
+        // A range past the end gets one empty piece, not at a chunk's start.
+        if self.dropped.contains(&c) || (d.bytes.is_empty() && d.offset != start) {
+            return Piece::Pending;
+        }
         if d.offset == start && whole {
             self.parts.remove(&c);
-            return Some((c, d.bytes.into()));
-        }
-        // A range past the end gets one empty piece, not at a chunk's start.
-        if d.bytes.is_empty() {
-            return None;
+            return Piece::Whole(c, d.bytes.into());
         }
         if d.offset == start {
             self.parts
                 .insert(c, (d.version, Vec::with_capacity(CHUNK as usize)));
         }
-        let (version, bytes) = self.parts.get_mut(&c)?;
-        if *version != d.version || start + bytes.len() as u64 != d.offset {
+        let follows = self
+            .parts
+            .get(&c)
+            .is_some_and(|(v, b)| *v == d.version && start + b.len() as u64 == d.offset);
+        if !follows {
             self.parts.remove(&c);
-            return None;
+            self.dropped.insert(c);
+            return Piece::Dropped(c);
         }
+        let (_, bytes) = self.parts.get_mut(&c).expect("follows");
         bytes.extend_from_slice(d.bytes);
-        if !whole {
-            return None;
+        match whole {
+            true => Piece::Whole(c, self.parts.remove(&c).expect("follows").1.into()),
+            false => Piece::Pending,
         }
-        let (_, bytes) = self.parts.remove(&c)?;
-        Some((c, bytes.into()))
     }
 
     /// Every piece the reply carries has arrived. A reply has one piece per chunk from `first`
@@ -785,6 +804,17 @@ impl Fs {
             self.state.try_lock(),
             Err(std::sync::TryLockError::WouldBlock)
         )
+    }
+
+    /// Drops `ino`'s chunks from the store, as eviction would.
+    #[cfg(test)]
+    pub(crate) fn forget_chunks_for_tests(&self, ino: Ino) {
+        self.with(|s, _| {
+            let size = s.nodes[&ino].size;
+            for c in 0..size.div_ceil(CHUNK).max(1) {
+                s.store.remove((ino, c));
+            }
+        });
     }
 
     /// A message from the local side for the file system: listings, data, errors, APPLIED.
@@ -1238,6 +1268,7 @@ impl State {
             // A new object's first name, or a directory's `.`, adds one.
             nlink: (kind == Kind::Dir).into(),
             version: 0,
+            version_req: 0,
             target: Box::default(),
             names: Vec::new(),
             listing: None,
@@ -1270,6 +1301,7 @@ impl State {
                 (n.kind, n.mode, n.size, n.mtime, n.ctime) =
                     (a.kind, a.mode, a.size, a.mtime, a.ctime);
                 n.version = a.ctime as u64;
+                n.version_req = self.next_req;
                 n.target = a.target.into();
             }
             return ino;
@@ -1459,11 +1491,20 @@ impl State {
                 // Replies come in any order, on lane 0 and a bulk lane: this one may be older
                 // than the copy-up that staged the file, or than one in flight, which gives the
                 // size when it ends. The size and version of a staged file are the build's.
-                // A reply older than the version known gives neither (separate-flows F5).
-                let stale = !keep && d.version < n.version;
-                if !keep && n.version < d.version {
+                // A reply older than the version known gives neither, unless it answers a
+                // request sent after that version was learned (separate-flows F5).
+                let older = d.version < n.version;
+                let stale = !keep && older && req < n.version_req;
+                if !keep && !stale && n.version != d.version {
+                    if older {
+                        // The local clock went back: the store keeps no chunk of the old one.
+                        for c in 0..n.size.div_ceil(CHUNK).max(1) {
+                            self.store.remove((ino, c));
+                        }
+                    }
                     // The file changed locally: these bytes are its new version.
                     n.version = d.version;
+                    n.version_req = self.next_req;
                     n.ctime = d.version as i64;
                 }
                 if d.eof {
@@ -1475,15 +1516,22 @@ impl State {
                     p.end = Some(size.div_ceil(CHUNK));
                 }
                 let piece = p.piece(d);
-                if piece.is_some() {
+                if !matches!(piece, Piece::Pending) {
                     p.arrived += 1;
                 }
                 // The pieces may come in any order: the reply ends when all of them are here,
                 // not at the one with eof.
                 let (first, count, complete) = (p.first, p.count, p.complete());
-                if let Some((c, bytes)) = piece {
+                let c = match piece {
                     // The store keeps a newer chunk: the waiters of a stale one ask again.
-                    self.store.insert((ino, c), d.version, bytes);
+                    Piece::Whole(c, bytes) => {
+                        self.store.insert((ino, c), d.version, bytes);
+                        Some(c)
+                    }
+                    Piece::Dropped(c) => Some(c),
+                    Piece::Pending => None,
+                };
+                if let Some(c) = c {
                     self.inflight.remove(&(ino, c));
                     self.wake_chunk(up, (ino, c));
                 }
@@ -2141,6 +2189,7 @@ impl State {
                     arrived: 0,
                     end: None,
                     parts: HashMap::new(),
+                    dropped: HashSet::new(),
                 }),
             );
             self.stats.read_requests += 1;

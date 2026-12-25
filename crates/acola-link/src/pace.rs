@@ -175,8 +175,10 @@ fn prior_rate(rtt: Option<Duration>) -> f64 {
     }
 }
 
-/// A train's rate is taken once this much of it is acknowledged.
+/// A train's rate is taken once this much of it is acknowledged over at least four ACK delays,
+/// so ACKs bunched on the way back cannot make it look fast.
 const TRAIN_MIN: u64 = 64 << 10;
+const TRAIN_SPAN: Duration = Duration::from_millis(20);
 
 impl Default for Pacer {
     fn default() -> Self {
@@ -422,8 +424,9 @@ impl Pacer {
             .map_or(RATE_WINDOW_MIN, |r| (r * RATE_ROUNDS).max(RATE_WINDOW_MIN));
         match self.train {
             Some((t0, a0)) => {
-                let span = now.saturating_sub(t0).as_secs_f64();
-                if received - a0 >= TRAIN_MIN && span > 0.0 {
+                let span = now.saturating_sub(t0);
+                if received - a0 >= TRAIN_MIN && span >= TRAIN_SPAN {
+                    let span = span.as_secs_f64();
                     // A train's rate: bytes acknowledged over the time between its first and
                     // its latest ACK, a delivery-rate sample.
                     self.max_rate.insert(now, (received - a0) as f64 / span);
@@ -673,5 +676,22 @@ mod tests {
         assert!(!reply_is_bulk(256 << 10, 0, None, wan));
         assert!(reply_is_bulk(512 << 10, 0, None, None));
         assert!(!reply_is_bulk(8 << 20, 0, None, Some(MS)));
+    }
+
+    /// ACKs bunched on the way back make no train sample: four of them within 2 ms.
+    #[test]
+    fn bunched_acks_make_no_train() {
+        let mut p = Pacer::new();
+        let t0 = Duration::from_secs(1);
+        for _ in 0..8 {
+            p.on_send(t0, 16 << 10, true);
+        }
+        for k in 1..=5u32 {
+            p.on_ack(
+                t0 + 135 * MS + Duration::from_micros(500) * k,
+                u64::from(k) * 16384,
+            );
+        }
+        assert!(p.rate().is_none_or(|r| r < 1e6), "{:?}", p.rate());
     }
 }
