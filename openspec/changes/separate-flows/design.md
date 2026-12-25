@@ -354,3 +354,42 @@
     153 / 167 (was 138 / 166). With the path's RTT grown by half the large read keeps 0.276 MB/s
     (was 0.29) and 4.78 MB/s; the rest as in 1.4. The bound holds where it held.
   - Task 1.2's load is unchanged: demand p50 / p95 127 / 131 ms in both variants.
+- [v] Task 3.1 on the VMs, 2026-12-25 (task 1.1's link and loads; 3 rounds, build order rotated, all
+  150 sessions passed). Medians; "during" counts the small reads issued while the bulk ran.
+  b0c94fe paces large reads on the shared master, e716857 adds the session's own connections with one
+  bulk lane, a30542e has two:
+
+| Load | Figure | 26.12.6 | b0c94fe | e716857 | a30542e |
+|---|---|---|---|---|---|
+| small reads alone | p95, ms | 101 | 101 | 101 | 101 |
+| a large read alone | MB/s | 5.60 | 5.57 | 5.53 | 5.21 |
+| a large read, 1 reader | p95 during, ms | 356–367 | 109 | 109 | 124 (121–184) |
+| the same | large read, MB/s | 5.61 | 5.50 | 5.36 | 5.34 |
+| a large read, 2 readers | p95 during, ms | 356 | 109 | 110 | 121 (117–166) |
+| 150 MB result, 2 readers | p95 during, ms | 111 | 111 | 110 | 115 |
+| the same | copy-back, s | 27.8 | 27.8 | 27.6 | 28.5 |
+
+  - Every bound holds for the three commits; 26.12.6 misses the small reads' p95 (201 ms) beside a
+    large read. Serial wait is at most 1.02× of the session alone.
+  - On this link pacing large reads (F5) gives the whole gain; own connections add none, and two bulk
+    lanes cost 7% of a lone large read and 11–15 ms at p95. The link has no random loss, the case the
+    second lane is for.
+  - A session that gets no warm slot starts about 1.7 s later (2.1 against 0.4 s) with own
+    connections. The host's sshd refused none of 372 logins.
+- [v] Task 3.1 on a real link, 2026-12-25 (a Mac client on Wi-Fi to the general Linux build host, ssh
+  through a port-forward, 127 ms, no other build; 8 rounds, order rotated, fresh random files): one
+  session reads a 40 MB file, alone or beside a second session's serial 4 KiB reads. 26.12.6's client
+  and a30542e's with `--lanes 1` and 2, all against a30542e's agent. Medians (range over rounds):
+
+| Figure | 26.12.6 | 1 bulk lane | 2 bulk lanes |
+|---|---|---|---|
+| a large read alone, MB/s | 4.7 (3.4–11.4) | 5.7 (4.4–7.7) | 6.6 (2.6–8.5) |
+| a large read beside small reads, MB/s | 3.8 (2.9–8.3) | 6.6 (5.1–7.9) | 7.3 (6.1–9.1) |
+| small reads during it, p50 ms | 311 | 128 | 128 |
+| small reads during it, p95 ms | 383 (279–542) | 135 (130–143) | 147 (134–268) |
+
+  - Small reads meet the bound (227 ms) in every round with one bulk lane and in 6 of 8 with two;
+    26.12.6 misses it in all.
+  - Two bulk lanes were faster than one in 11 of 16 paired runs, 11–16% at the median: less than the
+    spread between rounds, so not conclusive.
+  - Not done: 3 concurrent sessions and a slow path (this one carried 3–11 MB/s).
