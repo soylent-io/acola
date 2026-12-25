@@ -75,7 +75,7 @@ pub struct Params {
     pub store_size: Option<u64>,
     /// Readers of `/dev/fuse`, from the host's `fuse_queues` setting; none: the agent's default.
     pub fuse_queues: Option<u32>,
-    /// Lanes of the session, lane 0 included (D4); 1 runs on lane 0 alone.
+    /// Bulk lanes beside lane 0, at least 1, when there is a `dial` (D4, separate-flows F2).
     pub lanes: u32,
     /// The client's path for the build (change same-path); none: the host path.
     pub same_path: Option<PathBuf>,
@@ -735,9 +735,9 @@ fn run_with(
         decodes: acola_proto::hello::decodes::<RemoteMsg>(),
         store_size: p.store_size,
         fuse_queues: p.fuse_queues,
-        lanes: (p.lanes > 1 && p.dial.is_some()).then(|| p.lanes - 1),
+        lanes: p.dial.is_some().then_some(p.lanes),
     }));
-    let mut dial = p.dial.filter(|_| p.lanes > 1);
+    let mut dial = p.dial;
     let cwd = push_path(&p.tree, &*served, &p.cwd)?;
     let argv: Vec<&[u8]> = p.argv.iter().map(|a| a.as_bytes()).collect();
     let env = p
@@ -797,7 +797,7 @@ fn run_with(
             && let Some(make) = dial.take()
         {
             let start = extra_lane_start(&out, &shared, &pool);
-            extra.open(make, socket, token, p.lanes - 1, start);
+            extra.open(make, socket, token, p.lanes, start);
         }
         if let Some(why) = extra.failed() {
             lane_failed = Some(why);
@@ -1695,7 +1695,7 @@ mod tests {
     fn lane_params(t: &Path, forward: bool, streamlocal_closes: bool) -> (Params, LaneConns) {
         let (tx, rx) = mpsc::channel();
         let p = Params {
-            lanes: 3,
+            lanes: 2,
             dial: Some(Box::new(move |socket: &str| {
                 assert_eq!(socket, "/run/x.sock");
                 Box::new(PairDial {
@@ -1723,6 +1723,81 @@ mod tests {
         let link =
             Link::start(cfg, r, acola_link::lanes::SocketWriter(c), |_, _, _| Ok(())).unwrap();
         (n, link)
+    }
+
+    /// separate-flows 2.3: once the bulk lanes are up, a large READ's reply goes on them, cut,
+    /// and lane 0 carries no byte of it.
+    #[test]
+    fn a_large_reply_goes_on_a_bulk_lane() {
+        let t = tree();
+        // Over 50 ms at a LAN's 1 GB/s: bulk whatever the pipes measured.
+        let size: u64 = 96 << 20;
+        std::fs::write(t.path().join("big"), vec![3u8; size as usize]).unwrap();
+        let (p, conns) = lane_params(t.path(), true, false);
+        let a = start(p, Box::new(io::sink()), Box::new(io::sink()), || None);
+        let got = Arc::new(AtomicU64::new(0));
+        let lane = |conns: &LaneConns| {
+            let c = conns.recv_timeout(Duration::from_secs(10)).unwrap();
+            let mut r = c.try_clone().unwrap();
+            let n = acola_link::lanes::read_connect(&mut r, &LANE_TOKEN).unwrap();
+            let cfg = Config {
+                lane: n,
+                ..Config::new(false, codec::Config::default())
+            };
+            let got = got.clone();
+            Link::start(
+                cfg,
+                r,
+                acola_link::lanes::SocketWriter(c),
+                move |_, ty, body| {
+                    if let LocalMsg::Data(d) = LocalMsg::decode(ty, body).unwrap() {
+                        assert_eq!(d.req, Some(2));
+                        got.fetch_add(d.bytes.len() as u64, Ordering::SeqCst);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        let lanes = [lane(&conns), lane(&conns)];
+        a.send(RemoteMsg::Lookup(acola_proto::Lookup {
+            req: 1,
+            dir: a.root,
+            name: b"big",
+        }));
+        let body = next(&a.rx, "ENTRY");
+        let LocalMsg::Entry(e) = decode("ENTRY", &body) else {
+            unreachable!()
+        };
+        let node = e.found.unwrap().node;
+        a.send(RemoteMsg::Read(ReadReq {
+            req: 2,
+            node,
+            version: 0,
+            offset: 0,
+            length: size,
+            whole: false,
+        }));
+        let end = Instant::now() + Duration::from_secs(60);
+        while got.load(Ordering::SeqCst) < size {
+            assert!(Instant::now() < end, "{} bytes", got.load(Ordering::SeqCst));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(got.load(Ordering::SeqCst), size);
+        for (ty, body) in a.rx.try_iter() {
+            let m = LocalMsg::decode(ty, &body).unwrap();
+            assert!(!matches!(m, LocalMsg::Data(_)), "DATA on lane 0");
+        }
+        a.exit(Some(0), None, vec![]);
+        for l in &lanes {
+            l.handle().close();
+        }
+        let outcome = a.end();
+        assert_eq!(outcome.code(), 0, "{:?}", outcome.end);
+        let r = outcome.lanes.unwrap();
+        let bulk: u64 = r.lanes.iter().map(|l| l.1[Class::C2L as usize]).sum();
+        // Compressed on the wire: counted in C2L, none on lane 0 (no DATA came there).
+        assert!(bulk > 0, "{r:?}");
     }
 
     /// A result whose content comes in two halves on the two extra lanes, after EXIT has left

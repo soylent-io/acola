@@ -379,8 +379,10 @@ pub fn spawn(argv: &[String], terminal: Terminal) -> Result<Session> {
 #[derive(Debug, Clone)]
 pub struct Launcher {
     route: Route,
-    /// The connection slot whose master it uses, held while any clone lives (separate-flows F1).
+    /// The connection slot whose master it uses, held while any clone lives (separate-flows F1),
+    /// and the master's slot 0, which other slots are named after.
     slot: Option<std::sync::Arc<Slot>>,
+    base: Option<Control>,
     pub host: String,
     /// The variables RUN carries: ssh's `SendEnv` patterns, or LANG and LC_* for a connect
     /// command (D21).
@@ -396,13 +398,14 @@ impl Launcher {
         if host.is_empty() || host.starts_with('-') {
             return Err(Error::Launch(format!("{host:?} is not a host name")));
         }
-        let mut slot = None;
+        let (mut slot, mut base) = (None, None);
         let (route, send_env) = match via {
             Via::Ssh(words) => {
-                let base = Control::new(&control_dir(home), &words, host);
-                let held = take_slot(&base, |c| c.socket.exists())?;
+                let master = Control::new(&control_dir(home), &words, host);
+                let held = take_slot(&master, |c| c.socket.exists())?;
                 let control = held.control.clone();
                 slot = Some(std::sync::Arc::new(held));
+                base = Some(master);
                 let version = version(&words)?;
                 let local = cipher::Local::this(&version);
                 let config = effective_config(&words, host)?;
@@ -421,9 +424,45 @@ impl Launcher {
         Ok(Launcher {
             route,
             slot,
+            base,
             host: host.to_string(),
             send_env,
         })
+    }
+
+    /// The same way to the host over another connection of its own: over ssh another slot's
+    /// master (separate-flows F2); a connect command runs again anyway.
+    pub fn another(&self) -> Result<Launcher> {
+        let mut l = self.clone();
+        if let (Some(base), Route::Ssh { control, .. }) = (&self.base, &mut l.route) {
+            let held = take_slot(base, |c| c.socket.exists())?;
+            *control = held.control.clone();
+            l.slot = Some(std::sync::Arc::new(held));
+        }
+        Ok(l)
+    }
+
+    /// Brings the master up, so the session's next ssh command on it starts at once; nothing
+    /// for a connect command.
+    pub fn warm(&self) -> Result<()> {
+        let Route::Ssh { control, .. } = &self.route else {
+            return Ok(());
+        };
+        if self.master_pid().is_some() {
+            return Ok(());
+        }
+        prepare(control, false)?;
+        let argv = plan(&self.route, &self.host, "true");
+        let status = command(&argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(launch_error(&argv))?;
+        match status.success() {
+            true => Ok(()),
+            false => Err(Error::Launch(format!("{}: {status}", argv[0]))),
+        }
     }
 
     /// The connection slot this launcher holds, for `--stats`; none for a connect command.
@@ -830,6 +869,10 @@ mod tests {
         drop(a2);
         let d = Launcher::new(via(), "h", home.path(), false).unwrap();
         assert_eq!(d.slot(), Some(0));
+        // A session's bulk connection: a slot of its own.
+        let bulk = d.another().unwrap();
+        assert_eq!(bulk.slot(), Some(3), "b and c hold 1 and 2");
+        assert_ne!(path(&bulk), path(&d));
     }
 
     #[test]

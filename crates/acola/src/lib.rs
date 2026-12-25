@@ -574,13 +574,19 @@ fn run_build(
         same_path,
         same_path_explicit: same_path_set == Some(true),
         host_overlay: host_config.overlay == Some(true),
-        dial: {
-            let (l, agent) = (launcher.clone(), reach.agent().to_string());
-            Some(Box::new(move |socket: &str| {
-                Box::new(ssh::LaneDial::new(l, &agent, socket))
+        // The bulk lanes' own connection (separate-flows F2), brought up beside lane 0's; with
+        // no slot free, lane 0 carries everything.
+        dial: launcher.another().ok().map(|bulk| -> lanes::MakeDial {
+            let b = bulk.clone();
+            let warm = std::thread::spawn(move || b.warm());
+            let agent = reach.agent().to_string();
+            Box::new(move |socket: &str| {
+                // A failed warm-up leaves the forward to fail and the stub to try.
+                let _ = warm.join();
+                Box::new(ssh::LaneDial::new(bulk, &agent, socket))
                     as Box<dyn acola_link::lanes::Dial + Send>
-            }))
-        },
+            })
+        }),
         outputs,
         temp_log,
     };
@@ -704,9 +710,10 @@ fn breadth_threads(tree: Option<bool>, host: &settings::HostSettings) -> Result<
     }
 }
 
-/// The session's lanes: `--lanes`, else the host's `lanes`, else 1 (D4).
+/// The session's bulk lanes, beside lane 0: `--lanes`, else the host's `lanes`, else 1 (D4,
+/// separate-flows F2).
 fn lane_count(cli: Option<u32>, host: &settings::HostSettings) -> Result<u32, String> {
-    let max = acola_proto::LANES_MAX;
+    let max = acola_proto::LANES_MAX - 1;
     match cli.or(host.lanes).unwrap_or(1) {
         n if (1..=max).contains(&n) => Ok(n),
         n => Err(format!("lanes: 1 to {max}, not {n}")),

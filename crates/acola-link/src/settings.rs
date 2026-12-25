@@ -10,7 +10,7 @@
 //! breadth_threads = 2                           # listings pushed ahead (native-protocol D12)
 //! store_size = "8G"                             # the agent's content store: bytes, K, M, G, T
 //! fuse_queues = 4                               # readers of /dev/fuse; 0: one per CPU
-//! lanes = 4                                     # lanes of a session, lane 0 included (D4)
+//! lanes = 4                                     # bulk lanes beside lane 0, at least 1 (D4)
 //! same_path = false                             # the build sees the tree at the host path
 //! overlay = false                               # no overlay mode here; FreeBSD: true turns it on
 //!

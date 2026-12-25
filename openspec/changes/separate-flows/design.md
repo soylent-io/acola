@@ -47,6 +47,11 @@
 - Both connections open in parallel at the start; the build starts on lane 0, and bulk data waits
   for its lane, or goes on lane 0, paced the same, while the bulk lane is not up yet (a short
   build) or the other side takes no lanes.
+- Built (task 2.3): the client takes a second slot for the bulk lanes at the session's start
+  and brings its master up on a thread of its own (`ssh … true`) while lane 0 starts; the lanes
+  open after the agent's HELLO as in change ssh-lanes, through a forward on that master or the
+  stub over it. `lanes` (setting and `--lanes`) now counts bulk lanes, 1 by default, at most
+  `LANES_MAX` − 1. With no slot free, the session runs on lane 0 alone.
 - A small read then waits only behind control frames and other small replies in its own
   connection's buffers. The two flows still meet at the path's bottleneck; pacing (F3) keeps that
   queue short.
