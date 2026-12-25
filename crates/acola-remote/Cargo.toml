@@ -29,4 +29,5 @@ fuser.workspace = true
 fuser = { workspace = true, features = ["macos-no-mount"] }
 
 [dev-dependencies]
+acola-proto = { workspace = true, features = ["arbitrary"] }
 tempfile = "3"

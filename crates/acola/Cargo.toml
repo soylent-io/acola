@@ -24,6 +24,7 @@ aws-lc-rs.workspace = true
 acola-remote.workspace = true
 
 [dev-dependencies]
+acola-proto = { workspace = true, features = ["arbitrary"] }
 blake3.workspace = true
 tempfile = "3"
 

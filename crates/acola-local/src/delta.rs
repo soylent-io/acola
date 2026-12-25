@@ -1,10 +1,11 @@
 //! rsync's algorithm for the delta copy-back (delta-copy-back D1): the client sums the blocks of
 //! its file, the agent finds those blocks at any offset of the new content with a rolling sum.
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
+
+use acola_proto::DeltaPiece;
 
 /// Outputs and client files of at least this size come back as a delta (D2): `HASH_MIN`.
 pub const MIN: u64 = 1 << 20;
@@ -105,15 +106,11 @@ pub struct Index<'a> {
     size: u64,
     block: u32,
     sums: &'a [u8],
-    by_sum: HashMap<u32, Vec<u32>>,
-    /// A bit per rolling sum hash: most windows match none, and miss here.
+    /// Full blocks in order of their rolling sums.
+    by_sum: Vec<u32>,
+    /// A bit per rolling sum hash, about 16 per block: most windows match none, and miss here.
     bits: Vec<u64>,
-}
-
-const BITS: u32 = 20;
-
-fn bit(sum: u32) -> usize {
-    ((sum ^ (sum >> 16)) & ((1 << BITS) - 1)) as usize
+    mask: usize,
 }
 
 impl<'a> Index<'a> {
@@ -127,20 +124,27 @@ impl<'a> Index<'a> {
         if n > MAX_BLOCKS || sums.len() as u64 != n * SUM_LEN as u64 {
             return None;
         }
+        let nbits = (n as usize * 16).next_power_of_two().max(64);
         let mut ix = Index {
             size,
             block,
             sums,
-            by_sum: HashMap::new(),
-            bits: vec![0; 1 << (BITS - 6)],
+            by_sum: Vec::new(),
+            bits: vec![0; nbits / 64],
+            mask: nbits - 1,
         };
-        for i in 0..ix.full_blocks() {
-            let s = ix.sum(i);
-            ix.by_sum.entry(s).or_default().push(i as u32);
-            let k = bit(s);
+        let mut by_sum: Vec<u32> = (0..ix.full_blocks() as u32).collect();
+        by_sum.sort_by_key(|&i| ix.sum(i.into()));
+        for &i in &by_sum {
+            let k = ix.bit(ix.sum(i.into()));
             ix.bits[k >> 6] |= 1 << (k & 63);
         }
+        ix.by_sum = by_sum;
         Some(ix)
+    }
+
+    fn bit(&self, sum: u32) -> usize {
+        (sum ^ (sum >> 16)) as usize & self.mask
     }
 
     fn full_blocks(&self) -> u64 {
@@ -159,17 +163,22 @@ impl<'a> Index<'a> {
 
     /// The full block whose content `w` is, preferring `next`.
     fn find(&self, w: &[u8], sum: u32, next: u64) -> Option<u64> {
-        let k = bit(sum);
+        let k = self.bit(sum);
         if self.bits[k >> 6] & (1 << (k & 63)) == 0 {
             return None;
         }
-        let list = self.by_sum.get(&sum)?;
+        let from = self.by_sum.partition_point(|&i| self.sum(i.into()) < sum);
+        let same = &self.by_sum[from..];
+        let to = same.partition_point(|&i| self.sum(i.into()) == sum);
+        if to == 0 {
+            return None;
+        }
         let h = strong(w);
         let hit = |i: u64| self.strong(i) == h;
-        if list.contains(&(next as u32)) && hit(next) {
+        if next < self.full_blocks() && self.sum(next) == sum && hit(next) {
             return Some(next);
         }
-        list.iter().map(|&i| u64::from(i)).find(|&i| hit(i))
+        same[..to].iter().map(|&i| u64::from(i)).find(|&i| hit(i))
     }
 
     /// The short last block, if the file has one: its index and length.
@@ -298,6 +307,27 @@ pub struct Part {
     pub blocks: u64,
 }
 
+impl Part {
+    /// The part as DELTA carries it.
+    pub fn piece(&self) -> DeltaPiece<'_> {
+        DeltaPiece {
+            literal: &self.literal,
+            block: self.block,
+            blocks: self.blocks,
+        }
+    }
+}
+
+impl From<&DeltaPiece<'_>> for Part {
+    fn from(p: &DeltaPiece<'_>) -> Part {
+        Part {
+            literal: p.literal.to_vec(),
+            block: p.block,
+            blocks: p.blocks,
+        }
+    }
+}
+
 /// Adds a piece of a scan to `parts`, joined to the last part where it can be.
 pub fn add(parts: &mut Vec<Part>, piece: Piece<'_>) {
     match (piece, parts.last_mut()) {
@@ -318,8 +348,14 @@ pub fn add(parts: &mut Vec<Part>, piece: Piece<'_>) {
 /// Where block `i` of a file of `size` in blocks of `block` is: offset and length; `None` past
 /// the end.
 pub fn block_at(size: u64, block: u32, i: u64) -> Option<(u64, u64)> {
-    let at = i.checked_mul(u64::from(block))?;
-    (at < size).then(|| (at, u64::from(block).min(size - at)))
+    span(size, block, i, 1)
+}
+
+/// Where `n` blocks from block `first` are, as [`block_at`]: `None` unless all are in the file.
+pub fn span(size: u64, block: u32, first: u64, n: u64) -> Option<(u64, u64)> {
+    let at = first.checked_mul(u64::from(block))?;
+    let end = first.checked_add(n)?.checked_mul(u64::from(block))?;
+    (n > 0 && at < size && end - u64::from(block) < size).then(|| (at, end.min(size) - at))
 }
 
 #[cfg(test)]
@@ -328,15 +364,7 @@ mod tests {
     use std::io::Write;
 
     fn bytes(n: usize, seed: u64) -> Vec<u8> {
-        let mut x = seed | 1;
-        (0..n)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                x as u8
-            })
-            .collect()
+        acola_proto::fuzz::Rng(seed).bytes(n)
     }
 
     fn file(b: &[u8]) -> File {
@@ -540,5 +568,9 @@ mod tests {
         assert_eq!(block_at(10_001, 1000, 10), Some((10_000, 1)));
         assert_eq!(block_at(10_000, 1000, 10), None);
         assert_eq!(block_at(10_000, 1000, u64::MAX), None);
+        assert_eq!(span(10_001, 1000, 9, 2), Some((9000, 1001)));
+        assert_eq!(span(10_001, 1000, 9, 3), None);
+        assert_eq!(span(10_001, 1000, 9, 0), None);
+        assert_eq!(span(10_001, 1000, u64::MAX - 1, 3), None);
     }
 }

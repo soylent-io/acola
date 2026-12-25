@@ -310,6 +310,26 @@ overlay_checks() {
 	check "overlay: a plain build removes a directory the mode emptied" test "$?" -eq 0
 }
 
+# Delta copy-back (change delta-copy-back): a 2 MiB file rewritten on the host with its first
+# byte changed comes back as a delta. Needs a link slower than the agent's DELTA_MAX_RATE.
+delta_checks() {
+	if $proto; then
+		skip "delta copy-back" "prototype: whole files"
+		return
+	fi
+	d=$tmp/delta
+	mkdir -p "$d"
+	{ printf A && head -c 2097151 /dev/urandom; } >"$d/big.bin"
+	cp "$d/big.bin" "$tmp/delta.old"
+	run delta --stats "$host" sh -c 'printf X | dd of=big.bin bs=1 count=1 conv=notrunc 2>/dev/null' \
+		>"$tmp/delta.log" 2>&1
+	lit=$(sed -n 's/^ *delta: [1-9][0-9]* files, \([0-9]*\) literal bytes.*/\1/p' "$tmp/delta.log")
+	check "delta: a 2 MiB output, first byte changed, comes back with under 64 KiB of literals (${lit:-none})" \
+		test "${lit:-65536}" -lt 65536
+	check "delta: the file is the build's" \
+		sh -c '[ "$(head -c 1 "$1")" = X ] && cmp -s -i 1 "$1" "$2"' - "$d/big.bin" "$tmp/delta.old"
+}
+
 go_checks() {
 	run hello-go "$host" sh -c 'command -v go >/dev/null || exit 99; go build -o bin/hello .' 2>/dev/null
 	if [ $? -eq 99 ]; then skip "Go build" "no go on $host"; else
@@ -333,7 +353,7 @@ lang_checks() { # lang_checks NAME TOOL
 set -m
 ( workspace_checks; : >"$tmp/group0.end" ) | tee "$tmp/group0.out" &
 n=0
-for g in hello_c_checks output_checks overlay_checks go_checks "lang_checks rust cargo" "lang_checks java mvn"; do
+for g in hello_c_checks output_checks overlay_checks delta_checks go_checks "lang_checks rust cargo" "lang_checks java mvn"; do
 	n=$((n + 1))
 	( $g; : >"$tmp/group$n.end" ) >"$tmp/group$n.out" 2>&1 &
 done

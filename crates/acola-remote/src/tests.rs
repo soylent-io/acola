@@ -40,8 +40,18 @@ impl Upstream for Up {
             .unwrap()
             .push((content, offset, bytes.len()));
     }
+    fn bulk(&self, msg: &RemoteMsg<'_>) {
+        self.send(msg);
+    }
     fn queued(&self, _: Class) -> usize {
         self.queued.load(Ordering::SeqCst)
+    }
+    fn wait_below(&self, class: Class, limit: usize, timeout: Duration) -> bool {
+        let below = self.queued(class) < limit;
+        if !below {
+            std::thread::sleep(timeout);
+        }
+        below
     }
     fn link_rate(&self) -> f64 {
         *self.rate.lock().unwrap()
@@ -1934,15 +1944,7 @@ fn a_directory_counts_as_listed_once_the_kernel_opens_it() {
 // ---- delta copy-back (delta-copy-back D3) ----
 
 fn random(n: usize, seed: u64) -> Vec<u8> {
-    let mut x = seed | 1;
-    (0..n)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x as u8
-        })
-        .collect()
+    acola_proto::fuzz::Rng(seed).bytes(n)
 }
 
 /// A 2 MiB output written and journaled with the client taking deltas: its CLOSE_WRITE, and
@@ -1983,7 +1985,7 @@ fn sign(t: &T, content: u64, old: &[u8]) {
 
 /// The content the DELTA frames sent build from `old`, and their literal bytes.
 fn rebuilt(t: &T, old: &[u8], size: usize) -> (Vec<u8>, usize) {
-    let block = u64::from(acola_local::delta::block_size(old.len() as u64));
+    let block = acola_local::delta::block_size(old.len() as u64);
     let mut out = vec![0; size];
     let mut literal = 0;
     for (ty, b) in t.up.take() {
@@ -1995,10 +1997,13 @@ fn rebuilt(t: &T, old: &[u8], size: usize) -> (Vec<u8>, usize) {
             out[at..at + p.literal.len()].copy_from_slice(p.literal);
             at += p.literal.len();
             literal += p.literal.len();
-            let from = (p.block * block) as usize;
-            let to = (((p.block + p.blocks) * block) as usize).min(old.len());
-            out[at..at + to - from].copy_from_slice(&old[from..to]);
-            at += to - from;
+            if p.blocks > 0 {
+                let (from, len) =
+                    acola_local::delta::span(old.len() as u64, block, p.block, p.blocks).unwrap();
+                let (from, len) = (from as usize, len as usize);
+                out[at..at + len].copy_from_slice(&old[from..from + len]);
+                at += len;
+            }
         }
     }
     (out, literal)

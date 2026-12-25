@@ -219,6 +219,17 @@ pub struct Sums {
     pub sums: Vec<u8>,
 }
 
+impl Sums {
+    pub fn msg(&self) -> Signature<'_> {
+        Signature {
+            content: self.content,
+            size: self.size,
+            block: self.block,
+            sums: &self.sums,
+        }
+    }
+}
+
 impl Report {
     pub fn send(&self, out: &dyn Transport) -> io::Result<()> {
         let errors = self
@@ -237,12 +248,7 @@ impl Report {
             hashed: self.hashed.clone(),
         }))?;
         for s in &self.signatures {
-            out.send(&LocalMsg::Signature(Signature {
-                content: s.content,
-                size: s.size,
-                block: s.block,
-                sums: &s.sums,
-            }))?;
+            out.send(&LocalMsg::Signature(s.msg()))?;
         }
         for e in &self.delta_ends {
             out.send(&LocalMsg::DeltaEnd(e.clone()))?;
@@ -379,8 +385,6 @@ pub struct Applier {
     bases: HashMap<u64, Base>,
     signatures: Vec<Sums>,
     delta_ends: Vec<DeltaEnd>,
-    /// Deltas given up for the whole file: their DELTA frames are ignored.
-    refetched: HashSet<u64>,
     /// Set by [`Applier::finish`], or by another thread through [`Applier::stopper`].
     stopped: Arc<AtomicBool>,
     /// Setuid and setgid in the build's modes are applied (`--keep-setid`).
@@ -434,7 +438,6 @@ impl Applier {
             bases: HashMap::new(),
             signatures: Vec::new(),
             delta_ends: Vec::new(),
-            refetched: HashSet::new(),
             stopped: Arc::default(),
             keep_setid: false,
             durable: None,
@@ -594,10 +597,8 @@ impl Applier {
         let Some(owner) = self.owners.get(&content).copied() else {
             return;
         };
-        if self.refetched.contains(&content)
-            || !self.bases.contains_key(&content)
-            || !self.has_upload(content, Some(owner))
-        {
+        // Without a base: not a delta, or given up for the whole file, whose late frames go.
+        if !self.bases.contains_key(&content) || !self.has_upload(content, Some(owner)) {
             return;
         }
         let size = self.pending[&owner].content.map_or(0, |c| c.size);
@@ -615,7 +616,6 @@ impl Applier {
     /// Gives up on a delta: the agent sends the whole file, into an emptied temporary file.
     fn refetch(&mut self, content: u64) {
         self.end_delta(content, true);
-        self.refetched.insert(content);
         if let Some(up) = self.uploads.get_mut(&content) {
             up.received = 0;
             if let Err(e) = up.file.set_len(0) {
@@ -637,13 +637,7 @@ impl Applier {
         if c.size < delta::MIN {
             return false;
         }
-        let p = &self.pending[&obj];
-        let target = match (p.inode, p.names.as_slice()) {
-            (Some(inode), _) => self.tree.locate(inode).ok().map(|l| (l.parent, l.name)),
-            (None, [n]) if p.replaced.contains(n) => Some(n.clone()),
-            _ => None,
-        };
-        let Some((parent, name)) = target else {
+        let Some((parent, name)) = self.replaced_name(obj) else {
             return false;
         };
         let stopped = self.stopped.clone();
@@ -1523,18 +1517,15 @@ impl Applier {
         }
         if let Some(hash) = hash {
             let have = self.keep_same(object, content, &hash);
-            if have {
+            // A signature answers in place of `have = false`.
+            if have || !(delta && self.sign(object, content, hash)) {
                 self.hashed.push(HashAnswer {
                     content: content.id,
                     have,
                 });
-                return Ok(());
             }
-            if !(delta && self.sign(object, content, hash)) {
-                self.hashed.push(HashAnswer {
-                    content: content.id,
-                    have,
-                });
+            if have {
+                return Ok(());
             }
         }
         self.follow(object);
@@ -1542,21 +1533,27 @@ impl Applier {
         Ok(())
     }
 
+    /// The name of the file on disk pending file `obj`'s content replaces: the object it is
+    /// written into, or its one name when that holds a file.
+    fn replaced_name(&self, obj: NodeRef) -> Option<Name> {
+        let p = &self.pending[&obj];
+        match (p.inode, p.names.as_slice()) {
+            (Some(inode), _) => self.tree.locate(inode).ok().map(|l| (l.parent, l.name)),
+            (None, [n]) if p.replaced.contains(n) => Some(n.clone()),
+            _ => None,
+        }
+    }
+
     /// A file the build rewrote with the content it already has on disk (D13): kept as it is,
     /// with the mode the build gave it. True if so; the content is then never uploaded.
     fn keep_same(&mut self, obj: NodeRef, c: Content, hash: &[u8; 32]) -> bool {
-        let p = &self.pending[&obj];
         if self.uploads.contains_key(&c.id) {
             return false;
         }
-        let (parent, name) = match (p.inode, p.names.as_slice()) {
-            (Some(inode), _) => match self.tree.locate(inode) {
-                Ok(l) => (l.parent, l.name),
-                Err(_) => return false,
-            },
-            (None, [n]) if p.replaced.contains(n) => n.clone(),
-            _ => return false,
+        let Some((parent, name)) = self.replaced_name(obj) else {
+            return false;
         };
+        let p = &self.pending[&obj];
         // The object on disk the build's file is, if any.
         let own = p.inode.or_else(|| self.local(obj).ok());
         let same = self.tree.dir_fd(parent).and_then(|dir| {
@@ -1992,36 +1989,46 @@ fn write_delta(
     if (st.size, st.mtime, st.ctime) != base.seen {
         return Ok(None);
     }
-    let mut at = offset;
-    let mut buf = Vec::new();
+    // The frame's bytes, written a MiB at a time: `buf` holds those from `at` on.
+    const WRITE: usize = 1 << 20;
+    let (mut at, mut buf) = (offset, Vec::with_capacity(WRITE));
+    let fits = |at: u64, buf: &Vec<u8>, n: u64| {
+        (at + buf.len() as u64)
+            .checked_add(n)
+            .is_some_and(|end| end <= size)
+    };
     for p in parts {
-        let len = p.literal.len() as u64;
-        if at.checked_add(len).is_none_or(|end| end > size) {
+        if !fits(at, &buf, p.literal.len() as u64) {
             return Ok(None);
         }
-        to.write_all_at(&p.literal, at)?;
-        at += len;
-        if p.blocks == 0 {
-            continue;
+        buf.extend_from_slice(&p.literal);
+        if p.blocks > 0 {
+            let Some((mut src, mut left)) = delta::span(st.size, base.block, p.block, p.blocks)
+            else {
+                return Ok(None);
+            };
+            if !fits(at, &buf, left) {
+                return Ok(None);
+            }
+            while left > 0 {
+                let n = left.min(WRITE as u64) as usize;
+                let old = buf.len();
+                buf.resize(old + n, 0);
+                base.file.read_exact_at(&mut buf[old..], src)?;
+                (src, left) = (src + n as u64, left - n as u64);
+                if buf.len() >= WRITE {
+                    to.write_all_at(&buf, at)?;
+                    at += buf.len() as u64;
+                    buf.clear();
+                }
+            }
         }
-        let first = delta::block_at(st.size, base.block, p.block);
-        let last = (p.block.checked_add(p.blocks - 1))
-            .and_then(|b| delta::block_at(st.size, base.block, b));
-        let (Some((from, _)), Some((l_at, l_len))) = (first, last) else {
-            return Ok(None);
-        };
-        let mut left = l_at + l_len - from;
-        if at.checked_add(left).is_none_or(|end| end > size) {
-            return Ok(None);
-        }
-        let mut src = from;
-        while left > 0 {
-            let n = left.min(1 << 20) as usize;
-            buf.resize(n, 0);
-            base.file.read_exact_at(&mut buf, src)?;
+        if buf.len() >= WRITE {
             to.write_all_at(&buf, at)?;
-            (src, at, left) = (src + n as u64, at + n as u64, left - n as u64);
+            at += buf.len() as u64;
+            buf.clear();
         }
     }
-    Ok(Some(at - offset))
+    to.write_all_at(&buf, at)?;
+    Ok(Some(at + buf.len() as u64 - offset))
 }

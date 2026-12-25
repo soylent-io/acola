@@ -432,13 +432,7 @@ impl Work {
             RemoteMsg::Delta(d) => Some(Work::Delta {
                 content: d.content,
                 offset: d.offset,
-                parts: (d.pieces.iter())
-                    .map(|p| acola_local::delta::Part {
-                        literal: p.literal.to_vec(),
-                        block: p.block,
-                        blocks: p.blocks,
-                    })
-                    .collect(),
+                parts: d.pieces.iter().map(Into::into).collect(),
             }),
             m => Op::from_msg(m).map(Work::Op),
         }
@@ -2125,15 +2119,7 @@ mod tests {
     fn a_delta_rebuilds_the_file() {
         use acola_local::delta;
         let t = tree();
-        let mut x = 1u64;
-        let old: Vec<u8> = (0..2 << 20)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                x as u8
-            })
-            .collect();
+        let old = acola_proto::fuzz::Rng(1).bytes(2 << 20);
         std::fs::write(t.path().join("sub/big"), &old).unwrap();
         let mut new = old.clone();
         new.splice(1 << 20..1 << 20, *b"inserted");
@@ -2170,13 +2156,7 @@ mod tests {
             true
         })
         .unwrap();
-        let pieces = (parts.iter())
-            .map(|p| acola_proto::DeltaPiece {
-                literal: &p.literal,
-                block: p.block,
-                blocks: p.blocks,
-            })
-            .collect();
+        let pieces = parts.iter().map(delta::Part::piece).collect();
         a.send(RemoteMsg::Delta(acola_proto::Delta {
             content: 7,
             offset: 0,

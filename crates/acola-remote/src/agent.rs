@@ -70,6 +70,9 @@ impl Upstream for Router {
     fn queued(&self, class: Class) -> usize {
         self.lane(class).queued(class)
     }
+    fn wait_below(&self, class: Class, limit: usize, timeout: Duration) -> bool {
+        self.lane(class).wait_below(class, limit, timeout)
+    }
     fn link_rate(&self) -> f64 {
         self.zero.with(|o| o.pacer().link_rate())
     }

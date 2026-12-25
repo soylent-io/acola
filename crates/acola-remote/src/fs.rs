@@ -62,11 +62,11 @@ pub trait Upstream: Send + Sync {
     fn send(&self, msg: &RemoteMsg<'_>);
     fn wdata(&self, content: u64, offset: u64, bytes: Vec<u8>);
     /// A message of the upload class (DELTA), on the lanes WDATA takes.
-    fn bulk(&self, msg: &RemoteMsg<'_>) {
-        self.send(msg);
-    }
+    fn bulk(&self, msg: &RemoteMsg<'_>);
     /// Jobs of `class` not written yet.
     fn queued(&self, class: Class) -> usize;
+    /// Waits up to `timeout` for `class` to hold less than `limit`; true if it does.
+    fn wait_below(&self, class: Class, limit: usize, timeout: Duration) -> bool;
     /// The link's rate estimate in bytes per second (D6).
     fn link_rate(&self) -> f64;
 }
@@ -1135,6 +1135,7 @@ impl Fs {
         let left: u64 = s
             .uploads
             .iter()
+            .filter(|u| u.phase != Phase::Verify)
             .map(|u| u.size.saturating_sub(u.sent))
             .sum();
         let unsent: u64 = (s.dirty.iter())

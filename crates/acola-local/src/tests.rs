@@ -3483,15 +3483,7 @@ fn the_node_table_lists_the_files_shown() {
 // ---- delta copy-back (delta-copy-back D3) ----
 
 fn random(n: usize, seed: u64) -> Vec<u8> {
-    let mut x = seed | 1;
-    (0..n)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x as u8
-        })
-        .collect()
+    acola_proto::fuzz::Rng(seed).bytes(n)
 }
 
 /// CLOSE_WRITE of `new` with its hash, asking for a delta.

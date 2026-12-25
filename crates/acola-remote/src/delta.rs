@@ -3,17 +3,18 @@
 
 use std::io;
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 
 use acola_local::delta::{self, Index, Part, Piece};
-use acola_proto::{Class, Delta, DeltaPiece, RemoteMsg};
+use acola_proto::{Class, Delta, RemoteMsg};
 
 use crate::fs::Upstream;
 use crate::staging::Blob;
 
 /// DELTA frames wait while the upload class holds this much.
 const ROOM: usize = 2 << 20;
+/// How often a scan waiting for room checks that its delta is still wanted.
+const WAIT: Duration = Duration::from_millis(50);
 /// Parts per DELTA frame at most; literal bytes are bounded by [`delta::LITERAL_MAX`].
 const FRAME_PARTS: usize = 4096;
 
@@ -72,26 +73,18 @@ impl Frames<'_> {
 
     /// Queues the frame once the upload class has room; false when `go` says stop.
     fn flush(&mut self) -> bool {
-        while self.up.queued(Class::U4) >= ROOM {
+        while !self.up.wait_below(Class::U4, ROOM, WAIT) {
             if !(self.go)() {
                 return false;
             }
-            thread::sleep(Duration::from_millis(2));
         }
         if !(self.go)() {
             return false;
         }
-        let pieces = (self.parts.iter())
-            .map(|p| DeltaPiece {
-                literal: &p.literal,
-                block: p.block,
-                blocks: p.blocks,
-            })
-            .collect();
         self.up.bulk(&RemoteMsg::Delta(Delta {
             content: self.job.content,
             offset: self.offset,
-            pieces,
+            pieces: self.parts.iter().map(Part::piece).collect(),
         }));
         self.offset += self.len;
         (self.len, self.frame_literal) = (0, 0);
