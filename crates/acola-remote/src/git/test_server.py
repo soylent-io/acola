@@ -2,7 +2,7 @@
 # authentication when a user is given. While it serves an authenticated request it searches
 # every process's command line and environment for the secret. One line per request goes to
 # the log: STATUS METHOD PATH BYTES HITS.
-import base64, http.server, os, ssl, subprocess, sys, threading
+import base64, http.server, os, socketserver, ssl, subprocess, sys, threading
 
 port_file, cert, key, root, user, secret_file, log = sys.argv[1:8]
 secret = open(secret_file).read().strip() if user else ''
@@ -86,7 +86,13 @@ class H(http.server.BaseHTTPRequestHandler):
     do_GET = do_POST = handle_any
 
 
-s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+class S(http.server.ThreadingHTTPServer):
+    # HTTPServer's own looks up the address's name, which takes over 20 s on some macOS hosts.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+
+
+s = S(('127.0.0.1', 0), H)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
 s.socket = ctx.wrap_socket(s.socket, server_side=True)

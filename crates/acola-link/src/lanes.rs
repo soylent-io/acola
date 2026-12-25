@@ -757,31 +757,26 @@ mod tests {
     #[test]
     fn the_link_rate_is_the_fastest_lane_s() {
         use crate::io::Link;
-        use crate::{Job, WDataOut};
+        // The peers never answer, so a lane measures nothing by itself.
         let lane = || {
             let (r1, w1) = std::io::pipe().unwrap();
             let (r2, w2) = std::io::pipe().unwrap();
             let cfg = crate::lane::Config::new(false, crate::codec::Config::default());
             let ours = Link::start(cfg, r1, w2, |_, _, _| Ok(())).unwrap();
-            let peer = Link::start(cfg, r2, w1, |_, _, _| Ok(())).unwrap();
-            (ours, peer)
+            (ours, (w1, r2))
         };
         let ((zero, _zp), (one, _op)) = (lane(), lane());
         let set = LaneSet::default();
         set.add(one.handle());
         let r = Router::new(zero.handle(), set);
         let rate = |l: &Link| l.handle().with(|o| o.pacer().link_rate());
-        let start = std::time::Instant::now();
-        while rate(&one) <= rate(&zero) {
-            assert!(start.elapsed() < Duration::from_secs(20));
-            one.handle().send(Job::wdata(WDataOut {
-                content: 1,
-                offset: 0,
-                bytes: vec![7; 256 << 10],
-            }));
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(r.link_rate() > rate(&zero));
+        // The extra lane finds a LAN's round trip.
+        one.handle().with_mut(|o| {
+            o.pacer_mut()
+                .on_rtt(Duration::ZERO, Duration::from_micros(100))
+        });
+        assert!(rate(&one) > rate(&zero));
+        assert_eq!(r.link_rate(), rate(&one));
     }
 
     /// separate-flows 2.1: a large reply goes as bulk, on an extra lane only when the peer

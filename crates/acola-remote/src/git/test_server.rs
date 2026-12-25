@@ -51,12 +51,19 @@ impl Server {
         let root = dir.join("repos");
         fs::create_dir_all(&root)?;
         let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        // Its own configuration: an openssl may lack the default one.
+        let conf = dir.join("openssl.cnf");
+        fs::write(
+            &conf,
+            "[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n\
+             [dn]\nCN = localhost\n\
+             [ext]\nbasicConstraints = CA:TRUE\nsubjectAltName = DNS:localhost,IP:127.0.0.1\n",
+        )?;
         let ok = Command::new("openssl")
             .args([
-                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-config",
             ])
-            .args(["-subj", "/CN=localhost", "-addext"])
-            .arg("subjectAltName=DNS:localhost,IP:127.0.0.1")
+            .arg(&conf)
             .arg("-keyout")
             .arg(&key)
             .arg("-out")

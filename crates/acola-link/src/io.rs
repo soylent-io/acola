@@ -120,6 +120,11 @@ impl Handle {
         f(&self.0.lock().out)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_mut<T>(&self, f: impl FnOnce(&mut Outbound) -> T) -> T {
+        f(&mut self.0.lock().out)
+    }
+
     /// Writes what is queued, then closes the lane's write side.
     pub fn close(&self) {
         self.0.lock().closing = true;

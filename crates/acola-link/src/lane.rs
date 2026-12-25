@@ -170,6 +170,11 @@ impl Outbound {
         self.sched.is_empty() && self.pongs.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn pacer_mut(&mut self) -> &mut Pacer {
+        &mut self.pacer
+    }
+
     pub fn pacer(&self) -> &Pacer {
         &self.pacer
     }
