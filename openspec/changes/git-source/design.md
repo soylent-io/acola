@@ -102,8 +102,17 @@
 
   The command prints a token. No option takes a token, as arguments show in process lists.
 - The agent hands it to `git` through `GIT_ASKPASS`, a subcommand of the agent that reads an
-  inherited pipe: not in arguments, environment, git's configuration or a file. [?] The pipe
-  reaches the helper through `git-remote-https` (task 1.1).
+  inherited pipe: not in arguments, environment, git's configuration or a file. The pipe is a
+  socket pair, so each prompt is a request: the helper writes git's prompt and reads one line
+  back, and the agent answers only a prompt that names the server it expects (`git` runs with
+  `LC_ALL=C`, so prompts are not translated). A second fetch, a submodule's, asks again on the
+  same socket; `submodule.fetchJobs=1` keeps the requests in turn.
+- [v] 2026-12-25, Linux build host, git 2.53: the helper reached the inherited socket through
+  `git fetch` → `git-remote-https` and through `git submodule update`, against a local HTTPS
+  server with basic authentication that searched every `/proc/*/cmdline` and `environ` while it
+  served each authenticated request: no hit; the token was in no file of the cache or checkout.
+  git asks `Username for 'https://HOST:PORT':` then `Password for 'https://USER@HOST:PORT':`
+  (task 1.1).
 - The agent overwrites its copy when the fetch ends, before the build starts. It never appears in
   `--stats`, `--trace-out` or messages, and `git`'s own stderr is searched for it before it is
   shown. Another process of the same host account could read it while the fetch runs.

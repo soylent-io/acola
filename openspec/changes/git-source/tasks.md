@@ -4,7 +4,7 @@ Step S25. Unit tests on any Unix with `git`; the smoke suite on a Linux build ho
 
 ## 1. Checks
 
-- [ ] 1.1 The credential pipe (design.md G7): `GIT_ASKPASS` reads an inherited pipe under `git fetch`, for a first fetch and a submodule; verify with a test against a local HTTPS server with basic authentication that also searches `/proc/*/cmdline` and `environ` for the token during the fetch; record in design.md
+- [x] 1.1 The credential pipe (design.md G7): `GIT_ASKPASS` reads an inherited pipe under `git fetch`, for a first fetch and a submodule; verify with a test against a local HTTPS server with basic authentication that also searches `/proc/*/cmdline` and `environ` for the token during the fetch; record in design.md
 
 ## 2. Implementation
 
