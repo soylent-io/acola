@@ -48,6 +48,8 @@ pub struct Extra {
     outcome: Mutex<Option<Opening>>,
     /// The session has ended (EXIT or lost): no lane opens after it.
     ended: AtomicBool,
+    /// The results are not waited for: a lane still joining is given up.
+    abandoned: AtomicBool,
 }
 
 impl Extra {
@@ -81,7 +83,9 @@ impl Extra {
         }
     }
 
-    /// Sends CONNECT on `s`, starts the lane and waits for the agent's first frame.
+    /// Sends CONNECT on `s`, starts the lane and waits for the agent's first frame, also after
+    /// EXIT: the agent may have joined the lane and sent results on it. One it did not join, it
+    /// closes.
     fn join(
         &self,
         n: u32,
@@ -106,7 +110,7 @@ impl Extra {
         };
         let h = link.handle();
         if !lanes::first_frame(&h, lanes::FIRST_FRAME, &|| {
-            self.ended.load(Ordering::SeqCst)
+            self.abandoned.load(Ordering::SeqCst)
         }) {
             h.close();
             let why = match link.error() {
@@ -138,9 +142,11 @@ impl Extra {
         *lock(&self.outcome) = Some((None, Mechanism::None, vec![why.into()]));
     }
 
-    /// Ends the opening and waits for it; keeps the dial for [`Extra::end`].
+    /// Ends the opening, giving up a lane still joining, and waits for it; keeps the dial for
+    /// [`Extra::end`].
     fn opened(&self) {
         self.ended.store(true, Ordering::SeqCst);
+        self.abandoned.store(true, Ordering::SeqCst);
         let Some(t) = lock(&self.opener).take() else {
             return;
         };
@@ -155,6 +161,16 @@ impl Extra {
     /// stop. The lanes stay open meanwhile: their ACKs pace the agent's last data, and a lane
     /// whose peer closes stops sending.
     pub fn drain(&self, give_up: &mut dyn FnMut() -> bool) -> bool {
+        self.ended.store(true, Ordering::SeqCst);
+        while lock(&self.opener)
+            .as_ref()
+            .is_some_and(|t| !t.is_finished())
+        {
+            if give_up() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         self.opened();
         for h in self.set.handles() {
             h.discard(Class::C4);
@@ -246,6 +262,77 @@ fn mb(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+
+    /// The agent's ends of the lanes go to the test, which leaves them unanswered.
+    struct Silent(mpsc::Sender<UnixStream>);
+
+    impl Dial for Silent {
+        fn forward(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn streamlocal(&mut self) -> std::io::Result<Stream> {
+            let (a, b) = UnixStream::pair()?;
+            let _ = self.0.send(b);
+            Stream::socket(a)
+        }
+        fn stub(&mut self) -> std::io::Result<Stream> {
+            panic!("the stub was tried");
+        }
+        fn cancel(&mut self) {}
+    }
+
+    /// Two lanes opening, and the first one's connection.
+    fn opening() -> (Arc<Extra>, UnixStream) {
+        let (tx, rx) = mpsc::channel();
+        let extra = Arc::new(Extra::default());
+        extra.open(
+            Box::new(move |_: &str| Box::new(Silent(tx)) as Box<dyn Dial + Send>),
+            String::new(),
+            Secret([1; 32]),
+            2,
+            Arc::new(|n, s: Stream| {
+                let cfg = acola_link::lane::Config {
+                    lane: n,
+                    ..acola_link::lane::Config::new(true, acola_link::codec::Config::default())
+                };
+                Link::start(cfg, s.reader, s.writer, |_, _, _| Ok(()))
+            }),
+        );
+        let conn = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        (extra, conn)
+    }
+
+    fn assert_none(extra: &Extra) {
+        let r = extra.end(Duration::ZERO).unwrap();
+        assert_eq!(r.mechanism, Mechanism::None);
+        assert_eq!(r.why, [lanes::ENDED_FIRST]);
+    }
+
+    #[test]
+    fn no_lanes_after_the_session_ended() {
+        let (extra, conn) = opening();
+        std::thread::scope(|s| {
+            let drained = s.spawn(|| extra.drain(&mut || false));
+            while !extra.ended.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // The agent closes the lane it did not join: the client does not try the stub.
+            drop(conn);
+            assert!(drained.join().unwrap());
+        });
+        assert_none(&extra);
+    }
+
+    #[test]
+    fn a_joining_lane_is_given_up_when_told() {
+        let (extra, _conn) = opening();
+        assert!(!extra.drain(&mut || true));
+        let started = Instant::now();
+        assert_none(&extra);
+        assert!(started.elapsed() < lanes::FIRST_FRAME / 2);
+    }
 
     #[test]
     fn stats_lines() {

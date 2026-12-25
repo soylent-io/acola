@@ -1901,9 +1901,19 @@ mod tests {
 
     /// The agent's side of the next extra lane: its number and link.
     fn agent_lane(conns: &LaneConns) -> (u32, Link) {
-        let c = conns.recv_timeout(Duration::from_secs(10)).unwrap();
-        let mut r = c.try_clone().unwrap();
-        let n = acola_link::lanes::read_connect(&mut r, &LANE_TOKEN).unwrap();
+        join_lane(asked_lane(conns))
+    }
+
+    /// The next extra lane's CONNECT, not answered yet.
+    fn asked_lane(conns: &LaneConns) -> (u32, std::os::unix::net::UnixStream) {
+        let mut c = conns.recv_timeout(Duration::from_secs(10)).unwrap();
+        let n = acola_link::lanes::read_connect(&mut c, &LANE_TOKEN).unwrap();
+        (n, c)
+    }
+
+    /// Answers a lane's CONNECT: its number and link.
+    fn join_lane((n, c): (u32, std::os::unix::net::UnixStream)) -> (u32, Link) {
+        let r = c.try_clone().unwrap();
         let cfg = Config {
             lane: n,
             ..Config::new(false, codec::Config::default())
@@ -2069,19 +2079,42 @@ mod tests {
         assert_eq!(r.why, ["streamlocal: closed before the agent answered"]);
     }
 
+    /// The build ends while a lane joins: results the agent sent on it are applied.
     #[test]
-    fn no_lanes_after_the_session_ended() {
+    fn results_on_a_lane_answered_after_exit() {
         let t = tree();
-        let (p, _conns) = lane_params(t.path(), true, false);
+        let (p, conns) = lane_params(t.path(), true, false);
         let a = start(p, Box::new(io::sink()), Box::new(io::sink()), || None);
-        // EXIT before the lanes are answered: the client neither waits for them nor tries
-        // the stub.
+        let asked = asked_lane(&conns);
+        let obj = NodeRef::remote(1);
+        a.send(RemoteMsg::Create(NewNode {
+            seq: 1,
+            parent: a.dirs[0].1[0],
+            name: b"new",
+            object: obj,
+            mode: 0o644,
+        }));
+        a.send(RemoteMsg::CloseWrite(CloseWrite {
+            seq: 2,
+            object: obj,
+            content: 7,
+            size: 5,
+            hash: None,
+            delta: None,
+        }));
         a.exit(Some(0), None, vec![]);
-        let started = Instant::now();
-        let r = a.end().lanes.unwrap();
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(r.mechanism, acola_link::lanes::Mechanism::None);
-        assert_eq!(r.why, [acola_link::lanes::ENDED_FIRST]);
+        std::thread::sleep(Duration::from_millis(300));
+        let (_, l) = join_lane(asked);
+        l.handle().send(Job::wdata(acola_link::WDataOut {
+            content: 7,
+            offset: 0,
+            bytes: b"hello".to_vec(),
+        }));
+        l.handle().close();
+        next(&a.rx, "BYE");
+        let outcome = a.end();
+        assert_eq!(outcome.code(), 0, "{:?}", outcome.failures);
+        assert_eq!(std::fs::read(t.path().join("sub/new")).unwrap(), b"hello");
     }
 
     #[test]
