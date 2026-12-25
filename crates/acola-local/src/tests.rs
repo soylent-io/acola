@@ -1392,6 +1392,7 @@ fn close(seq: u64, obj: NodeRef, content: u64, size: u64) -> Op {
             content,
             size,
             hash: None,
+            delta: false,
         },
     }
 }
@@ -3273,6 +3274,7 @@ fn a_hashed_output_that_cannot_be_applied_is_answered() {
             content: 5,
             size: 2 << 20,
             hash: Some([1; 32]),
+            delta: false,
         },
     });
     let r = a.report();
@@ -3495,4 +3497,223 @@ fn the_node_table_lists_the_files_shown() {
     assert_eq!(tree.path_of(f), Some(PathBuf::from("d/e/f")));
     assert_eq!(tree.path_of(tree.root()), Some(PathBuf::new()));
     assert_eq!(tree.path_of(NodeRef::remote(1)), None);
+}
+
+// ---- delta copy-back (delta-copy-back D3) ----
+
+fn random(n: usize, seed: u64) -> Vec<u8> {
+    acola_proto::fuzz::Rng(seed).bytes(n)
+}
+
+/// CLOSE_WRITE of `new` with its hash, asking for a delta.
+fn close_delta(seq: u64, obj: NodeRef, content: u64, new: &[u8]) -> Op {
+    let mut op = close(seq, obj, content, new.len() as u64);
+    if let OpKind::CloseWrite { hash, delta, .. } = &mut op.kind {
+        *hash = Some(*blake3::hash(new).as_bytes());
+        *delta = true;
+    }
+    op
+}
+
+/// The parts of `new` against signature `s`, as the agent finds them.
+fn parts(s: &crate::Sums, new: &[u8]) -> Vec<delta::Part> {
+    use std::io::Write;
+    let ix = delta::Index::new(s.size, s.block, &s.sums).unwrap();
+    let mut f = tempfile::tempfile().unwrap();
+    f.write_all(new).unwrap();
+    let mut parts = Vec::new();
+    delta::scan(&ix, &f, new.len() as u64, &mut |p| {
+        delta::add(&mut parts, p);
+        true
+    })
+    .unwrap();
+    parts
+}
+
+fn ends(r: &crate::Report) -> Vec<(u64, bool)> {
+    r.delta_ends
+        .iter()
+        .map(|e| (e.content, e.refetch))
+        .collect()
+}
+
+/// A 2 MiB `big` in a tree, an applier, and the build's new content of it with 4 KiB inserted
+/// in the middle and 5000 bytes removed near the start: the signature it answered with.
+fn delta_setup(t: &TempDir) -> (Arc<Tree>, Applier, Vec<u8>, crate::Sums) {
+    let old = random(2 << 20, 1);
+    fs::write(t.path().join("big"), &old).unwrap();
+    let mut new = old.clone();
+    new.splice(1 << 20..1 << 20, random(4096, 2));
+    new.drain(300_000..305_000);
+    let (tree, mut a) = applier(t);
+    a.journal(close_delta(1, node(&tree, tree.root(), "big"), 7, &new));
+    let mut r = a.report();
+    assert!(r.hashed.is_empty(), "answered by the signature");
+    assert_eq!(r.signatures.len(), 1);
+    let s = r.signatures.pop().unwrap();
+    assert_eq!((s.content, s.size), (7, old.len() as u64));
+    (tree, a, new, s)
+}
+
+use crate::delta;
+
+#[test]
+fn delta_with_a_block_inserted_and_removed() {
+    let t = TempDir::new();
+    let (_tree, mut a, new, s) = delta_setup(&t);
+    let p = parts(&s, &new);
+    let literal: usize = p.iter().map(|p| p.literal.len()).sum();
+    assert!(literal < 64 << 10, "{literal}");
+    // In two frames, the second first.
+    let half = p.len() / 2;
+    let first: u64 = p[..half]
+        .iter()
+        .map(|x| {
+            let blocks = (x.block..x.block + x.blocks)
+                .map(|b| delta::block_at(s.size, s.block, b).unwrap().1)
+                .sum::<u64>();
+            x.literal.len() as u64 + blocks
+        })
+        .sum();
+    a.delta(7, first, &p[half..]);
+    assert!(fs::read(t.path().join("big")).unwrap() != new);
+    a.delta(7, 0, &p[..half]);
+    assert!(fs::read(t.path().join("big")).unwrap() == new);
+    let r = a.report();
+    assert_eq!(ends(&r), [(7, false)]);
+    assert_eq!(r.outputs.len(), 1);
+    assert!(a.finish().is_empty());
+    assert_eq!(names(t.path()), ["big"]);
+}
+
+#[test]
+fn delta_with_a_corrupted_literal_is_refetched() {
+    let t = TempDir::new();
+    let (_tree, mut a, new, s) = delta_setup(&t);
+    let old = fs::read(t.path().join("big")).unwrap();
+    let mut p = parts(&s, &new);
+    let l = p.iter_mut().find(|p| !p.literal.is_empty()).unwrap();
+    l.literal[0] ^= 1;
+    a.delta(7, 0, &p);
+    // Nothing with the wrong content is placed; the agent is asked for the whole file.
+    assert!(fs::read(t.path().join("big")).unwrap() == old);
+    let r = a.report();
+    assert_eq!(ends(&r), [(7, true)]);
+    assert!(r.outputs.is_empty());
+    // Late DELTA frames are ignored; the whole file comes as WDATA.
+    a.delta(7, 0, &parts(&s, &new));
+    a.data(7, 0, &new[..1000]);
+    a.data(7, 1000, &new[1000..]);
+    assert!(fs::read(t.path().join("big")).unwrap() == new);
+    let r = a.report();
+    assert!(r.delta_ends.is_empty());
+    assert_eq!(r.outputs.len(), 1);
+    assert!(a.finish().is_empty());
+}
+
+#[test]
+fn delta_against_a_changed_base_is_refetched() {
+    let t = TempDir::new();
+    let (_tree, mut a, new, s) = delta_setup(&t);
+    // Changed here after its signature, in place.
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(t.path().join("big"))
+        .unwrap();
+    std::os::unix::fs::FileExt::write_at(&f, b"x", 0).unwrap();
+    a.delta(7, 0, &parts(&s, &new));
+    assert_eq!(ends(&a.report()), [(7, true)]);
+    // The whole file comes; the file changed here is kept, the build's goes beside it.
+    a.data(7, 0, &new);
+    assert!(a.failures()[0].kept);
+    assert_eq!(fs::read(t.path().join("big")).unwrap()[0], b'x');
+    assert!(fs::read(t.path().join("big.acola-build-7")).unwrap() == new);
+}
+
+#[test]
+fn delta_parts_that_do_not_fit_are_refetched() {
+    let t = TempDir::new();
+    for bad in [
+        // Past the base's last block.
+        delta::Part {
+            literal: Vec::new(),
+            block: u64::MAX - 1,
+            blocks: 3,
+        },
+        // Past the content's end.
+        delta::Part {
+            literal: vec![0; 5 << 20],
+            block: 0,
+            blocks: 0,
+        },
+    ] {
+        let (_tree, mut a, new, _s) = delta_setup(&t);
+        a.delta(7, 0, &[bad]);
+        assert_eq!(ends(&a.report()), [(7, true)]);
+        a.data(7, 0, &new);
+        assert!(fs::read(t.path().join("big")).unwrap() == new);
+        a.finish();
+    }
+}
+
+#[test]
+fn delta_of_a_removed_file_ends() {
+    let t = TempDir::new();
+    let (tree, mut a, new, s) = delta_setup(&t);
+    a.journal(unlink(2, tree.root(), "big"));
+    assert_eq!(ends(&a.report()), [(7, false)]);
+    a.delta(7, 0, &parts(&s, &new));
+    assert!(a.finish().is_empty());
+    assert!(names(t.path()).is_empty());
+}
+
+#[test]
+fn delta_only_when_asked_and_with_a_base() {
+    let t = TempDir::new();
+    let old = random(2 << 20, 1);
+    fs::write(t.path().join("big"), &old).unwrap();
+    fs::write(t.path().join("small"), &old[..1000]).unwrap();
+    let new = random(2 << 20, 3);
+    let (tree, mut a) = applier(&t);
+    let root = tree.root();
+    // Not asked.
+    let mut op = close_delta(1, node(&tree, root, "big"), 1, &new);
+    if let OpKind::CloseWrite { delta, .. } = &mut op.kind {
+        *delta = false;
+    }
+    a.journal(op);
+    // A new file: nothing to build on.
+    a.journal(create(2, root, "fresh", 1));
+    a.journal(close_delta(3, NodeRef(R | 1), 2, &new));
+    // A base below 1 MiB.
+    a.journal(close_delta(4, node(&tree, root, "small"), 3, &new));
+    let r = a.report();
+    assert!(r.signatures.is_empty());
+    let have: Vec<_> = r.hashed.iter().map(|h| (h.content, h.have)).collect();
+    assert_eq!(have, [(1, false), (2, false), (3, false)]);
+}
+
+#[test]
+fn delta_over_a_file_renamed_onto_the_base() {
+    // A linker's temporary file, renamed over its output before CLOSE_WRITE arrives.
+    let t = TempDir::new();
+    let old = random(2 << 20, 1);
+    fs::write(t.path().join("out"), &old).unwrap();
+    let mut new = old.clone();
+    new[0] ^= 1;
+    let (tree, mut a) = applier(&t);
+    let root = tree.root();
+    node(&tree, root, "out");
+    a.journal(create(1, root, "out.tmp", 1));
+    a.journal(rename(2, root, "out.tmp", root, "out"));
+    a.journal(close_delta(3, NodeRef(R | 1), 9, &new));
+    let s = a.report().signatures.pop().expect("a signature");
+    let p = parts(&s, &new);
+    let literal: usize = p.iter().map(|p| p.literal.len()).sum();
+    assert_eq!(literal, s.block as usize);
+    a.delta(9, 0, &p);
+    assert!(fs::read(t.path().join("out")).unwrap() == new);
+    assert_eq!(ends(&a.report()), [(9, false)]);
+    assert!(a.finish().is_empty());
+    assert_eq!(names(t.path()), ["out"]);
 }

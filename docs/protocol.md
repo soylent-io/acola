@@ -94,6 +94,7 @@ This build: protocol 1, accepting peers from 1.
 | `0x10` | KEPT_OUTPUTS | kept outputs (D25) |
 | `0x20` | OVERLAY | the overlay mode, and PLAIN when the build runs without it (overlay-mode V1, V5) |
 | `0x40` | PACED_READS | a READ's reply in C2L may come in parts of a chunk and on an extra lane (separate-flows F5) |
+| `0x100` | DELTA | delta copy-back: SIGNATURE, DELTA, DELTA_END (delta-copy-back D3) |
 
 | CPU bit | Name | Meaning |
 |---|---|---|
@@ -105,18 +106,18 @@ Strictly ordered within a direction. Within a class: shortest remaining first, t
 
 | Class | Bulk | Messages | Purpose |
 |---|---|---|---|
-| C0 |  | HELLO, ACK, PING, PONG, BYE, CONNECT, AUTH, RUN, SIGNAL, CACHE_DELTA, INVAL, APPLIED | control: drives the other side's pacing and correctness; tiny |
+| C0 |  | HELLO, ACK, PING, PONG, BYE, CONNECT, AUTH, RUN, SIGNAL, CACHE_DELTA, INVAL, APPLIED, DELTA_END | control: drives the other side's pacing and correctness; tiny |
 | C1 |  | DIR, ENTRY, ATTR, VALID, ERR | demand metadata: a process is blocked; metadata unblocks further lookups |
 | C2 |  | DATA | demand data: a process is blocked |
 | C2L | yes |  | demand data too large to send whole: DATA answering a READ, paced, cut into bulk frames with PACED_READS (separate-flows F5) |
 | C3 | yes | DIR, PLAN | predicted metadata: cheapest bytes, highest hit value |
-| C4 | yes | DATA | predicted data within the horizon (D12) |
+| C4 | yes | DATA, SIGNATURE | predicted data within the horizon (D12) |
 | C5 | yes |  | speculative: pushes below the confidence threshold, only into idle bandwidth; the predictor demotes C4 pushes here |
 | U0 |  | HELLO, ACK, PING, PONG, BYE, AUTH, EXIT, PLAIN | control |
 | U1 |  | IO, GETDIR, LOOKUP, GETATTR, READ, PROMOTE, VALIDATE | demand: a process is blocked, or the user watches its output (D21) |
 | U2 |  | TOUCH, HAVE, DECLINE | hints: steer pushes; worthless when late, harmless when lost |
 | U3 | yes | CREATE, MKDIR, SYMLINK, LINK, UNLINK, RMDIR, RENAME, SETATTR, CLOSE_WRITE | journal: ordered, small |
-| U4 | yes | WDATA | result data: drains when demand is idle, and at the end |
+| U4 | yes | WDATA, DELTA | result data: drains when demand is idle, and at the end |
 
 ## Messages, local → remote
 
@@ -141,6 +142,8 @@ Strictly ordered within a direction. Within a class: shortest remaining first, t
 | `0x14` | ERR | C1 | `ErrReply` | yes |
 | `0x18` | DATA | C2 or C4 | `Data` | yes |
 | `0x20` | PLAN | C3 | `Plan` | yes |
+| `0x38` | SIGNATURE | C4 | `Signature` | no |
+| `0x39` | DELTA_END | C0 | `DeltaEnd` | no |
 
 ### 0x01 HELLO
 
@@ -376,6 +379,30 @@ Class C3, body `Plan`.
 |---|---|---|
 | `items` | list of [`PlanItem`](#planitem) |  |
 
+### 0x38 SIGNATURE
+
+The answer to a CLOSE_WRITE that asked for a delta, when the content replaces a client file (delta-copy-back D3): the file's block sums.
+
+Class C4, body `Signature`.
+
+| Field | Encoding | Notes |
+|---|---|---|
+| `content` | u64 |  |
+| `size` | u64 | The client file's size. |
+| `block` | u32 | Block size; the last block may be shorter. |
+| `sums` | bytes | Per block: the rolling sum (4 bytes, little-endian), then 16 bytes of BLAKE3. |
+
+### 0x39 DELTA_END
+
+The client is done with a delta: placed, dropped, or `refetch` (the result did not match its hash, or the client file changed): the agent then sends the whole file.
+
+Class C0, body `DeltaEnd`.
+
+| Field | Encoding | Notes |
+|---|---|---|
+| `content` | u64 |  |
+| `refetch` | bool |  |
+
 ## Messages, remote → local
 
 | Code | Message | Class | Body | Required |
@@ -408,6 +435,7 @@ Class C3, body `Plan`.
 | `0x37` | SETATTR | U3 | `SetAttr` | yes |
 | `0x38` | CLOSE_WRITE | U3 | `CloseWrite` | yes |
 | `0x40` | WDATA | U4 | `WData` | yes |
+| `0x48` | DELTA | U4 | `Delta` | no |
 
 ### 0x01 HELLO
 
@@ -724,6 +752,12 @@ Class U3, body `CloseWrite`.
 | `size` | u64 |  |
 | `hash` | option of [u8; 32] | BLAKE3 of the content, for files of 1 MiB or more (D13). |
 
+Tagged fields:
+
+| Tag | Field | Encoding | Notes |
+|---|---|---|---|
+| 1 | `delta` | bool | The agent takes a delta (delta-copy-back D3): a client file this content replaces is answered with SIGNATURE instead of `have = false`. |
+
 ### 0x40 WDATA
 
 Class U4, body `WData`.
@@ -733,6 +767,18 @@ Class U4, body `WData`.
 | `content` | u64 |  |
 | `offset` | u64 |  |
 | `bytes` | bytes |  |
+
+### 0x48 DELTA
+
+Content as a delta against the client's file (delta-copy-back D3): each piece is literal bytes, then `blocks` blocks of the signature from `block` on.
+
+Class U4, body `Delta`.
+
+| Field | Encoding | Notes |
+|---|---|---|
+| `content` | u64 |  |
+| `offset` | u64 | Where the first piece starts in the content. |
+| `pieces` | list of [`DeltaPiece`](#deltapiece) |  |
 
 ## Records
 
@@ -879,6 +925,16 @@ An applied output, for kept outputs (D25).
 | `content` | u64 | CLOSE_WRITE's content id. |
 | `node` | NodeRef | Local NodeRef after the apply. |
 | `version` | u64 | Local version after the apply. |
+
+### DeltaPiece
+
+A piece of DELTA.
+
+| Field | Encoding | Notes |
+|---|---|---|
+| `literal` | bytes |  |
+| `block` | u64 |  |
+| `blocks` | u64 |  |
 
 ### HashAnswer
 

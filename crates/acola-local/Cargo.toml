@@ -18,4 +18,5 @@ blake3.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+acola-proto = { workspace = true, features = ["arbitrary"] }
 tempfile = "3"

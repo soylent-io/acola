@@ -64,8 +64,17 @@ impl Upstream for Router {
             bytes,
         }));
     }
+    fn bulk(&self, msg: &RemoteMsg<'_>) {
+        self.lane(Class::U4).send(Job::message(msg));
+    }
     fn queued(&self, class: Class) -> usize {
         self.lane(class).queued(class)
+    }
+    fn wait_below(&self, class: Class, limit: usize, timeout: Duration) -> bool {
+        self.lane(class).wait_below(class, limit, timeout)
+    }
+    fn link_rate(&self) -> f64 {
+        self.zero.with(|o| o.pacer().link_rate())
     }
 }
 
@@ -212,12 +221,12 @@ impl Shared {
     }
 }
 
-/// A frame on an extra lane: pushed contents (D4), and READ replies, which this agent takes
-/// there as it offers PACED_READS (separate-flows F5).
+/// A frame on an extra lane: pushed contents and signatures (D4), and READ replies, which this
+/// agent takes there as it offers PACED_READS (separate-flows F5).
 fn extra_frame(s: &std::sync::Weak<Shared>, lane: u32, ty: u8, body: &[u8]) -> Result<()> {
     let msg = LocalMsg::decode(ty, body)?;
     match (&msg, s.upgrade().and_then(|s| s.fs.get().cloned())) {
-        (LocalMsg::Data(_), Some(fs)) => {
+        (LocalMsg::Data(_) | LocalMsg::Signature(_), Some(fs)) => {
             fs.on_msg(&msg);
             Ok(())
         }
@@ -303,8 +312,10 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
                 store::cap(hello.store_size),
                 opts.read_only,
                 Arc::new(Router::new(h.clone(), s.extra.clone())),
-                Arc::new(CopyThread::new()?),
+                Arc::new(CopyThread::new("acola-copy")?),
+                Arc::new(CopyThread::new("acola-delta")?),
             );
+            fs.take_deltas(agreed.has(caps::DELTA));
             let _ = s.fs.set(fs);
             let cpus = thread::available_parallelism().map_or(1, |n| n.get());
             let _ = s.fuse_queues.set(fuse_queues(hello.fuse_queues, cpus));

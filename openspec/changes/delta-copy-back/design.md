@@ -13,8 +13,8 @@
   in total over the WAN link while another build of the same tree's sibling worktree ran; most of
   it was the copy-back of the relinked 146 MB test binary (reported by the session that ran it,
   2026-12-21; no `--stats`).
-- [?] How much of a relinked binary, an object file or an archive the rsync algorithm finds in
-  its previous version (task 1.1).
+- [v] A delta sends 0.2% to 15% of the bytes of the large outputs an incremental build
+  changes; a relinked executable alone 36% (task 1.1, Measurements).
 
 ## D1. The algorithm
 
@@ -45,11 +45,15 @@
   0.66 MB, so most such files gain nothing.
 - The base is the file at the output's path when the client answers: the target of an in-place
   rewrite, or the file a new output's name replaces. An output written under a temporary name
-  and renamed later has no base unless a file already has that name. [?] How many large outputs
-  are written under a temporary name (task 1.1).
+  and renamed later has no base unless a file already has that name. [v] Linkers and archivers
+  that write under a temporary name rename it within 7 ms of its close, inside `UPLOAD_DELAY`
+  (100 ms), so the applier already has the final name when CLOSE_WRITE arrives; GNU ld and ar
+  unlink the old file and create a new one, whose base is gone in plain mode (task 1.1).
 - The link-rate rule, as for compression (native-protocol D6): a delta only when the link is
-  slower than the agent can compute it. At several hundred MB/s per core for the rolling
-  checksum (task 1.2 measures it), a LAN or faster link gets whole files.
+  slower than the agent can compute it. The agent's scan runs at 200 to 470 MB/s per
+  core in the worst case (task 1.2), so the delta is used below `DELTA_MAX_RATE` = 100 MB/s of
+  link rate (the pacer's estimate, as for the codec rule): a WAN link gets deltas, a LAN link
+  whole files.
 
 ## D3. Protocol
 
@@ -64,12 +68,32 @@
   size, mtime or ctime differ), it answers with a refetch for that content, and the agent sends
   the whole file as WDATA.
 
+- As built (2026-12-25):
+  - Feature bit `DELTA` = `1 << 8`. The agent asks for a signature with CLOSE_WRITE's tagged
+    field 1 `delta`, set only under `DELTA` and below `DELTA_MAX_RATE`; a client that may build
+    on a file answers with SIGNATURE (local → remote `0x38`, class C4, optional) in place of
+    the `hashed` answer, else with `have = false` as before. Without the field a client sends
+    no signature, so neither side needs the other's link rate.
+  - SIGNATURE: content, the client file's size and block size, and 20 bytes of sums per
+    block. DELTA (remote → local `0x48`, U4, optional): content, the offset of its first
+    piece, and pieces of literal bytes followed by a run of blocks. Each frame carries its
+    offset, so frames on several lanes may arrive in any order.
+  - DELTA_END (local → remote `0x39`, C0, optional) ends every signature once: the file was
+    built and matched its hash, it was dropped (the build removed it), or `refetch`. The agent
+    keeps the upload until then, so the session does not end while a refetch may come; after
+    a refetch, DELTA frames still on the way are ignored and WDATA fills an emptied
+    temporary file.
+
 ## D4. Where the work runs
 
-- The client reads its base once for the signature and once for the copies, on the applier's
-  thread pool, off the thread that applies journal operations (as hashing is now, D13).
+- The client reads its base once for the signature and once for the copies. As built, both
+  run on the applier's thread, where the `keep_same` hash of D13 already runs (the applier has
+  no pool); the signature reads at about 1.4 GB/s on the older Intel Mac (task 1.2), and the
+  base stays open from the signature to the end of the delta.
 - The agent computes the delta off the upload thread, so other files keep moving while a large
-  one is scanned. The staged file or the upper layer's copy is read once.
+  one is scanned. The staged file or the upper layer's copy is read once. As built: one
+  `acola-delta` thread scans in arrival order and queues frames while the upload class holds
+  less than 2 MiB, so a scan never runs far ahead of the link.
 
 ## Alternatives
 
@@ -81,3 +105,56 @@
 - Content-defined chunks with an index on both sides (casync, FastCDC): finds content across
   files and renames, such as the same binary in sibling worktrees, but needs a chunk store on
   both sides. Worth a look if task 1.1 finds that renamed outputs dominate.
+
+## Measurements
+
+### Task 1.1: bytes a delta sends (2026-12-25)
+
+Pairs of consecutive outputs on the development host (Ubuntu 26.04, 16 vCPUs), each pair
+after a one-line change of an error message, compared with
+`rsync -I --no-whole-file --stats NEW OLD-COPY` (rsync 3.5.2, its block size of about √size);
+every reconstruction matched the new file. Outputs of 1 MiB or more that the build changed:
+
+| Project (change) | Outputs changed | Whole | Literal (delta) | Share |
+|---|---|---|---|---|
+| Swift package, debug tests cross-built for macOS (a source of the main module) | 9 | 696.7 MB | 103.2 MB | 14.8% |
+| — its three relinked executables, test binary included | 3 | 261.6 MB | 93.9 MB | 35.9% |
+| — their DWARF in the dSYM bundles | 3 | 422.5 MB | 7.2 MB | 1.7% |
+| — the test bundle (`*.xctest`, what its `.acola` brings back) | 2 | 264.7 MB | 39.4 MB | 14.9% |
+| Rust workspace, `cargo test --no-run` (a source of a mid-level crate) | 8 | 401.8 MB | 18.2 MB | 4.5% |
+| — its test binaries | 4 | 317.2 MB | 17.9 MB | 5.6% |
+| — its rlibs and rmeta | 4 | 84.5 MB | 0.3 MB | 0.4% |
+| C project, Debug, static library and program (one library source) | 2 | 17.0 MB | 0.04 MB | 0.2% |
+
+- The C project's objects stay below 1 MiB; only the archive and the program qualify.
+- Files the build writes under new names (Rust's incremental session directories, 248 MB)
+  have no base and are not counted; they stay on the host with `!target/`.
+- Temporary names, from `strace -f` of the second build: every output of 1 MiB or more written
+  under a temporary name (rustc's and lld's `*.tmpXXXX`, rustc's `temp-archive`, SwiftPM's
+  `.dat.nosync*`; 9 in the Rust build, 5 in the Swift build) was renamed over its final name at
+  most 6.7 ms after its last close. GNU ld and ar (the C project) unlink the old file and create
+  a new one: in the overlay mode and for pulled files the copy-back writes into the client's
+  file, so the base stays; in plain mode the UNLINK reaches the client first and the file comes
+  back whole.
+
+### Task 1.2: speed (2026-12-25)
+
+A throwaway program with D1's algorithm (block size √size, 4-byte rolling sum, BLAKE3 truncated
+to 16 bytes), on 256 MiB of random data, one core:
+
+| Machine | BLAKE3 whole | Signature | Scan, no block matches | Scan, all match | One byte inserted |
+|---|---|---|---|---|---|
+| Development host (16 vCPUs of the many-core host) | 5.8 GB/s | 2.0 GB/s | 470 MB/s | 1.95 GB/s | 1.9 GB/s |
+| Older Intel Mac client | 2.4 GB/s | 1.4 GB/s | 200 MB/s | 1.35 GB/s | 1.0 GB/s |
+
+- No 2-CPU build host is available now: that row is open; the rate is per core, so a second
+  core does not change it.
+- `DELTA_MAX_RATE` = 100 MB/s, half of the slowest worst-case scan measured: on a WAN link
+  (about 6 MB/s) the scan of a 146 MB file takes at most 0.7 s of the 24 s its whole upload
+  takes; on the LAN link (about 1 GB/s) whole files go.
+
+### Task 2.4: smoke suite (2026-12-25)
+
+From the older Intel Mac client to the development host over the WAN link: 0 failed, 0
+skipped. The new check rewrote the first byte of a 2 MiB file on the host; it came back as a
+delta of 1448 literal bytes and matched the build's file.

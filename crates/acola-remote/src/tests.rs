@@ -24,6 +24,8 @@ struct Up {
     wdata: Mutex<Vec<(u64, u64, usize)>>,
     /// What `queued` answers, for every class.
     queued: AtomicUsize,
+    /// What `link_rate` answers.
+    rate: Mutex<f64>,
 }
 
 impl Upstream for Up {
@@ -38,8 +40,21 @@ impl Upstream for Up {
             .unwrap()
             .push((content, offset, bytes.len()));
     }
+    fn bulk(&self, msg: &RemoteMsg<'_>) {
+        self.send(msg);
+    }
     fn queued(&self, _: Class) -> usize {
         self.queued.load(Ordering::SeqCst)
+    }
+    fn wait_below(&self, class: Class, limit: usize, timeout: Duration) -> bool {
+        let below = self.queued(class) < limit;
+        if !below {
+            std::thread::sleep(timeout);
+        }
+        below
+    }
+    fn link_rate(&self) -> f64 {
+        *self.rate.lock().unwrap()
     }
 }
 
@@ -154,6 +169,7 @@ fn setup_spawn(read_only: bool, spawn: Arc<dyn Spawn>, store_cap: u64) -> T {
         read_only,
         up.clone(),
         spawn,
+        Arc::new(Inline),
     );
     T {
         up,
@@ -1211,7 +1227,7 @@ fn a_panic_while_a_copy_ends_drops_its_waiters_and_the_copy() {
 
 #[test]
 fn the_copy_thread_outlives_a_panicking_job() {
-    let copies = crate::fs::CopyThread::new().unwrap();
+    let copies = crate::fs::CopyThread::new("acola-copy").unwrap();
     let (tx, rx) = channel();
     copies.spawn(Box::new(|| panic!("a copy failed")));
     copies.spawn(Box::new(move || tx.send(()).unwrap()));
@@ -2100,4 +2116,224 @@ fn a_lower_version_asked_for_later_is_taken() {
     data_at(&t, r.req, 25, 1_500, 0, true, b"world");
     assert_eq!(now(&rx).unwrap(), b"world");
     assert_eq!(t.fs.getattr(f).unwrap().ctime, 1_500);
+}
+
+// ---- delta copy-back (delta-copy-back D3) ----
+
+fn random(n: usize, seed: u64) -> Vec<u8> {
+    acola_proto::fuzz::Rng(seed).bytes(n)
+}
+
+/// A 2 MiB output written and journaled with the client taking deltas: its CLOSE_WRITE, and
+/// the output.
+fn delta_output(t: &T) -> (acola_proto::CloseWrite, Vec<u8>) {
+    t.fs.take_deltas(true);
+    listed(t, &[]);
+    let new = random(2 << 20, 2);
+    let (_, fh) = write_file(t, "big", &new);
+    t.fs.release(fh);
+    uploads(t);
+    let msgs = t.up.take();
+    let cw = msgs
+        .iter()
+        .find_map(|(ty, b)| match RemoteMsg::decode(*ty, b).unwrap() {
+            RemoteMsg::CloseWrite(c) => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    (cw, new)
+}
+
+/// The client's answer: the signature of `old`.
+fn sign(t: &T, content: u64, old: &[u8]) {
+    let mut f = tempfile::tempfile().unwrap();
+    std::io::Write::write_all(&mut f, old).unwrap();
+    let block = acola_local::delta::block_size(old.len() as u64);
+    let sums = acola_local::delta::signature(&f, old.len() as u64, block, &|| false)
+        .unwrap()
+        .unwrap();
+    t.fs.on_msg(&LocalMsg::Signature(acola_proto::Signature {
+        content,
+        size: old.len() as u64,
+        block,
+        sums: &sums,
+    }));
+}
+
+/// The content the DELTA frames sent build from `old`, and their literal bytes.
+fn rebuilt(t: &T, old: &[u8], size: usize) -> (Vec<u8>, usize) {
+    let block = acola_local::delta::block_size(old.len() as u64);
+    let mut out = vec![0; size];
+    let mut literal = 0;
+    for (ty, b) in t.up.take() {
+        let RemoteMsg::Delta(d) = RemoteMsg::decode(ty, &b).unwrap() else {
+            continue;
+        };
+        let mut at = d.offset as usize;
+        for p in d.pieces {
+            out[at..at + p.literal.len()].copy_from_slice(p.literal);
+            at += p.literal.len();
+            literal += p.literal.len();
+            if p.blocks > 0 {
+                let (from, len) =
+                    acola_local::delta::span(old.len() as u64, block, p.block, p.blocks).unwrap();
+                let (from, len) = (from as usize, len as usize);
+                out[at..at + len].copy_from_slice(&old[from..from + len]);
+                at += len;
+            }
+        }
+    }
+    (out, literal)
+}
+
+fn delta_end(t: &T, content: u64, refetch: bool) {
+    t.fs.on_msg(&LocalMsg::DeltaEnd(acola_proto::DeltaEnd {
+        content,
+        refetch,
+    }));
+}
+
+#[test]
+fn a_signature_is_answered_with_a_delta() {
+    let t = setup();
+    let (cw, new) = delta_output(&t);
+    assert_eq!(cw.delta, Some(true));
+    // The client's file: the output with a block at the start and 1000 bytes in the middle
+    // that it lacks, so its blocks match at shifted offsets.
+    let mut old = new.clone();
+    old.splice(0..0, random(5000, 3));
+    old.drain(1_000_000..1_001_000);
+    sign(&t, cw.content, &old);
+    let (out, literal) = rebuilt(&t, &old, new.len());
+    assert!(out == new);
+    assert!(literal < 64 << 10, "{literal}");
+    assert!(t.up.wdata.lock().unwrap().is_empty());
+    assert!(!t.fs.results_done(), "waits for DELTA_END");
+    delta_end(&t, cw.content, false);
+    assert!(t.fs.results_done());
+    let s = t.fs.stats();
+    assert_eq!((s.delta_files, s.delta_bytes), (1, literal as u64));
+    assert_eq!(s.delta_saved, (new.len() - literal) as u64);
+    assert_eq!(s.upload_bytes, 0);
+}
+
+#[test]
+fn a_refetch_sends_the_whole_file() {
+    let t = setup();
+    let (cw, new) = delta_output(&t);
+    sign(&t, cw.content, &new);
+    let (out, literal) = rebuilt(&t, &new, new.len());
+    assert!(out == new);
+    assert_eq!(literal, 0);
+    delta_end(&t, cw.content, true);
+    assert!(!t.fs.results_done());
+    uploads(&t);
+    assert_eq!(t.fs.stats().upload_bytes, 2 << 20);
+    assert_eq!(t.fs.stats().delta_refetched, 1);
+    assert!(t.fs.results_done());
+}
+
+#[test]
+fn no_signature_sends_wdata() {
+    let t = setup();
+    let (cw, _) = delta_output(&t);
+    t.fs.on_msg(&LocalMsg::Applied(Applied {
+        seq: 0,
+        errors: vec![],
+        outputs: vec![],
+        hashed: vec![HashAnswer {
+            content: cw.content,
+            have: false,
+        }],
+    }));
+    // A late signature changes nothing.
+    sign(&t, cw.content, &random(2 << 20, 2));
+    uploads(&t);
+    assert_eq!(t.fs.stats().upload_bytes, 2 << 20);
+    assert_eq!(t.fs.stats().delta_files, 0);
+    assert!(t.fs.results_done());
+}
+
+#[test]
+fn a_signature_that_does_not_fit_sends_wdata() {
+    let t = setup();
+    let (cw, _) = delta_output(&t);
+    t.fs.on_msg(&LocalMsg::Signature(acola_proto::Signature {
+        content: cw.content,
+        size: 2 << 20,
+        block: 1024,
+        sums: &[0; 20],
+    }));
+    assert!(t.up.take().is_empty());
+    uploads(&t);
+    assert_eq!(t.fs.stats().upload_bytes, 2 << 20);
+    assert!(t.fs.results_done());
+}
+
+#[test]
+fn no_delta_on_a_fast_link_or_without_the_feature() {
+    let t = setup();
+    *t.up.rate.lock().unwrap() = 1e9;
+    let (cw, _) = delta_output(&t);
+    assert_eq!(cw.delta, None);
+    let t = setup();
+    t.fs.take_deltas(true);
+    t.fs.take_deltas(false);
+    listed(&t, &[]);
+    let (_, fh) = write_file(&t, "big", &random(2 << 20, 2));
+    t.fs.release(fh);
+    uploads(&t);
+    let cw =
+        t.up.take()
+            .iter()
+            .find_map(|(ty, b)| match RemoteMsg::decode(*ty, b).unwrap() {
+                RemoteMsg::CloseWrite(c) => Some((c.hash.is_some(), c.delta)),
+                _ => None,
+            });
+    assert_eq!(cw, Some((true, None)));
+}
+
+#[test]
+fn a_delta_ended_before_its_scan_is_dropped() {
+    // The client dropped the content (the build removed the file) while frames were on the way.
+    let t = setup();
+    let (cw, new) = delta_output(&t);
+    t.up.queued.store(usize::MAX, Ordering::SeqCst);
+    let fs = t.fs.clone();
+    let c = cw.content;
+    let scan = std::thread::spawn(move || {
+        let mut f = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut f, &new).unwrap();
+        let block = acola_local::delta::block_size(new.len() as u64);
+        let sums = acola_local::delta::signature(&f, new.len() as u64, block, &|| false)
+            .unwrap()
+            .unwrap();
+        fs.on_msg(&LocalMsg::Signature(acola_proto::Signature {
+            content: c,
+            size: new.len() as u64,
+            block,
+            sums: &sums,
+        }));
+    });
+    // The scan waits for room in the upload class; DELTA_END stops it.
+    while !t.fs.lock().scanning(c) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    delta_end(&t, c, false);
+    scan.join().unwrap();
+    assert!(t.fs.results_done());
+    assert_eq!(t.fs.stats().delta_files, 0);
+    assert!(t.up.take().is_empty());
+}
+
+#[test]
+fn a_delta_end_before_its_signature_ends_the_upload() {
+    let t = setup();
+    let (cw, new) = delta_output(&t);
+    delta_end(&t, cw.content, false);
+    assert!(t.fs.results_done());
+    // The late signature finds nothing to scan.
+    sign(&t, cw.content, &new);
+    assert!(t.up.take().is_empty());
+    assert!(t.fs.results_done());
 }

@@ -154,6 +154,12 @@ protocol! {
             /// Local version after the apply.
             version: u64,
         }
+        /// A piece of DELTA.
+        DeltaPiece<'a> {
+            literal: &'a [u8],
+            block: u64,
+            blocks: u64,
+        }
         /// The answer to a CLOSE_WRITE that carried a hash (D13).
         HashAnswer {
             content: u64,
@@ -366,6 +372,23 @@ protocol! {
             /// Answers to CLOSE_WRITEs with a hash, each once.
             hashed: Vec<HashAnswer>,
         }
+        /// The answer to a CLOSE_WRITE that asked for a delta, when the content replaces a
+        /// client file (delta-copy-back D3): the file's block sums.
+        Signature<'a> {
+            content: u64,
+            /// The client file's size.
+            size: u64,
+            /// Block size; the last block may be shorter.
+            block: u32,
+            /// Per block: the rolling sum (4 bytes, little-endian), then 16 bytes of BLAKE3.
+            sums: &'a [u8],
+        }
+        /// The client is done with a delta: placed, dropped, or `refetch` (the result did not
+        /// match its hash, or the client file changed): the agent then sends the whole file.
+        DeltaEnd {
+            content: u64,
+            refetch: bool,
+        }
         ErrReply {
             req: u64,
             /// Linux errno.
@@ -499,12 +522,23 @@ protocol! {
             content: u64,
             size: u64,
             /// BLAKE3 of the content, for files of 1 MiB or more (D13).
-            hash: Option<[u8; 32]>,
+            hash: Option<[u8; 32]>;
+            /// The agent takes a delta (delta-copy-back D3): a client file this content
+            /// replaces is answered with SIGNATURE instead of `have = false`.
+            1 => delta: bool,
         }
         WData<'a> {
             content: u64,
             offset: u64,
             bytes: &'a [u8],
+        }
+        /// Content as a delta against the client's file (delta-copy-back D3): each piece is
+        /// literal bytes, then `blocks` blocks of the signature from `block` on.
+        Delta<'a> {
+            content: u64,
+            /// Where the first piece starts in the content.
+            offset: u64,
+            pieces: Vec<DeltaPiece<'a>>,
         }
         /// The build runs without the overlay (overlay-mode V1, V5): results after
         /// journal operation `after` need not be synced before they are confirmed.
@@ -548,6 +582,8 @@ protocol! {
         /// C2 when it answers a READ, C4 when pushed (the predictor may demote it to C5).
         0x18 DATA Data(Data<'a>) [C2 | C4] required;
         0x20 PLAN Plan(Plan) [C3] required;
+        0x38 SIGNATURE Signature(Signature<'a>) [C4] optional;
+        0x39 DELTA_END DeltaEnd(DeltaEnd) [C0] optional;
     }
 
     /// Messages from the remote side (the agent) to the local side (acola).
@@ -583,5 +619,6 @@ protocol! {
         0x37 SETATTR SetAttr(SetAttr) [U3] required;
         0x38 CLOSE_WRITE CloseWrite(CloseWrite) [U3] required;
         0x40 WDATA WData(WData<'a>) [U4] required;
+        0x48 DELTA Delta(Delta<'a>) [U4] optional;
     }
 }
