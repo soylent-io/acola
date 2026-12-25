@@ -51,9 +51,9 @@
 - Task 1.5 adds two corrections, without which a reply paced after idle is slower than sent whole:
   - Trains: the frames sent from idle form a train; its rate is the bytes acknowledged over the
     time between its first and its later ACKs, for at most one round trip, once 64 KiB are
-    acknowledged. It counts as a delivery-rate sample (it may raise the estimate, as app-limited
-    samples do) and is the path rate F5's budget uses. A whole reply's train measures the
-    bottleneck; a paced one its pacing rate, which start-up's gain of 2 doubles per reply.
+    acknowledged. It is a delivery-rate sample, kept whether or not the sender was app-limited;
+    F5's budget uses the larger estimate of the session's lanes. A whole reply's train measures
+    the bottleneck; a paced one its pacing rate, which start-up's gain of 2 doubles per reply.
   - Frame time: a round trip longer than the minimum by up to one bulk frame's real time (8 KiB is
     22 ms at 0.37 MB/s, beyond D5's 4 ms) is no queue while the lane has at most a BDP in flight.
     Before, every RTT sample on the slow path read as a queue and pacing ran at 0.9×. Counting the
@@ -83,7 +83,7 @@
   on F2's lane, paced (F3), and cut into bulk frames of 8–256 KiB by the path's rate) unless it is
   at most 64 KiB, or the data replies outstanding with it take at most 50 ms at the path's
   estimated rate (task 1.5). Outstanding: bytes in flight and queued as replies, on both lanes.
-  The rate is the larger of the lanes' path rates (F3); before any estimate, 6 MB/s on a WAN and
+  The rate is the larger of the lanes' delivery-rate estimates (F3); before any estimate, 6 MB/s on a WAN and
   1 GB/s on a LAN (D6's priors). The whole READ goes one way, never split between the classes.
 - The size decides, not whether a process waits: the agent reads ahead in chunks of 256 KiB, up to
   32 at once, so read-ahead is always large except for a file's tail. Rejected: a read-ahead flag
@@ -92,8 +92,8 @@
 - All frames of one reply use one lane and keep their order (D7's rule for one READ). Replies on
   the bulk lane may arrive before or after INVAL and other replies on lane 0; DATA carries its
   version. [v] An older reply arriving late does not take a file back to its old version: the agent
-  takes a reply's version only when it is newer (versions are ctimes), and stores no chunk of an
-  older one, whose readers ask again (task 2.1, 2026-12-25, `acola-remote` test
+  takes a reply's version only when it is newer (versions are ctimes), and its store keeps a
+  chunk's newer version over an older reply or push, whose readers ask again (task 2.1, 2026-12-25, `acola-remote` test
   `an_older_reply_after_a_newer_one_keeps_the_newer_version`). The agent has no handler for INVAL
   yet: it learns a newer version only from replies and listings, so the test has a newer reply
   come first.

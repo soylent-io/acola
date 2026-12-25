@@ -30,6 +30,7 @@ struct Shared {
     /// Wakes who waits for room in a class: the writer cut a frame, a discard, or the stop.
     room: Condvar,
     start: Instant,
+    lane: u32,
 }
 
 impl Shared {
@@ -106,7 +107,7 @@ impl Handle {
 
     /// The lane's number.
     pub fn lane(&self) -> u32 {
-        self.0.lock().out.lane()
+        self.0.lane
     }
 
     /// The lane has stopped: the peer closed it, or it failed.
@@ -152,6 +153,7 @@ impl Link {
             cv: Condvar::new(),
             room: Condvar::new(),
             start: Instant::now(),
+            lane: cfg.lane,
         });
         let handle = Handle(shared.clone());
         let mut inbound = Inbound::new(cfg.codec.measure)?;

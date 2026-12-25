@@ -63,6 +63,9 @@ impl LaneSet {
     }
 }
 
+/// The classes of READ replies: whole, and as bulk (separate-flows F5).
+pub const REPLIES: [Class; 2] = [Class::C2, Class::C2L];
+
 /// Routes bulk messages of one side over its extra lanes, the rest over lane 0.
 #[derive(Clone)]
 pub struct Router {
@@ -84,9 +87,7 @@ impl Router {
         }
         .unwrap_or_else(|| self.zero.clone())
     }
-}
 
-impl Router {
     /// The lanes that are up, lane 0 first.
     fn running(&self) -> Vec<Handle> {
         let mut all = vec![self.zero.clone()];
@@ -98,18 +99,18 @@ impl Router {
     /// whole in C2 (separate-flows F5): the least-filled extra lane when the peer takes parts
     /// there (`parts`), else lane 0.
     pub fn reply(&self, length: u64, parts: bool) -> Option<Handle> {
-        let (mut outstanding, mut rate) = (0, None::<f64>);
+        let (mut outstanding, mut rate, mut rtt) = (0, None, None);
         for h in self.running() {
             h.with(|o| {
                 let p = o.pacer();
                 outstanding += p.in_flight();
-                outstanding += (o.queued(Class::C2) + o.queued(Class::C2L)) as u64;
-                if let Some(r) = p.path_rate() {
-                    rate = Some(rate.map_or(r, |m| m.max(r)));
+                outstanding += REPLIES.map(|c| o.queued(c)).iter().sum::<usize>() as u64;
+                rate = crate::pace::larger_rate(rate, p.rate());
+                if h.lane() == 0 {
+                    rtt = p.rtt();
                 }
             });
         }
-        let rtt = self.zero.with(|o| o.pacer().rtt());
         if !crate::pace::reply_is_bulk(length, outstanding, rate, rtt) {
             return None;
         }
@@ -119,18 +120,38 @@ impl Router {
 
     /// The lane numbered `lane` if it is up, else lane 0.
     pub fn numbered(&self, lane: u32) -> Handle {
-        self.running()
-            .into_iter()
-            .find(|h| h.lane() == lane)
-            .unwrap_or_else(|| self.zero.clone())
+        let found = (lane != 0)
+            .then(|| {
+                self.extra
+                    .handles()
+                    .into_iter()
+                    .find(|h| h.lane() == lane && !h.stopped())
+            })
+            .flatten();
+        found.unwrap_or_else(|| self.zero.clone())
     }
 
-    /// Bytes of READ replies queued on all lanes, in C2 and C2L.
-    pub fn replies_queued(&self) -> usize {
-        self.running()
-            .iter()
-            .map(|h| h.queued(Class::C2) + h.queued(Class::C2L))
-            .sum()
+    /// Waits up to `timeout` for READ replies queued in C2 and C2L on all lanes to be fewer
+    /// than `limit` bytes; true when they are. Waits on the lane and class holding the most.
+    pub fn wait_replies(&self, limit: usize, timeout: std::time::Duration) -> bool {
+        let mut total = 0;
+        let mut most: Option<(Handle, Class, usize)> = None;
+        for h in self.running() {
+            for c in REPLIES {
+                let q = h.queued(c);
+                total += q;
+                if most.as_ref().is_none_or(|m| q > m.2) {
+                    most = Some((h.clone(), c, q));
+                }
+            }
+        }
+        if total < limit {
+            return true;
+        }
+        if let Some((h, c, q)) = most {
+            h.wait_below(c, q, timeout);
+        }
+        false
     }
 }
 

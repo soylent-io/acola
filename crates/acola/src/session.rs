@@ -350,16 +350,12 @@ impl Transport for Out {
                 break Err(session_ending());
             }
             // Replies in both classes, on every lane (separate-flows F5).
-            if self.lanes.replies_queued() < DATA_ROOM {
+            if self
+                .lanes
+                .wait_replies(DATA_ROOM, Duration::from_millis(50))
+            {
                 break Ok(());
             }
-            let queued = self.lanes.zero.queued(Class::C2);
-            let other = self.lanes.replies_queued().saturating_sub(queued);
-            self.lanes.zero.wait_below(
-                Class::C2,
-                DATA_ROOM.saturating_sub(other).max(1),
-                Duration::from_millis(10),
-            );
         };
         self.room.leave();
         r
@@ -378,38 +374,32 @@ impl Transport for Out {
     }
 
     fn send_reply(&self, msg: &LocalMsg<'_>, reply: Reply) -> io::Result<()> {
-        let parts = self.parts.load(Ordering::Relaxed);
-        let (Some(lane), Some(job)) = (reply.0, bulk_reply(msg, parts)) else {
+        let (Some(lane), LocalMsg::Data(d)) = (reply.0, msg) else {
             return Transport::send(self, msg);
         };
+        let job = match self.parts.load(Ordering::Relaxed) {
+            true => cut_reply(d),
+            false => job_for(msg),
+        };
         self.note(msg, Class::C2L);
-        self.lanes.numbered(lane).send(job);
+        self.lanes.numbered(lane).send(job.with_class(Class::C2L));
         Ok(())
     }
 }
 
-/// A piece of a READ's reply as bulk (C2L), in order among its READ's pieces (D7): cut into
-/// frames when the peer takes parts (PACED_READS), else whole (separate-flows F5).
-fn bulk_reply(msg: &LocalMsg<'_>, parts: bool) -> Option<Job> {
-    let LocalMsg::Data(d) = msg else {
-        return None;
-    };
-    let key = d.req.unwrap_or(PUSH_KEY);
-    let job = if parts {
-        Job::data(DataOut {
-            req: d.req,
-            node: d.node,
-            version: d.version,
-            offset: d.offset,
-            eof: d.eof,
-            raw: d.raw,
-            bytes: d.bytes.to_vec(),
-        })
-        .in_order(key)
-    } else {
-        Job::ordered(msg, key)
-    };
-    Some(job.with_class(Class::C2L))
+/// A piece of a READ's reply cut into frames, for a peer that takes parts (PACED_READS), in
+/// order among its READ's pieces (D7, separate-flows F5).
+fn cut_reply(d: &Data<'_>) -> Job {
+    Job::data(DataOut {
+        req: d.req,
+        node: d.node,
+        version: d.version,
+        offset: d.offset,
+        eof: d.eof,
+        raw: d.raw,
+        bytes: d.bytes.to_vec(),
+    })
+    .in_order(d.req.unwrap_or(PUSH_KEY))
 }
 
 /// What EXIT brought.
@@ -904,9 +894,9 @@ fn run_with(
     // reads waiting for room give up, and what was queued goes.
     room.closing.store(true, Ordering::SeqCst);
     // Wakes the reads waiting for room now; they see the session ending.
-    h.discard(Class::C2);
-    for e in extra.set.handles() {
-        e.discard(Class::C2L);
+    for c in acola_link::lanes::REPLIES {
+        h.discard(c);
+        extra.set.handles().iter().for_each(|e| e.discard(c));
     }
     let pool = lock(&pool).take();
     drop(pool);
@@ -1143,8 +1133,8 @@ mod tests {
         assert!(old_agent_warning(&with(caps::OVERLAY), true).is_none());
     }
 
-    /// separate-flows 2.1: a peer without PACED_READS gets a bulk reply's pieces whole; with
-    /// it, cut into frames; in order either way.
+    /// separate-flows 2.1: a peer without PACED_READS gets a bulk reply's pieces whole (as
+    /// `job_for`); with it, cut into frames.
     #[test]
     fn a_bulk_reply_is_cut_only_for_a_peer_that_takes_parts() {
         use acola_link::sched::Scheduler;
@@ -1158,14 +1148,16 @@ mod tests {
             raw: false,
             bytes: &bytes,
         });
-        for (parts, frames) in [(false, 1), (true, 7)] {
+        let LocalMsg::Data(d) = &msg else {
+            unreachable!()
+        };
+        for (job, frames) in [(job_for(&msg), 1), (cut_reply(d), 7)] {
             let mut s = Scheduler::new();
-            s.push(bulk_reply(&msg, parts).unwrap());
+            s.push(job.with_class(Class::C2L));
             let got: Vec<_> = std::iter::from_fn(|| s.pop(|_| true, 16 << 10)).collect();
-            assert_eq!(got.len(), frames, "parts {parts}");
+            assert_eq!(got.len(), frames);
             assert!(got.iter().all(|p| p.class == Class::C2L));
         }
-        assert!(bulk_reply(&LocalMsg::Bye(Bye {}), true).is_none());
     }
 
     #[derive(Clone, Default)]

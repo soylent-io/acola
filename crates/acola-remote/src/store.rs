@@ -112,14 +112,22 @@ impl Store {
         self.chunks.get(&key).is_some_and(|c| c.version == version)
     }
 
+    /// Keeps `bytes` unless a newer version of the chunk is there (versions are ctimes): a reply
+    /// may arrive after a newer one on another lane.
     pub fn insert(&mut self, key: Key, version: u64, bytes: Arc<[u8]>) {
-        self.put(key, version, bytes, false);
+        if !self.newer(key, version) {
+            self.put(key, version, bytes, false);
+        }
+    }
+
+    fn newer(&self, key: Key, version: u64) -> bool {
+        self.chunks.get(&key).is_some_and(|c| c.version > version)
     }
 
     /// Inserts pushed bytes unless the chunk is there already or they do not fit without
     /// evicting; copies them only once they are taken.
     pub fn insert_pushed(&mut self, key: Key, version: u64, bytes: &[u8]) -> Result<(), Refused> {
-        if self.contains(key, version) {
+        if self.contains(key, version) || self.newer(key, version) {
             return Err(Refused::Held);
         }
         if self.bytes + bytes.len() as u64 > self.cap {

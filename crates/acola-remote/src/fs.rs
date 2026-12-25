@@ -394,7 +394,8 @@ impl Chunks {
             return None;
         }
         if d.offset == start {
-            self.parts.insert(c, (d.version, Vec::new()));
+            self.parts
+                .insert(c, (d.version, Vec::with_capacity(CHUNK as usize)));
         }
         let (version, bytes) = self.parts.get_mut(&c)?;
         if *version != d.version || start + bytes.len() as u64 != d.offset {
@@ -408,9 +409,7 @@ impl Chunks {
         let (_, bytes) = self.parts.remove(&c)?;
         Some((c, bytes.into()))
     }
-}
 
-impl Chunks {
     /// Every piece the reply carries has arrived. A reply has one piece per chunk from `first`
     /// (from 0 when whole) to its range's end or the file's, whichever is first, in any order.
     fn complete(&self) -> bool {
@@ -1483,10 +1482,8 @@ impl State {
                 // not at the one with eof.
                 let (first, count, complete) = (p.first, p.count, p.complete());
                 if let Some((c, bytes)) = piece {
-                    // A stale chunk would replace a newer one: its waiters ask again.
-                    if !stale {
-                        self.store.insert((ino, c), d.version, bytes);
-                    }
+                    // The store keeps a newer chunk: the waiters of a stale one ask again.
+                    self.store.insert((ino, c), d.version, bytes);
                     self.inflight.remove(&(ino, c));
                     self.wake_chunk(up, (ino, c));
                 }

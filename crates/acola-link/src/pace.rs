@@ -139,8 +139,6 @@ pub struct Pacer {
     train: Option<(Duration, u64)>,
     /// The last frame went when nothing was in flight: its first ACK starts a train.
     from_idle: bool,
-    /// Rates of trains: bytes acknowledged over the time between a train's first and last ACK.
-    train_rate: Filter<f64>,
 }
 
 /// A READ's reply stays whole in C2 up to this size, or while the data replies outstanding with
@@ -159,6 +157,14 @@ pub fn reply_is_bulk(
 ) -> bool {
     let rate = rate.unwrap_or_else(|| prior_rate(rtt));
     length > REPLY_WHOLE && (outstanding + length) as f64 > rate * REPLY_BUDGET.as_secs_f64()
+}
+
+/// The larger of two rates, either of which may be unknown.
+pub fn larger_rate(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// The rate a path of round trip `rtt` usually has: a LAN under 2 ms (D18), else a WAN (D6).
@@ -200,7 +206,6 @@ impl Pacer {
             last_rtt: None,
             train: None,
             from_idle: false,
-            train_rate: Filter::new(true),
         }
     }
 
@@ -212,14 +217,6 @@ impl Pacer {
     /// The delivery rate in bytes per second: the maximum over the last 10 round trips.
     pub fn rate(&self) -> Option<f64> {
         self.max_rate.peek()
-    }
-
-    /// The path's rate: the larger of the delivery rate and the rate of the last trains.
-    pub fn path_rate(&self) -> Option<f64> {
-        match (self.rate(), self.train_rate.peek()) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        }
     }
 
     /// When the last RTT sample came.
@@ -278,11 +275,10 @@ impl Pacer {
         };
         let spacing = Duration::from_secs_f64(ACK_BYTES as f64 / rate).min(ACK_DELAY);
         let own = self.bdp().is_some_and(|b| self.in_flight() as f64 <= b);
-        let frame = if own {
-            cut_time(min).max(Duration::from_secs_f64(self.cut() as f64 / rate))
-        } else {
-            cut_time(min)
-        };
+        let mut frame = cut_time(min);
+        if own {
+            frame = frame.max(Duration::from_secs_f64(self.cut() as f64 / rate));
+        }
         last > min + frame + spacing
     }
 
@@ -428,17 +424,14 @@ impl Pacer {
             Some((t0, a0)) => {
                 let span = now.saturating_sub(t0).as_secs_f64();
                 if received - a0 >= TRAIN_MIN && span > 0.0 {
-                    let rate = (received - a0) as f64 / span;
-                    self.train_rate.insert(now, rate);
-                    if self.rate().is_none_or(|m| rate > m) {
-                        self.max_rate.insert(now, rate);
-                    }
+                    // A train's rate: bytes acknowledged over the time between its first and
+                    // its latest ACK, a delivery-rate sample.
+                    self.max_rate.insert(now, (received - a0) as f64 / span);
                 }
             }
             None if std::mem::take(&mut self.from_idle) => self.train = Some((now, received)),
             None => {}
         }
-        self.train_rate.get(now, window);
         let long = match (self.train, self.rtt()) {
             (Some((t0, _)), Some(rtt)) => now.saturating_sub(t0) > rtt,
             _ => false,
@@ -495,7 +488,7 @@ impl Pacer {
 }
 
 /// A bulk frame's time at the delivery rate (D5).
-fn cut_time(rtt: Duration) -> Duration {
+pub(crate) fn cut_time(rtt: Duration) -> Duration {
     CUT_TIME.min(rtt / 4)
 }
 
@@ -630,9 +623,8 @@ mod tests {
         for k in 1..=16u32 {
             p.on_ack(t0 + 121 * MS + gap * k, u64::from(k) * 16384);
         }
-        let rate = p.path_rate().unwrap();
+        let rate = p.rate().unwrap();
         assert!((rate - 6e6).abs() < 0.01 * 6e6, "{rate}");
-        assert_eq!(p.rate(), Some(rate));
         assert!(p.train.is_none());
     }
 

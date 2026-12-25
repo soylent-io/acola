@@ -75,11 +75,7 @@ impl Job {
 
     /// A whole message that keeps its order among the jobs of `key`, e.g. build output (D21).
     pub fn ordered<'a, M: Message<'a>>(m: &M, key: u64) -> Job {
-        Job {
-            file: Some(key),
-            ordered: true,
-            ..Job::message(m)
-        }
+        Job::message(m).in_order(key)
     }
 
     fn new(class: Class, file: Option<u64>, kind: Kind) -> Job {

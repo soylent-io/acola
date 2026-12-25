@@ -174,11 +174,6 @@ impl Outbound {
         &self.pacer
     }
 
-    /// The lane's number.
-    pub fn lane(&self) -> u32 {
-        self.cfg.lane
-    }
-
     pub fn stats(&self) -> &Stats {
         &self.stats
     }

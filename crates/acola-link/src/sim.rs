@@ -949,7 +949,7 @@ mod tests {
 
     const FILE_CHUNK: u64 = 256 << 10;
     /// Replies up to this are never bulk (F5).
-    const LIMIT: u64 = 64 << 10;
+    const LIMIT: u64 = crate::pace::REPLY_WHOLE;
 
     /// Which replies above [`LIMIT`] are bulk (task 1.5).
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -992,10 +992,7 @@ mod tests {
                 let outstanding = p.in_flight()
                     + (out.queued(Class::C2) + out.queued(Class::C4) + queued) as u64
                     + s.bulk_outstanding;
-                let rate = match (p.path_rate(), s.bulk_rate) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                };
+                let rate = crate::pace::larger_rate(p.rate(), s.bulk_rate);
                 // Size decides per chunk, Budget per READ.
                 let bulk_read = s.rule.bulk(r.length, outstanding, rate, p.rtt());
                 let mut at = r.offset;
@@ -1011,7 +1008,7 @@ mod tests {
                         bytes,
                     };
                     let bulk = match s.rule {
-                        Rule::Size => s.rule.bulk(n as u64, 0, None, None),
+                        Rule::Size => n as u64 > LIMIT,
                         _ => bulk_read,
                     };
                     if s.apart && bulk {
@@ -1067,7 +1064,7 @@ mod tests {
                 }
                 if self.bulk {
                     s.bulk_outstanding = out.pacer().in_flight() + out.queued(Class::C4) as u64;
-                    s.bulk_rate = out.pacer().path_rate();
+                    s.bulk_rate = out.pacer().rate();
                 }
                 return;
             }
@@ -1236,16 +1233,15 @@ mod tests {
             ("large + small", &[LARGE, SMALL], 4, ""),
             ("2 large + small", &[LARGE, LARGE, SMALL], 4, ""),
         ];
+        let (from, to) = (Duration::from_secs(15), Duration::from_secs(45));
         for path @ (rate, rtt, ..) in PATHS {
             // A bulk frame: D5's cut, at least 8 KiB, at the path's rate.
-            let frame = (4 * MS)
-                .min(rtt / 4)
-                .max(Duration::from_secs_f64(8192.0 / rate));
+            let frame = crate::pace::cut_time(rtt)
+                .max(Duration::from_secs_f64(crate::pace::MIN_CUT as f64 / rate));
             let bound = rtt + 25 * MS + 2 * frame;
             for load in loads {
                 for v in [Variant::Paced, Variant::Lanes] {
-                    let sec = Duration::from_secs;
-                    let (line, mut w) = run_window(path, load, v, RULE, sec(15), sec(45));
+                    let (line, mut w) = run_window(path, load, v, Rule::Chosen, from, to);
                     w.sort();
                     let p95 = w[(w.len() - 1) * 95 / 100];
                     assert!(p95 <= bound, "{line}: p95 {p95:?} over {bound:?}");
@@ -1282,14 +1278,11 @@ mod tests {
             println!("path {:.2} MB/s, {} ms", path.0 / 1e6, path.1.as_millis());
             for load in loads {
                 for v in [Variant::Now, Variant::Paced, Variant::Lanes] {
-                    println!("{}", run_load(path, load, v, RULE));
+                    println!("{}", run_load(path, load, v, Rule::Chosen));
                 }
             }
         }
     }
-
-    /// The rule task 1.5 chose.
-    const RULE: Rule = Rule::Chosen;
 
     /// separate-flows task 1.5: serial reads of 64 KiB to 1 MiB, and 1.4's loads with a large
     /// read, under each candidate rule. Run with
@@ -1310,11 +1303,7 @@ mod tests {
             ("256 KiB reads + small", &[SMALL, SMALL], 256, ""),
         ];
         let ms = Duration::from_millis;
-        let rules = [
-            Rule::Size,
-            Rule::Budget(ms(25), 6e6),
-            Rule::Budget(ms(50), 6e6),
-        ];
+        let rules = [Rule::Size, Rule::Budget(ms(25), 6e6), Rule::Chosen];
         for path in PATHS {
             println!("path {:.2} MB/s, {} ms", path.0 / 1e6, path.1.as_millis());
             for load in serial.iter().chain(&bounded) {
