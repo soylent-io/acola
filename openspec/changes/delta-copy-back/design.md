@@ -152,3 +152,9 @@ to 16 bytes), on 256 MiB of random data, one core:
 - `DELTA_MAX_RATE` = 100 MB/s, half of the slowest worst-case scan measured: on a WAN link
   (about 6 MB/s) the scan of a 146 MB file takes at most 0.7 s of the 24 s its whole upload
   takes; on the LAN link (about 1 GB/s) whole files go.
+
+### Task 2.4: smoke suite (2026-12-25)
+
+From the older Intel Mac client to the development host over the WAN link: 0 failed, 0
+skipped. The new check rewrote the first byte of a 2 MiB file on the host; it came back as a
+delta of 1448 literal bytes and matched the build's file.

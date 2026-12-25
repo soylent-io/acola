@@ -10,10 +10,10 @@ suite on a Linux build host.
 
 ## 2. Implementation
 
-- [ ] 2.1 Protocol (D3): HELLO feature, signature in APPLIED's `hashed` answer, DELTA frames and the refetch; verify with wire property tests and compatibility tests both ways (an older peer gets whole files)
-- [ ] 2.2 Client (D2–D4): signature of the base, reconstruction into the temporary file, the hash check, a changed base and a mismatch answered with a refetch; verify with applier unit tests (a block inserted and removed, a changed base, a corrupted literal)
-- [ ] 2.3 Agent (D1, D4): the delta off the upload thread and the link-rate rule; verify with unit tests over a fake upstream (matches at shifted offsets, no signature sends WDATA, a refetch sends WDATA) and `--stats` counters for delta bytes saved
-- [ ] 2.4 The smoke suite on a Linux build host, with a check that a rewritten 2 MiB output whose first byte changed comes back with fewer than 64 KiB of literals: 0 failed
+- [x] 2.1 Protocol (D3): HELLO feature, signature in APPLIED's `hashed` answer, DELTA frames and the refetch; verify with wire property tests and compatibility tests both ways (an older peer gets whole files)
+- [x] 2.2 Client (D2–D4): signature of the base, reconstruction into the temporary file, the hash check, a changed base and a mismatch answered with a refetch; verify with applier unit tests (a block inserted and removed, a changed base, a corrupted literal)
+- [x] 2.3 Agent (D1, D4): the delta off the upload thread and the link-rate rule; verify with unit tests over a fake upstream (matches at shifted offsets, no signature sends WDATA, a refetch sends WDATA) and `--stats` counters for delta bytes saved
+- [x] 2.4 The smoke suite on a Linux build host, with a check that a rewritten 2 MiB output whose first byte changed comes back with fewer than 64 KiB of literals: 0 failed
 
 ## 3. Gate
 
