@@ -319,7 +319,9 @@ acola --forget buildhost
 
 ## Statistics and traces
 
-`--stats` prints after the build's output: transport and cipher, round-trip time and rate, the
+`--stats` prints after the build's output: transport and cipher, the session's connections (the
+ssh connection slot of lane 0 and of the bulk lanes: each session has its own, and a slot left
+idle is taken again by the next session within 10 minutes), round-trip time and rate, the
 build host's clock offset, the
 time the build waited on the network (metadata and data), requests and misses, content-store
 hits, listings and files pushed ahead of the build (and how many pushed files the build read), results sent and skipped, files of
@@ -417,6 +419,11 @@ acola suggests `push_files` patterns; `pull_files` you choose yourself.
   `fuser` release has it (see the workspace `Cargo.toml`); an agent built with it uses one ring
   per reader wherever the host's kernel offers them (Linux 6.14 or later, with the `fuse`
   module's `enable_uring` set by root), and `--stats` gives the rings.
+- Each session has its own connections: lane 0 for control and small reads, and bulk lanes for
+  large reads, pushed contents and results over a second ssh connection, brought up beside lane
+  0's. That one never asks for a password or a touch on the terminal: a host that needs one runs
+  on lane 0 alone. `lanes = N` in a host's entry of `~/.config/acola/config.toml`, or
+  `--lanes N`, sets the number of bulk lanes (1 by default).
 - Standard input is `/dev/null`.
 
 ## Tests

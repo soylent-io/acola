@@ -439,7 +439,10 @@ lowest score goes, the oldest first on a tie. So a small file overtakes a large 
 and a waiting large file gets its turn once its doubled wait outweighs the difference in size.
 The agent's WDATA is cut at D5's bulk size in every class, as are data jobs (DATA pushed by
 `acola bench-link`). The client's READ replies are whole DATA messages of at most a CHUNK each,
-never cut; other messages are never cut either. A demand frame queued at any moment is the next
+never cut; other messages are never cut either. Since change separate-flows (F5), a reply over
+64 KiB whose session's outstanding data replies would take more than 50 ms at the path's rate
+goes in class C2L, between C2 and C3: paced as bulk, and with `PACED_READS` cut into bulk frames
+and sent on a bulk lane. A demand frame queued at any moment is the next
 frame cut, so it waits behind at most the one bulk frame being written [v] (`acola-link` `sched`
 tests, task 3.1, 2026-12-04).
 
@@ -538,7 +541,7 @@ Remote → local:
   keeps the pieces from the last offset 0). A new size at the same version, a change within one
   tick of the ctime, fails with EAGAIN at once: the remote tells a restart only by its new
   version. After 4 pieces a whole READ waits while 4 MiB of DATA replies are queued ahead of
-  the link, so whole READs hold up to those 4 MiB plus about 1 MiB each, not their files. At
+  the link (C2 and C2L, on every lane, since change separate-flows), so whole READs hold up to those 4 MiB plus about 1 MiB each, not their files. At
   most half the pool's threads wait at once, so LOOKUP and GETATTR always find a free one; a
   whole READ past that sends on without waiting, as all of them did before.
   Ranges never wait: they are as long as the remote's readahead (8 MiB at most), and a thread

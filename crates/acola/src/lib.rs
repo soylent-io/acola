@@ -487,6 +487,8 @@ fn run_build(
     // master, shared.
     let shared = reach.launcher(home, host)?;
     let launcher = shared.another()?.unwrap_or(shared);
+    let bulk = launcher.bulk()?;
+    let slots = (launcher.slot(), bulk.as_ref().and_then(Launcher::slot));
     // The agent reports an invalid `.acola`; here it only means the defaults.
     let tree_config = acola_tools::Config::load(&root);
     let tree_config_ok = tree_config.is_ok();
@@ -580,7 +582,7 @@ fn run_build(
         // The bulk lanes' own connection (separate-flows F2), brought up beside lane 0's; with
         // no slot free, lane 0 carries everything. It never prompts and connects within 10 s, so
         // the dial's wait for it is bounded.
-        dial: launcher.bulk()?.map(|bulk| -> lanes::MakeDial {
+        dial: bulk.map(|bulk| -> lanes::MakeDial {
             let b = bulk.clone();
             let warm = std::thread::spawn(move || b.warm());
             let agent = reach.agent().to_string();
@@ -651,6 +653,7 @@ fn run_build(
     }
     if stats {
         let mut lines = stats_lines(&outcome, &launcher);
+        lines.insert(1, connections_line(launcher.transport(), slots));
         match &hints {
             Some((_, r)) => lines.extend(r.stats_lines(&hints::Context {
                 dropped: outcome.stat("waits_dropped"),
@@ -855,6 +858,23 @@ fn clock_line(skew: Option<session::Skew>) -> String {
             k.bound as f64 / 1e9
         ),
         None => "clock: - (not reported by the agent)".into(),
+    }
+}
+
+/// `--stats`: the session's ssh connections, as (lane 0's slot, the bulk lanes' slot)
+/// (separate-flows F1, F2).
+fn connections_line(transport: &str, (zero, bulk): (Option<u32>, Option<u32>)) -> String {
+    let slot = |s: Option<u32>| s.map_or("shared".to_string(), |n| format!("slot {n}"));
+    match transport {
+        "ssh" => format!(
+            "connections: lane 0 on {}, bulk lanes on {}",
+            slot(zero),
+            match bulk {
+                Some(_) => slot(bulk),
+                None => "lane 0 (no slot free)".into(),
+            }
+        ),
+        t => format!("connections: one {t} per lane"),
     }
 }
 
@@ -1324,11 +1344,28 @@ pub fn main() -> ExitCode {
 mod tests {
     use super::{
         Duration, Instant, agent_candidates, breadth_threads, client_path, clock_line,
-        drop_outputs_hint, drop_reasons, exit_or_kill, fuse_line, fuse_queues, fuse_requests_line,
-        install_command, overlay_line, pull_line, session, store_size, tree_outputs,
+        connections_line, drop_outputs_hint, drop_reasons, exit_or_kill, fuse_line, fuse_queues,
+        fuse_requests_line, install_command, overlay_line, pull_line, session, store_size,
+        tree_outputs,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    #[test]
+    fn connections_line_names_the_slots() {
+        assert_eq!(
+            connections_line("ssh", (Some(0), Some(1))),
+            "connections: lane 0 on slot 0, bulk lanes on slot 1"
+        );
+        assert_eq!(
+            connections_line("ssh", (None, None)),
+            "connections: lane 0 on shared, bulk lanes on lane 0 (no slot free)"
+        );
+        assert_eq!(
+            connections_line("connect", (None, None)),
+            "connections: one connect per lane"
+        );
+    }
 
     #[test]
     fn clock_line_gives_the_offset() {

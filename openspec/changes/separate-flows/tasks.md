@@ -15,9 +15,9 @@ measurements over a WAN link between the client VM and the builder VM.
 ## 2. Implementation
 
 - [x] 2.1 Large read replies as bulk (F5), on lane 0 or a bulk lane: the class, cut frames, the `PACED_READS` feature, the agent's chunks built from parts, the client's room over both classes; verify with unit tests: a chunk in parts and out of order across replies, a small read overtaking a large reply, an older reply arriving after INVAL and after a newer one, a whole READ restarted at a new version, a peer without the feature; and with a simulator test of 1.4's load (small reads within RTT + 25 ms + 2 bulk frames with 1 and 2 large reads)
-- [ ] 2.2 Own connections (F1): slots with lock files, an idle slot reused, a held slot never shared, stale locks; verify with acola-link unit tests on the slot choice and an acola test with two concurrent sessions over two masters
-- [ ] 2.3 Control apart from bulk (F2): a bulk lane always, opened in parallel, large replies on it, bulk on lane 0 until it is up; verify with an in-process session test (no bulk data byte on lane 0 once the bulk lane is up) and ssh-lanes' fallback tests updated
-- [ ] 2.4 `--stats`: connections and slots, the new class; `docs/protocol.md` and native-protocol D7 and D9 updated; the smoke suite on a Linux build host: 0 failed
+- [x] 2.2 Own connections (F1): slots with lock files, an idle slot reused, a held slot never shared, stale locks; verify with acola-link unit tests on the slot choice and an acola test with two concurrent sessions over two masters
+- [x] 2.3 Control apart from bulk (F2): a bulk lane always, opened in parallel, large replies on it, bulk on lane 0 until it is up; verify with an in-process session test (no bulk data byte on lane 0 once the bulk lane is up) and ssh-lanes' fallback tests updated
+- [x] 2.4 `--stats`: connections and slots, the new class; `docs/protocol.md` and native-protocol D7 and D9 updated; the smoke suite on a Linux build host: 0 failed
 
 ## 3. Gate
 

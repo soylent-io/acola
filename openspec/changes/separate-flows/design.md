@@ -145,6 +145,20 @@
   serial 256 KiB reads at 212 ms instead of 164 (mean). Reads with read-ahead are not affected:
   their outstanding data is always over budget.
 
+## Implementation checks
+
+- [v] Tasks 2.1–2.4, 2026-12-25: the workspace's tests, clippy and fmt pass on the general Linux
+  build host; the smoke suite from the development Mac to it: 0 failed, 0 skipped, after 2.1 and
+  again after 2.4. `--stats` has a `connections:` line (lane 0's slot and the bulk lanes').
+  One smoke run left 14 slots' masters up for `ControlPersist`, one per connection of its
+  concurrent sessions.
+- [v] An `acola` test sends a 96 MiB READ once two bulk lanes are up: every DATA byte comes on
+  them, in C2L, none on lane 0 (`session` test `a_large_reply_goes_on_a_bulk_lane`). The
+  fallback tests of change ssh-lanes run with the new meaning of `lanes`.
+- [?] Two concurrent sessions over two masters are checked at the launcher (`ssh` test
+  `two_concurrent_launchers_use_two_masters`), not by an `acola` test over real ssh; 3.1 runs them
+  on the VMs.
+
 ## What this does not fix
 
 - A build that reads many small files one after another waits a round trip for each. A Swift
