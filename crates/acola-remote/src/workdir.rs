@@ -161,6 +161,15 @@ pub fn forget(work_root: &Path, id: &[u8; 16]) -> io::Result<bool> {
     }
 }
 
+/// Whether `path` was last modified more than `max_age` before `now`.
+pub(crate) fn older_than(path: &Path, now: SystemTime, max_age: Duration) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| now.duration_since(t).ok())
+        .is_some_and(|age| age > max_age)
+}
+
 pub(crate) fn is_tree_id(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }

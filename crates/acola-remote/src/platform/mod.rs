@@ -44,8 +44,6 @@ pub struct Launch {
     pub quiet: bool,
     /// The same-path request, an argument of the namespace script.
     pub same_path: crate::samepath::Request,
-    /// The build runs in the tree's checkout of a commit, not over FUSE (change git-source G4).
-    pub git: bool,
 }
 
 /// The tree's mount point, below its host directory.
@@ -175,10 +173,7 @@ unsafe fn as_fd3(fd: RawFd) -> io::Result<()> {
 }
 
 /// The script's MODE: `auto` asks for the overlay without a line where the host refuses it.
-fn mode_arg(overlay: bool, quiet: bool, git: bool) -> &'static str {
-    if git {
-        return "git";
-    }
+fn mode_arg(overlay: bool, quiet: bool) -> &'static str {
     match (overlay, quiet) {
         (true, false) => "overlay",
         (true, true) => "auto",
@@ -186,12 +181,12 @@ fn mode_arg(overlay: bool, quiet: bool, git: bool) -> &'static str {
     }
 }
 
-/// The script's arguments after its name, the build's environment and pipes, a process group of
-/// its own and the client's umask.
-fn script_args(cmd: &mut Command, l: &Launch) {
+/// The script's arguments after its name, MODE `mode` or the one `l` asks for, the build's
+/// environment and pipes, a process group of its own and the client's umask.
+fn script_args(cmd: &mut Command, l: &Launch, mode: Option<&str>) {
     cmd.arg(&l.agent)
         .arg(&l.work)
-        .arg(mode_arg(l.overlay, l.quiet, l.git))
+        .arg(mode.unwrap_or(mode_arg(l.overlay, l.quiet)))
         .arg(OsStr::from_bytes(&l.same_path.encode()))
         .arg(&l.cwd)
         .args(&l.argv)
@@ -438,11 +433,10 @@ mod tests {
 
     #[test]
     fn the_mode_taken_by_default_asks_quietly() {
-        assert_eq!(mode_arg(true, false, false), "overlay");
-        assert_eq!(mode_arg(true, true, false), "auto");
-        assert_eq!(mode_arg(true, true, true), "git");
+        assert_eq!(mode_arg(true, false), "overlay");
+        assert_eq!(mode_arg(true, true), "auto");
         assert_eq!(
-            (mode_arg(false, false, false), mode_arg(false, true, false)),
+            (mode_arg(false, false), mode_arg(false, true)),
             ("plain", "plain")
         );
     }

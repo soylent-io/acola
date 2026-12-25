@@ -413,6 +413,14 @@ struct State {
     commit: Option<CommitReply>,
 }
 
+impl Shared {
+    /// A line of acola's on stderr, in order with the build's output.
+    fn say(&self, line: String) {
+        let cost = size_of::<(Stream, Vec<u8>)>() + line.len();
+        self.output.push((Stream::Stderr, line.into_bytes()), cost);
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
     cv: Condvar,
@@ -731,7 +739,6 @@ fn run_with(
     let mut dial = p.dial.filter(|_| p.lanes > 1);
     // A commit: fetched and checked out before RUN, which follows its `.acola`.
     let mut built = None;
-    let mut stopped_before = None;
     if let Some(g) = p.git.take() {
         match git_start(&out, &shared, &h, g, &signal) {
             Ok((b, plan)) => {
@@ -745,7 +752,14 @@ fn run_with(
                 }
                 built = Some(b);
             }
-            Err(why) => stopped_before = Some(why),
+            // The session ends as an EXIT would end it.
+            Err(why) => {
+                lock(&shared.state).exit = Some(Exited {
+                    end: End::Refused(why),
+                    stats: Vec::new(),
+                    waits: None,
+                })
+            }
         }
     }
     let cwd = push_path(&p.tree, &*served, &p.cwd)?;
@@ -762,7 +776,7 @@ fn run_with(
         .map(|f| (f.text(), pull_kind(f.kind)))
         .collect();
     let started = Instant::now();
-    if stopped_before.is_none() {
+    if lock(&shared.state).exit.is_none() {
         out.send(&LocalMsg::Run(Run {
             argv,
             cwd,
@@ -804,7 +818,7 @@ fn run_with(
     let mut forwarded = false;
     let mut gave_up = false;
     let mut lane_failed = None;
-    while g.exit.is_none() && !h.stopped() && stopped_before.is_none() {
+    while g.exit.is_none() && !h.stopped() {
         if let Some((socket, token)) = g.lane_offer.take()
             && let Some(make) = dial.take()
         {
@@ -843,13 +857,10 @@ fn run_with(
         stats,
         waits,
     } = g.exit.take().unwrap_or_else(|| Exited {
-        end: match stopped_before {
-            Some(why) => End::Refused(why),
-            None => End::Lost(lane_failed.unwrap_or_else(|| {
-                link.error()
-                    .unwrap_or_else(|| "the connection ended".into())
-            })),
-        },
+        end: End::Lost(lane_failed.unwrap_or_else(|| {
+            link.error()
+                .unwrap_or_else(|| "the connection ended".into())
+        })),
         stats: Vec::new(),
         waits: None,
     });
@@ -1055,11 +1066,7 @@ fn git_start(
             let plan = (g.plan)(config.as_deref())?;
             // A branch or tag: the commit it named now (G1).
             if built.hash != g.rev.to_ascii_lowercase() {
-                let line = format!("acola: {} is {}\n", g.rev, built.hash);
-                let cost = size_of::<(Stream, Vec<u8>)>() + line.len();
-                shared
-                    .output
-                    .push((Stream::Stderr, line.into_bytes()), cost);
+                shared.say(format!("acola: {} is {}\n", g.rev, built.hash));
             }
             return Ok((built, plan));
         }
@@ -1166,8 +1173,7 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
                 };
                 // Before the build's output, which comes after HELLO.
                 if let Some(w) = skew.and_then(|k| k.warning()) {
-                    let cost = size_of::<(Stream, Vec<u8>)>() + w.len();
-                    s.output.push((Stream::Stderr, w.into_bytes()), cost);
+                    s.say(w);
                 }
             }
         }

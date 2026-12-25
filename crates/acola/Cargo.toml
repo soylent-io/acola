@@ -27,6 +27,9 @@ acola-remote.workspace = true
 [dev-dependencies]
 tempfile = "3"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+acola-remote = { workspace = true, features = ["test-server"] }
+
 # Release packages of the static musl binary (scripts/build-linux.sh; scripts/package.sh puts it in dist/pkg).
 [package.metadata.deb]
 maintainer = "Maxim Khon, soylent.io <https://github.com/soylent-io/acola>"

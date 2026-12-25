@@ -5,21 +5,21 @@
 
 pub mod cred;
 pub mod results;
-#[doc(hidden)]
+#[cfg(any(test, feature = "test-server"))]
 pub mod test_server;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use cred::{Askpass, Credential};
+
+use crate::lanes::private_dir;
 
 /// Caches and refs unused this long go (G3).
 pub const MAX_AGE: Duration = crate::workdir::MAX_AGE;
@@ -50,21 +50,7 @@ pub fn cache_name(url: &str) -> String {
 
 /// `HOST[:PORT]` of an `https://` URL with no user or password; an error says what is wrong.
 pub fn server_of(url: &str) -> Result<&str, String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| format!("{url}: not an https:// URL"))?;
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-    if authority.contains('@') {
-        return Err(format!("{url}: a URL with a user or password is refused"));
-    }
-    if authority.is_empty()
-        || authority
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(format!("{url}: no server"));
-    }
-    Ok(authority)
+    acola_proto::git::server_of(url).map_err(|why| format!("{url}: {why}"))
 }
 
 /// A full commit hash: 40 or 64 hex digits.
@@ -221,7 +207,6 @@ pub struct Creds<'a> {
     server: String,
     asker: &'a mut dyn Asker,
     held: Option<Arc<Credential>>,
-    asked: bool,
 }
 
 impl<'a> Creds<'a> {
@@ -230,7 +215,6 @@ impl<'a> Creds<'a> {
             server: server.to_string(),
             asker,
             held: None,
-            asked: false,
         }
     }
 
@@ -243,26 +227,17 @@ impl<'a> Creds<'a> {
         loop {
             match f(self.held.as_ref()) {
                 Ok(v) => return Ok(v),
-                Err(e) if e.auth && !self.asked => {
-                    self.asked = true;
+                // Asked once: an answer is kept, and no answer ends here.
+                Err(e) if e.auth && self.held.is_none() => {
                     self.held = self.asker.ask(&self.server).map(Arc::new);
                     if self.held.is_none() {
                         return Err(no_access(&self.server, false));
                     }
                 }
-                Err(e) if e.auth => return Err(no_access(&self.server, self.held.is_some())),
+                Err(e) if e.auth => return Err(no_access(&self.server, true)),
                 Err(e) => return Err(e.text),
             }
         }
-    }
-
-    /// Overwrites the credential (G7): before the build starts.
-    pub fn drop_credential(&mut self) {
-        self.held = None;
-    }
-
-    pub fn asked(&self) -> bool {
-        self.asked
     }
 }
 
@@ -279,55 +254,26 @@ fn no_access(server: &str, rejected: bool) -> String {
     )
 }
 
-/// A held `flock`, released when dropped.
-struct Lock {
-    _file: File,
-}
-
-fn lock(path: &Path, exclusive: bool, wait: bool) -> io::Result<Option<Lock>> {
-    let f = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)?;
-    let op = (if exclusive {
-        libc::LOCK_EX
-    } else {
-        libc::LOCK_SH
-    }) | if wait { 0 } else { libc::LOCK_NB };
-    // SAFETY: a valid descriptor.
-    if unsafe { libc::flock(f.as_raw_fd(), op) } != 0 {
-        let e = io::Error::last_os_error();
-        return match e.raw_os_error() {
-            Some(libc::EWOULDBLOCK) if !wait => Ok(None),
-            _ => Err(e),
-        };
+/// The exclusive lock at `path`, held while the file is; none when `wait` is false and another
+/// holds it.
+fn lock(path: &Path, wait: bool) -> io::Result<Option<File>> {
+    let f = crate::workdir::open_lock_at(path)?;
+    if wait {
+        f.lock()?;
+        return Ok(Some(f));
     }
-    Ok(Some(Lock { _file: f }))
-}
-
-fn private_dir(dir: &Path) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-}
-
-/// Bytes below `dir`.
-fn du(dir: &Path) -> u64 {
-    let mut n = 0;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            match e.metadata() {
-                Ok(m) if m.is_dir() => stack.push(e.path()),
-                Ok(m) => n += m.len(),
-                Err(_) => {}
-            }
-        }
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
     }
-    n
+}
+
+/// Packs in `pack`, by name, and their sizes.
+fn packs(pack: &Path) -> std::collections::BTreeMap<OsString, u64> {
+    (fs::read_dir(pack).into_iter().flatten().flatten())
+        .filter_map(|e| Some((e.file_name(), e.metadata().ok()?.len())))
+        .collect()
 }
 
 /// A repository's cache, locked while it fetches.
@@ -336,7 +282,7 @@ pub struct Cache {
 }
 
 /// What a fetch did (G9).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Fetched {
     pub hash: String,
     /// Bytes added to the cache; none when the commit was there.
@@ -384,64 +330,72 @@ impl Cache {
         rev: &str,
         creds: &mut Creds,
     ) -> Result<Fetched, String> {
-        let _lock = lock(&self.lock_path(), true, true).map_err(|e| format!("cache lock: {e}"))?;
+        let _lock = lock(&self.lock_path(), true).map_err(|e| format!("cache lock: {e}"))?;
         self.ensure(git, url)?;
         let start = Instant::now();
-        let server = server_of(url)?.to_string();
-        let objects = self.dir.join("objects");
-        let before = du(&objects);
-        let hash = if is_full_hash(rev) {
-            let hash = rev.to_ascii_lowercase();
-            if self.has(git, &hash) {
-                self.used(&hash);
-                return Ok(Fetched {
-                    hash,
-                    bytes: None,
-                    took: start.elapsed(),
-                });
+        let full = is_full_hash(rev);
+        let hash = rev.to_ascii_lowercase();
+        if full && self.has(git, &hash) {
+            self.used(&hash);
+            return Ok(Fetched {
+                hash,
+                bytes: None,
+                took: start.elapsed(),
+            });
+        }
+        if !full && !valid_ref(rev) {
+            return Err(format!("{rev}: not a commit hash, branch or tag"));
+        }
+        // Each fetch lands as one pack, whose size is what it fetched.
+        let pack = self.dir.join("objects/pack");
+        let before = packs(&pack);
+        // A hash goes straight to its ref; a branch or tag through FETCH_HEAD.
+        let target = match full {
+            true => format!("+{hash}:refs/acola/{hash}"),
+            false => rev.to_string(),
+        };
+        let server = creds.server.clone();
+        creds
+            .with(|c| {
+                let args = [
+                    "-c",
+                    "fetch.unpackLimit=1",
+                    "fetch",
+                    "-q",
+                    "--depth",
+                    "1",
+                    "--no-tags",
+                    url,
+                    &target,
+                ];
+                git.run(&self.dir, &args, Some(&server), c)
+            })
+            .map_err(|e| not_found(e, rev, &server))?;
+        let hash = match full {
+            true => hash,
+            false => {
+                let out = git.out(
+                    &self.dir,
+                    &["rev-parse", "--verify", "-q", "FETCH_HEAD^{commit}"],
+                )?;
+                let hash = String::from_utf8_lossy(&out).trim().to_string();
+                if !is_full_hash(&hash) {
+                    return Err(format!("{rev}: no commit"));
+                }
+                git.out(
+                    &self.dir,
+                    &["update-ref", &format!("refs/acola/{hash}"), &hash],
+                )?;
+                hash
             }
-            let refspec = format!("+{hash}:refs/acola/{hash}");
-            creds
-                .with(|c| {
-                    let args = [
-                        "fetch",
-                        "-q",
-                        "--depth",
-                        "1",
-                        "--no-tags",
-                        "--no-write-fetch-head",
-                        url,
-                        &refspec,
-                    ];
-                    git.run(&self.dir, &args, Some(&server), c)
-                })
-                .map_err(|e| not_found(e, rev, &server))?;
-            hash
-        } else {
-            if !valid_ref(rev) {
-                return Err(format!("{rev}: not a commit hash, branch or tag"));
-            }
-            creds
-                .with(|c| {
-                    let args = ["fetch", "-q", "--depth", "1", "--no-tags", url, rev];
-                    git.run(&self.dir, &args, Some(&server), c)
-                })
-                .map_err(|e| not_found(e, rev, &server))?;
-            let out = git.out(
-                &self.dir,
-                &["rev-parse", "--verify", "-q", "FETCH_HEAD^{commit}"],
-            )?;
-            let hash = String::from_utf8_lossy(&out).trim().to_string();
-            if !is_full_hash(&hash) {
-                return Err(format!("{rev}: no commit"));
-            }
-            let r = format!("refs/acola/{hash}");
-            git.out(&self.dir, &["update-ref", &r, &hash])?;
-            hash
         };
         self.used(&hash);
+        let bytes = (packs(&pack).into_iter())
+            .filter(|(name, _)| !before.contains_key(name))
+            .map(|(_, n)| n)
+            .sum();
         Ok(Fetched {
-            bytes: Some(du(&objects).saturating_sub(before)),
+            bytes: Some(bytes),
             hash,
             took: start.elapsed(),
         })
@@ -454,15 +408,6 @@ impl Cache {
         let _ = fs::write(dir.join(hash), b"");
     }
 
-    /// The commit's file at `path`; none when it has none.
-    fn show(&self, git: &Git, hash: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
-        let spec = format!("{hash}:{path}");
-        match git.run(&self.dir, &["cat-file", "-e", &spec], None, None) {
-            Ok(_) => git.out(&self.dir, &["cat-file", "blob", &spec]).map(Some),
-            Err(_) => Ok(None),
-        }
-    }
-
     /// Refs unused for `max_age` that no checkout uses go, then unreferenced objects; a cache
     /// left without refs is removed (G3). Skipped while another session holds the cache.
     pub fn expire(
@@ -472,7 +417,7 @@ impl Cache {
         now: SystemTime,
         max_age: Duration,
     ) -> io::Result<bool> {
-        let Some(_lock) = lock(&self.lock_path(), true, false)? else {
+        let Some(_lock) = lock(&self.lock_path(), false)? else {
             return Ok(false);
         };
         let used = self.dir.join(USED_DIR);
@@ -480,12 +425,7 @@ impl Cache {
         let mut left = 0;
         for e in fs::read_dir(&used).into_iter().flatten().flatten() {
             let hash = e.file_name().to_string_lossy().into_owned();
-            let old = e
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| now.duration_since(t).ok())
-                .is_some_and(|age| age > max_age);
+            let old = crate::workdir::older_than(&e.path(), now, max_age);
             if old && !in_use.contains(&hash) && is_full_hash(&hash) {
                 let r = format!("refs/acola/{hash}");
                 let _ = git.out(&self.dir, &["update-ref", "-d", &r]);
@@ -574,7 +514,7 @@ fn submodule_urls(text: &str) -> Vec<(String, String)> {
 }
 
 /// A commit fetched and checked out, ready to build (G6).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Prepared {
     pub fetched: Fetched,
     /// The commit's `.acola`.
@@ -593,41 +533,24 @@ pub fn prepare(
     rev: &str,
     asker: &mut dyn Asker,
 ) -> Result<Prepared, String> {
-    let mut creds = Creds::new(server_of(url)?, asker);
-    let result = prepare_with(git, home, work, url, rev, &mut creds);
-    creds.drop_credential();
-    result
-}
-
-fn prepare_with(
-    git: &Git,
-    home: &Path,
-    work: &Path,
-    url: &str,
-    rev: &str,
-    creds: &mut Creds,
-) -> Result<Prepared, String> {
     let server = server_of(url)?;
+    // Dropped, and the credential with it, when this returns.
+    let mut creds = Creds::new(server, asker);
     let cache = Cache::open(home, url).map_err(|e| format!("git cache: {e}"))?;
-    let fetched = cache.fetch(git, url, rev, creds)?;
+    let fetched = cache.fetch(git, url, rev, &mut creds)?;
     let hash = fetched.hash.clone();
-    let modules = cache.show(git, &hash, ".gitmodules")?;
-    let urls = match &modules {
-        Some(_) => {
-            let blob = format!("--blob={hash}:.gitmodules");
-            let out = git
-                .run(
-                    &cache.dir,
-                    &["config", &blob, "--get-regexp", r"^submodule\..*\.url$"],
-                    None,
-                    None,
-                )
-                .map(|o| o.stdout)
-                .unwrap_or_default();
-            submodule_urls(&String::from_utf8_lossy(&out))
-        }
-        None => Vec::new(),
-    };
+    // No `.gitmodules`: no output.
+    let blob = format!("--blob={hash}:.gitmodules");
+    let out = git
+        .run(
+            &cache.dir,
+            &["config", &blob, "--get-regexp", r"^submodule\..*\.url$"],
+            None,
+            None,
+        )
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+    let urls = submodule_urls(&String::from_utf8_lossy(&out));
     if let Some(why) = refused_submodules(url, &urls).into_iter().next() {
         return Err(why);
     }
@@ -678,6 +601,7 @@ fn prepare_with(
     if lfs {
         creds.with(|c| git.run(&work.join(CHECKOUT), &["lfs", "pull"], Some(server), c))?;
     }
+    drop(creds);
     let checkout_took = start.elapsed();
     fs::write(work.join(USES), format!("{} {hash}\n", cache_name(url)))
         .map_err(|e| format!("{USES}: {e}"))?;
@@ -734,6 +658,13 @@ fn in_use(home: &Path) -> std::collections::BTreeMap<String, BTreeSet<String>> {
         .flatten()
         .flatten()
     {
+        if !e
+            .file_name()
+            .to_str()
+            .is_some_and(crate::workdir::is_tree_id)
+        {
+            continue;
+        }
         if let Ok(text) = fs::read_to_string(e.path().join(USES))
             && let Some((cache, hash)) = text.trim().split_once(' ')
         {
@@ -766,7 +697,7 @@ pub fn expire_all(git: &Git, home: &Path, now: SystemTime) {
 /// After `acola --forget` removed the tree at `work`, which used `uses`: its repository's cache
 /// goes too when no other tree uses it (spec "Fetched source at rest").
 pub fn forget_cache(home: &Path, uses: Option<String>) -> io::Result<()> {
-    let Some(name) = uses.and_then(|u| u.split_whitespace().next().map(str::to_string)) else {
+    let Some(name) = uses else {
         return Ok(());
     };
     if name.contains('/') || !name.ends_with(".git") || in_use(home).contains_key(&name) {
@@ -775,9 +706,7 @@ pub fn forget_cache(home: &Path, uses: Option<String>) -> io::Result<()> {
     let cache = Cache {
         dir: cache_root(home).join(&name),
     };
-    let Some(_lock) = lock(&cache.lock_path(), true, true)? else {
-        return Ok(());
-    };
+    let _lock = lock(&cache.lock_path(), true)?;
     match fs::remove_dir_all(&cache.dir) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -786,9 +715,10 @@ pub fn forget_cache(home: &Path, uses: Option<String>) -> io::Result<()> {
     Ok(())
 }
 
-/// The `git-commit` file of the tree at `work`, read before it is removed.
+/// The cache the tree at `work` uses, read before the tree is removed.
 pub fn uses_of(work: &Path) -> Option<String> {
-    fs::read_to_string(work.join(USES)).ok()
+    let text = fs::read_to_string(work.join(USES)).ok()?;
+    text.split_whitespace().next().map(str::to_string)
 }
 
 /// `acola --drop-outputs` for a tree built from a commit: the checkout's untracked files go, and

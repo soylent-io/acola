@@ -5,40 +5,12 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use acola_tools::PullRules;
 
-use super::test_server::Server;
+use super::test_server::{Server, git as sh_git};
 use super::*;
-
-/// git for making repositories, outside acola's isolation.
-fn sh_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "init.defaultBranch=main",
-        ])
-        .args(["-c", "protocol.file.allow=always"])
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
 
 struct Env {
     dir: tempfile::TempDir,
@@ -68,12 +40,7 @@ impl Env {
         let src = self.dir.path().join(format!("src-{name}"));
         fs::create_dir_all(&src).unwrap();
         sh_git(&src, &["init", "-q"]);
-        let bare = self.server.root.join(format!("{name}.git"));
-        sh_git(
-            self.dir.path(),
-            &["init", "-q", "--bare", bare.to_str().unwrap()],
-        );
-        sh_git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        self.server.bare(name);
         let hash = self.commit(&src, name, files);
         (src, hash)
     }
@@ -441,12 +408,7 @@ fn submodules_on_the_same_server_and_refusals() {
             "../lib.git",
         ],
     );
-    let bare = e.server.root.join("main.git");
-    sh_git(
-        e.dir.path(),
-        &["init", "-q", "--bare", bare.to_str().unwrap()],
-    );
-    sh_git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    e.server.bare("main");
     let m = e.commit(&src, "main", &[]);
     let url = e.server.url("main");
     let work = e.work("t");
@@ -512,8 +474,8 @@ fn expiry_and_forget() {
     let url = e.server.url("r");
     let home = e.home();
     // Two trees of one repository; the second uses commit b.
-    let w1 = crate::workdir::work_root(&home).join("t1");
-    let w2 = crate::workdir::work_root(&home).join("t2");
+    let w1 = crate::workdir::work_root(&home).join("1".repeat(32));
+    let w2 = crate::workdir::work_root(&home).join("2".repeat(32));
     fs::create_dir_all(&w1).unwrap();
     fs::create_dir_all(&w2).unwrap();
     prepare(&e.git, &home, &w1, &url, &a, &mut NoCred).unwrap();
@@ -545,7 +507,7 @@ fn expiry_and_forget() {
     forget_cache(&home, u2).unwrap();
     assert!(!cache.dir.exists());
     // A cache whose refs all expire is removed.
-    let w3 = crate::workdir::work_root(&home).join("t3");
+    let w3 = crate::workdir::work_root(&home).join("3".repeat(32));
     fs::create_dir_all(&w3).unwrap();
     prepare(&e.git, &home, &w3, &url, &a, &mut NoCred).unwrap();
     assert!(

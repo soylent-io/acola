@@ -14,6 +14,7 @@ mod error;
 mod frame;
 #[cfg(any(test, feature = "arbitrary"))]
 pub mod fuzz;
+pub mod git;
 pub mod hello;
 mod message;
 mod messages;

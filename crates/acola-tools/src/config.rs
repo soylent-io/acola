@@ -340,6 +340,16 @@ struct PullTable {
 }
 
 impl PullList {
+    /// Adds an entry as `.acola` writes a pattern, after the others, so it wins.
+    pub fn push(&mut self, pattern: &str) -> Result<(), String> {
+        self.add(PullTable {
+            pattern: pattern.into(),
+            kind: Kind::Any,
+            marker: None,
+            var: None,
+        })
+    }
+
     fn add(&mut self, t: PullTable) -> Result<(), String> {
         relative("pull_files", t.pattern.trim_start_matches('!')).map_err(|e| e.0)?;
         let mut e = Pull::parse(&t.pattern, t.kind)?;

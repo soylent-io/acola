@@ -28,23 +28,14 @@ pub struct Source {
 
 /// `HOST[:PORT]` of an `https://` URL with no user or password.
 pub fn server_of(url: &str) -> Result<&str, String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| format!("{url}: not an https:// URL or OWNER/REPO"))?;
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-    if authority.contains('@') {
-        return Err(format!(
-            "{url}: a URL with a user or password is refused; credentials come from config.toml or git"
-        ));
-    }
-    if authority.is_empty()
-        || authority
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(format!("{url}: no server"));
-    }
-    Ok(authority)
+    use acola_proto::git;
+    git::server_of(url).map_err(|why| match why {
+        git::NOT_HTTPS => format!("{url}: not an https:// URL or OWNER/REPO"),
+        git::USERINFO => {
+            format!("{url}: {why}; credentials come from config.toml or git")
+        }
+        _ => format!("{url}: {why}"),
+    })
 }
 
 /// Parses `REPO@REV`, split at the last `@`: `OWNER/REPO` on GitHub or an `https://` URL.
@@ -274,21 +265,6 @@ pub struct Plan {
     pub same_path: Option<bool>,
 }
 
-/// `s` as a TOML basic string.
-fn toml_str(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// The plan from the commit's `.acola` with `--pull` entries after its own, so they win.
 pub fn plan(
     root: &Path,
@@ -303,12 +279,11 @@ pub fn plan(
         None => "",
     };
     let mut config = acola_tools::Config::parse(text).map_err(|e| format!("the commit's {e}"))?;
-    if !pulls.is_empty() {
-        let list: Vec<String> = pulls.iter().map(|p| toml_str(p)).collect();
-        let extra = acola_tools::Config::parse(&format!("pull_files = [{}]", list.join(", ")))
+    for p in pulls {
+        config
+            .pull_files
+            .push(p)
             .map_err(|e| format!("--pull: {e}"))?;
-        config.pull_files.dirs.extend(extra.pull_files.dirs);
-        config.pull_files.pulls.extend(extra.pull_files.pulls);
     }
     let p = acola_tools::Plan::without_presets(root, &config).map_err(|e| e.to_string())?;
     Ok(Plan {
@@ -511,7 +486,6 @@ mod tests {
         let rules = acola_tools::PullRules::new(&p.outputs.dirs, &p.pull_files).unwrap();
         assert!(!rules.pulls(Path::new("out/a"), false));
         assert!(plan(d.path(), Some(b"nonsense = 1"), &[], None).is_err());
-        assert!(plan(d.path(), None, &["a\"b".into()], None).is_ok());
-        assert_eq!(toml_str("a\"b\\c\n"), "\"a\\\"b\\\\c\\u000a\"");
+        assert!(plan(d.path(), None, &["../x".into()], None).is_err());
     }
 }

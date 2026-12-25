@@ -7,10 +7,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use acola_proto::wire_time;
 use acola_tools::PullRules;
 
 use super::{CHECKOUT, Git, SENT};
@@ -105,22 +103,15 @@ fn result(
         let skip = index.gitlinks.contains(key) || (rules.keeps(rel) && !rules.reaches(rel));
         return Ok((!skip).then_some(Found::Dir));
     }
-    let entry = if t.is_symlink() {
-        Entry::Symlink(fs::read_link(e.path())?.as_os_str().as_bytes().to_vec())
-    } else if t.is_file() {
-        let m = e.metadata()?;
-        Entry::File {
-            mode: m.permissions().mode() & 0o7777,
-            size: m.len(),
-            mtime: wire_time(m.modified()?),
-        }
-    } else {
+    // Outside what stays on the host, the index decides, before any stat.
+    let kept = rules.keeps(rel);
+    if !kept && index.tracked.contains(key) && !index.modified.contains(key) {
+        return Ok(None);
+    }
+    let Some(entry) = Entry::of(e, t)? else {
         return Ok(None);
     };
-    let comes_back = match rules.keeps(rel) {
-        true => rules.pulls(rel, entry.executable()),
-        false => !index.tracked.contains(key) || index.modified.contains(key),
-    };
+    let comes_back = !kept || rules.pulls(rel, entry.executable());
     Ok(comes_back.then_some(Found::File(entry)))
 }
 

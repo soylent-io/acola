@@ -55,11 +55,20 @@ pub struct Options {
     pub git_env: Vec<(OsString, OsString)>,
 }
 
+/// git as the agent runs it (change git-source G8).
+fn git_for(opts: &Options) -> crate::git::Git {
+    crate::git::Git {
+        agent: opts.agent.clone(),
+        extra_env: opts.git_env.clone(),
+    }
+}
+
 /// What this agent offers: builds of a commit where it runs them (change git-source).
 fn offer() -> u64 {
-    match cfg!(target_os = "linux") {
-        true => OFFER,
-        false => OFFER & !caps::GIT,
+    if cfg!(target_os = "linux") {
+        OFFER
+    } else {
+        OFFER & !caps::GIT
     }
 }
 
@@ -91,8 +100,10 @@ struct RunCmd {
     /// same-path).
     same_path: Option<PathBuf>,
     same_path_explicit: bool,
-    /// What comes back from the output directories after the build (change pull-files).
-    pull: Option<PullRules>,
+    /// RUN's output directories and pull rules (change pull-files), and whether it named any
+    /// rule.
+    rules: PullRules,
+    pulls: bool,
     /// The client asks for the overlay mode, and whether `.acola` set it (overlay-mode V1).
     overlay: bool,
     overlay_explicit: bool,
@@ -103,6 +114,19 @@ struct RunCmd {
     /// Output directories and file globs of `.acola` (overlay-mode V2).
     outputs: Vec<Vec<u8>>,
     output_globs: Vec<Vec<u8>>,
+}
+
+impl RunCmd {
+    /// The rules with `.acola`'s file globs of host outputs (pull-files P8, git-source G5).
+    fn rules_with_globs(&self) -> PullRules {
+        let globs: Vec<String> = (self.output_globs.iter())
+            .filter_map(|g| String::from_utf8(g.clone()).ok())
+            .collect();
+        self.rules.clone().with_globs(&globs).unwrap_or_else(|e| {
+            warn(format!("pull: outputs: {e}"));
+            self.rules.clone()
+        })
+    }
 }
 
 #[derive(Default)]
@@ -304,9 +328,13 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
             let root = workdir::work_root(&opts.home);
             let (work, tree) = workdir::open_tree(&root, &hello.tree_id)?;
             let root = root.clone();
-            // Other trees' state unused for long goes now (D24), off the lane's thread.
+            let (home, git) = (opts.home.clone(), git_for(opts));
+            // Other trees' state unused for long goes now (D24), then the repository caches
+            // no tree uses (git-source G3), off the lane's thread.
             thread::spawn(move || {
-                let _ = workdir::expire(&root, std::time::SystemTime::now(), workdir::MAX_AGE);
+                let now = std::time::SystemTime::now();
+                let _ = workdir::expire(&root, now, workdir::MAX_AGE);
+                crate::git::expire_all(&git, &home, now);
             });
             let staging = Staging::new(&work, OPEN_CAP)?;
             let free = platform::free_space(staging.dir());
@@ -351,7 +379,7 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
             })));
         }
         LocalMsg::Run(r) => {
-            let pull = pull_rules(r).map_err(Error::Peer)?;
+            let rules = pull_rules(r).map_err(Error::Peer)?;
             *s.run.lock().unwrap() = Some(RunCmd {
                 argv: r
                     .argv
@@ -375,7 +403,8 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
                     .same_path
                     .map(|p| PathBuf::from(OsString::from_vec(p.to_vec()))),
                 same_path_explicit: r.same_path_explicit == Some(true),
-                pull,
+                rules,
+                pulls: r.pull_files.as_ref().is_some_and(|f| !f.is_empty()),
                 overlay: r.overlay == Some(true),
                 host_overlay: r.host_overlay == Some(true),
                 overlay_explicit: r.overlay_explicit == Some(true),
@@ -533,6 +562,8 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
             after: plain_after,
         })));
     }
+    // In the overlay mode, files kept by file globs come back too (pull-files P8).
+    let globbed = run.pulls.then(|| run.rules_with_globs());
     let launch = Launch {
         agent: opts.agent.clone(),
         work: work.clone(),
@@ -544,7 +575,6 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         overlay: want_overlay && refusal.is_none(),
         quiet: !run.overlay_explicit,
         same_path: samepath::Request::new(run.same_path, run.same_path_explicit),
-        git: false,
     };
     let mut build = platform::launch(&launch)?;
     // What the build left ends, and where mounts outlive it they go, which ends the FUSE session;
@@ -636,45 +666,14 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
                 }
             })?
     };
-    let pgid = build.child.id();
-    {
-        let mut g = s.signal.lock().unwrap();
-        g.0 = Some(pgid);
-        if let Some(n) = g.1 {
-            platform::signal_build(pgid, n);
-        }
-    }
+    watch_group(s, build.child.id());
+    let output = Output::start(h, &mut build.child)?;
 
-    let moved = Arc::new(AtomicU64::new(0));
-    let out = pump(
-        h,
-        build.child.stdout.take().unwrap(),
-        Stream::Stdout,
-        &moved,
-    )?;
-    let err = pump(
-        h,
-        build.child.stderr.take().unwrap(),
-        Stream::Stderr,
-        &moved,
-    )?;
-
-    // Wait for the build; a signal kills it after KILL_AFTER, a lost link at once, and so does
-    // the end of the FUSE session.
+    // Wait for the build; the end of the FUSE session kills it after KILL_AFTER.
     // The FUSE thread and its descriptor, until the session ends.
     let mut fuse = Some((fuse, build.fuse));
     let mut fuse_ended: Option<Instant> = None;
-    // Each reap first clears the group under the signal's lock, so a late signal never reaches
-    // a group or pid that may be reused.
-    let forget = || s.signal.lock().unwrap().0 = None;
-    let status = loop {
-        {
-            let mut g = s.signal.lock().unwrap();
-            if let Some(st) = build.child.try_wait()? {
-                g.0 = None;
-                break Some(st);
-            }
-        }
+    let status = wait_build(s, h, &mut build.child, || {
         if let Some((f, fd)) = fuse.take_if(|(f, _)| f.is_finished()) {
             report(&fs, fuse_end(f.join()));
             // Nobody reads the kernel's requests now. With its last descriptor closed the
@@ -683,58 +682,19 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
             drop(fd);
             fuse_ended = Some(Instant::now());
         }
-        if fuse_ended.is_some_and(|t| t.elapsed() >= platform::KILL_AFTER) {
+        let kill = fuse_ended.is_some_and(|t| t.elapsed() >= platform::KILL_AFTER);
+        if kill {
             // Said even when the session ended cleanly, as after an abort through fusectl.
             let why = "the FUSE session ended during the build; killing it";
             report(&fs, Some(why.into()));
-            forget();
-            platform::kill_build(&mut build.child);
-            break Some(build.child.wait()?);
         }
-        let signalled = s.signal.lock().unwrap().1.is_some();
-        if s.lost(h) {
-            forget();
-            platform::kill_build(&mut build.child);
-            let _ = build.child.wait();
-            break None;
-        }
-        if signalled {
-            // The build has its signal; a second one is not forwarded.
-            forget();
-            let deadline = Instant::now() + platform::KILL_AFTER;
-            while Instant::now() < deadline && build.child.try_wait()?.is_none() {
-                thread::sleep(Duration::from_millis(10));
-            }
-            if build.child.try_wait()?.is_none() {
-                platform::kill_build(&mut build.child);
-            }
-            break Some(build.child.wait()?);
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
+        kill
+    })?;
     // A signal, during the build or after it, also stops the copy-back and the pull; the client
     // forwards only one.
     let signal = || s.signal.lock().unwrap().1;
     drop(end);
-    // A process that left the build may still hold its output; on macOS, without a PID namespace
-    // or a reaper, nothing ends it. Waits while the output moves or waits for the link.
-    let (mut last, mut idle) = (u64::MAX, Instant::now());
-    while !(out.is_finished() && err.is_finished()) && idle.elapsed() < platform::KILL_AFTER {
-        let now = moved.load(Ordering::Relaxed);
-        if now != last {
-            (last, idle) = (now, Instant::now());
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    if out.is_finished() && err.is_finished() {
-        let _ = out.join();
-        let _ = err.join();
-    } else {
-        say(
-            h,
-            "acola: a process that left the build holds its output; not waiting for it",
-        );
-    }
+    output.drain(h);
     if let Some((f, fd)) = fuse {
         drop(fd);
         report(&fs, fuse_end(f.join()));
@@ -782,18 +742,12 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     // What `pull_files` names comes back as results of the build, before they finish.
     // In the overlay mode, files kept by file globs come back too (change pull-files P8), once
     // the start's kept check ran: else a host copy older than the local file could win.
-    let pulled = (run.pull.as_ref())
-        .filter(|_| !opts.read_only)
+    let pulled = (run.pulls && !opts.read_only)
+        .then_some(&run.rules)
         .map(|rules| {
-            let globs: Vec<String> = (run.output_globs.iter())
-                .filter_map(|g| String::from_utf8(g.clone()).ok())
-                .collect();
-            let rules = match mounted && started.kept_checked {
-                true => rules.clone().with_globs(&globs).unwrap_or_else(|e| {
-                    warn(format!("pull: outputs: {e}"));
-                    rules.clone()
-                }),
-                false => rules.clone(),
+            let rules = match (mounted && started.kept_checked, &globbed) {
+                (true, Some(g)) => g.clone(),
+                _ => rules.clone(),
             };
             let stopped = || s.lost(h);
             let mut client = Replay::new(&fs, &stopped);
@@ -841,23 +795,15 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let cut = back.as_ref().is_some_and(|b| b.stopped)
         || pulled.as_ref().is_some_and(|c| c.stopped.is_some());
     let late = signal().filter(|_| cut);
-    h.send(Job::message(&RemoteMsg::Exit(Exit {
-        code: status.code().filter(|_| late.is_none()),
-        signal: late.or(status.signal()).map(|s| s as u32),
-        stats: list
-            .iter()
-            .map(|&(name, value)| Stat {
-                name: name.as_bytes(),
-                value,
-            })
-            .chain(skipped.iter().chain(&same_path).map(|name| Stat {
-                name: name.as_bytes(),
-                value: 1,
-            }))
-            .collect(),
-        cache: None,
-        waits: log_waits.then(|| fs.take_waits()),
-    })));
+    let names: Vec<&String> = skipped.iter().chain(&same_path).collect();
+    send_exit(
+        h,
+        status,
+        late,
+        &list,
+        &names,
+        log_waits.then(|| fs.take_waits()),
+    );
     // BYE comes after the client applied every result, durably in the mode (V5): only then do
     // they leave the upper layer.
     if s.wait(h, Duration::from_secs(600), || s.bye.load(Ordering::SeqCst))
@@ -968,22 +914,6 @@ fn refuse_commit(h: &Handle, why: &str) {
     })));
 }
 
-#[cfg(target_os = "linux")]
-/// The pull rules of a build in a checkout: RUN's output directories, file globs and entries
-/// (change git-source G5).
-fn checkout_rules(run: &RunCmd) -> PullRules {
-    let dirs: Vec<PathBuf> = (run.outputs.iter())
-        .map(|d| PathBuf::from(OsString::from_vec(d.clone())))
-        .collect();
-    let globs: Vec<String> = (run.output_globs.iter())
-        .filter_map(|g| String::from_utf8(g.clone()).ok())
-        .collect();
-    let rules = run.pull.clone().unwrap_or_else(|| {
-        PullRules::new(&dirs, &[]).unwrap_or_else(|_| PullRules::new(&[], &[]).unwrap())
-    });
-    rules.clone().with_globs(&globs).unwrap_or(rules)
-}
-
 /// A session that builds a commit in the tree's checkout (change git-source G4 to G7): under
 /// the tree's exclusive lock, the agent fetches and checks out the commit and drops the
 /// credential, says COMMIT, then runs RUN's command there and sends the results.
@@ -1003,14 +933,7 @@ fn git_session(h: &Handle, s: &Arc<Shared>, opts: &Options, url: &str, rev: &str
             "acola: another build of this tree runs on this host; waiting for it to end",
         );
     })?;
-    let g = git::Git {
-        agent: opts.agent.clone(),
-        extra_env: opts.git_env.clone(),
-    };
-    {
-        let (g, home) = (g.clone(), opts.home.clone());
-        thread::spawn(move || git::expire_all(&g, &home, std::time::SystemTime::now()));
-    }
+    let g = git_for(opts);
     let prepared = git::prepare(&g, &opts.home, &work, url, rev, &mut Ask { h, s });
     let p = match prepared {
         Ok(p) => p,
@@ -1035,7 +958,7 @@ fn git_session(h: &Handle, s: &Arc<Shared>, opts: &Options, url: &str, rev: &str
         return Ok(());
     }
     let run = s.run.lock().unwrap().take().unwrap();
-    let rules = checkout_rules(&run);
+    let rules = run.rules_with_globs();
     let stop = Arc::new(AtomicBool::new(false));
     let finishing = Arc::new(AtomicBool::new(false));
     let uploader = uploader(h, s, &fs, &stop, &finishing)?;
@@ -1055,50 +978,12 @@ fn git_session(h: &Handle, s: &Arc<Shared>, opts: &Options, url: &str, rev: &str
         overlay: false,
         quiet: true,
         same_path: samepath::Request::new(run.same_path, run.same_path_explicit),
-        git: true,
     };
     let mut child = platform::launch_checkout(&launch)?;
-    let pgid = child.id();
-    {
-        let mut g = s.signal.lock().unwrap();
-        g.0 = Some(pgid);
-        if let Some(n) = g.1 {
-            platform::signal_build(pgid, n);
-        }
-    }
-    let moved = Arc::new(AtomicU64::new(0));
-    let out = pump(h, child.stdout.take().unwrap(), Stream::Stdout, &moved)?;
-    let err = pump(h, child.stderr.take().unwrap(), Stream::Stderr, &moved)?;
-    let forget = || s.signal.lock().unwrap().0 = None;
-    let status = loop {
-        {
-            let mut g = s.signal.lock().unwrap();
-            if let Some(st) = child.try_wait()? {
-                g.0 = None;
-                break Some(st);
-            }
-        }
-        if s.lost(h) {
-            forget();
-            platform::kill_build(&mut child);
-            let _ = child.wait();
-            break None;
-        }
-        if s.signal.lock().unwrap().1.is_some() {
-            forget();
-            let deadline = Instant::now() + platform::KILL_AFTER;
-            while Instant::now() < deadline && child.try_wait()?.is_none() {
-                thread::sleep(Duration::from_millis(10));
-            }
-            if child.try_wait()?.is_none() {
-                platform::kill_build(&mut child);
-            }
-            break Some(child.wait()?);
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let _ = out.join();
-    let _ = err.join();
+    watch_group(s, child.id());
+    let output = Output::start(h, &mut child)?;
+    let status = wait_build(s, h, &mut child, || false)?;
+    output.drain(h);
     let Some(status) = status else {
         stop.store(true, Ordering::SeqCst);
         let _ = uploader.join();
@@ -1131,23 +1016,8 @@ fn git_session(h: &Handle, s: &Arc<Shared>, opts: &Options, url: &str, rev: &str
     finish_results(h, s, &fs, &finishing, &stop, uploader)?;
     let same_path = samepath::outcome(&work).map(|got| format!("{}{got}", acola_proto::SAME_PATH));
     let late = signal().filter(|_| counts.stopped.is_some());
-    let list = counts.list();
-    h.send(Job::message(&RemoteMsg::Exit(Exit {
-        code: status.code().filter(|_| late.is_none()),
-        signal: late.or(status.signal()).map(|s| s as u32),
-        stats: (list.iter())
-            .map(|&(name, value)| Stat {
-                name: name.as_bytes(),
-                value,
-            })
-            .chain(same_path.iter().map(|name| Stat {
-                name: name.as_bytes(),
-                value: 1,
-            }))
-            .collect(),
-        cache: None,
-        waits: None,
-    })));
+    let names: Vec<&String> = same_path.iter().collect();
+    send_exit(h, status, late, &counts.list(), &names, None);
     s.wait(h, Duration::from_secs(600), || s.bye.load(Ordering::SeqCst));
     drop(tree_lock);
     Ok(())
@@ -1328,11 +1198,9 @@ fn warn(e: impl std::fmt::Display) {
     eprintln!("acola-agent: {e}");
 }
 
-/// RUN's pull rules; none when it names nothing to pull.
-fn pull_rules(r: &acola_proto::Run) -> std::result::Result<Option<PullRules>, String> {
-    let Some(files) = r.pull_files.as_ref().filter(|f| !f.is_empty()) else {
-        return Ok(None);
-    };
+/// RUN's output directories and pull rules.
+fn pull_rules(r: &acola_proto::Run) -> std::result::Result<PullRules, String> {
+    let files = r.pull_files.as_deref().unwrap_or_default();
     let dirs: Vec<PathBuf> = (r.outputs.iter().flatten())
         .map(|d| PathBuf::from(OsString::from_vec(d.to_vec())))
         .collect();
@@ -1348,9 +1216,7 @@ fn pull_rules(r: &acola_proto::Run) -> std::result::Result<Option<PullRules>, St
         };
         entries.push(Pull::parse(&text, kind).map_err(|e| format!("RUN: {e}"))?);
     }
-    PullRules::new(&dirs, &entries)
-        .map(Some)
-        .map_err(|e| format!("RUN: {e}"))
+    PullRules::new(&dirs, &entries).map_err(|e| format!("RUN: {e}"))
 }
 
 /// Reports an agent error on stderr and in EXIT's statistics.
@@ -1407,6 +1273,130 @@ fn pump(
                 moved.fetch_add(1, Ordering::Relaxed);
             }
         })
+}
+
+/// The build's process group gets the signals that come from now on, and one that came before.
+fn watch_group(s: &Shared, pgid: u32) {
+    let mut g = s.signal.lock().unwrap();
+    g.0 = Some(pgid);
+    if let Some(n) = g.1 {
+        platform::signal_build(pgid, n);
+    }
+}
+
+/// Waits for the build: a signal kills it after KILL_AFTER, a lost link at once, and so does
+/// `kill_now`, asked each turn. None when the link was lost.
+fn wait_build(
+    s: &Shared,
+    h: &Handle,
+    child: &mut std::process::Child,
+    mut kill_now: impl FnMut() -> bool,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    // Each reap first clears the group under the signal's lock, so a late signal never reaches
+    // a group or pid that may be reused.
+    let forget = || s.signal.lock().unwrap().0 = None;
+    loop {
+        {
+            let mut g = s.signal.lock().unwrap();
+            if let Some(st) = child.try_wait()? {
+                g.0 = None;
+                return Ok(Some(st));
+            }
+        }
+        if kill_now() {
+            forget();
+            platform::kill_build(child);
+            return Ok(Some(child.wait()?));
+        }
+        let signalled = s.signal.lock().unwrap().1.is_some();
+        if s.lost(h) {
+            forget();
+            platform::kill_build(child);
+            let _ = child.wait();
+            return Ok(None);
+        }
+        if signalled {
+            // The build has its signal; a second one is not forwarded.
+            forget();
+            let deadline = Instant::now() + platform::KILL_AFTER;
+            while Instant::now() < deadline && child.try_wait()?.is_none() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if child.try_wait()?.is_none() {
+                platform::kill_build(child);
+            }
+            return Ok(Some(child.wait()?));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The build's stdout and stderr, pumped into IO frames.
+struct Output {
+    out: thread::JoinHandle<()>,
+    err: thread::JoinHandle<()>,
+    moved: Arc<AtomicU64>,
+}
+
+impl Output {
+    fn start(h: &Handle, child: &mut std::process::Child) -> io::Result<Output> {
+        let moved = Arc::new(AtomicU64::new(0));
+        let out = pump(h, child.stdout.take().unwrap(), Stream::Stdout, &moved)?;
+        let err = pump(h, child.stderr.take().unwrap(), Stream::Stderr, &moved)?;
+        Ok(Output { out, err, moved })
+    }
+
+    /// After the build: a process that left it may still hold its output; on macOS, without a
+    /// PID namespace or a reaper, nothing ends it. Waits while the output moves or waits for
+    /// the link.
+    fn drain(self, h: &Handle) {
+        let Output { out, err, moved } = self;
+        let (mut last, mut idle) = (u64::MAX, Instant::now());
+        while !(out.is_finished() && err.is_finished()) && idle.elapsed() < platform::KILL_AFTER {
+            let now = moved.load(Ordering::Relaxed);
+            if now != last {
+                (last, idle) = (now, Instant::now());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if out.is_finished() && err.is_finished() {
+            let _ = out.join();
+            let _ = err.join();
+        } else {
+            say(
+                h,
+                "acola: a process that left the build holds its output; not waiting for it",
+            );
+        }
+    }
+}
+
+/// EXIT: the build's status, or the signal that stopped what came after it (`late`), the
+/// counters, and the names that stand for themselves (value 1).
+fn send_exit(
+    h: &Handle,
+    status: std::process::ExitStatus,
+    late: Option<i32>,
+    list: &[(&str, u64)],
+    names: &[&String],
+    waits: Option<Vec<acola_proto::Wait>>,
+) {
+    h.send(Job::message(&RemoteMsg::Exit(Exit {
+        code: status.code().filter(|_| late.is_none()),
+        signal: late.or(status.signal()).map(|s| s as u32),
+        stats: (list.iter())
+            .map(|&(name, value)| Stat {
+                name: name.as_bytes(),
+                value,
+            })
+            .chain(names.iter().map(|name| Stat {
+                name: name.as_bytes(),
+                value: 1,
+            }))
+            .collect(),
+        cache: None,
+        waits,
+    })));
 }
 
 /// Runs [`platform::end_build`] when dropped.

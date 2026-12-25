@@ -42,6 +42,22 @@ pub enum Entry {
 }
 
 impl Entry {
+    /// The file or symlink `e`, of type `t`; none for other kinds.
+    pub(crate) fn of(e: &fs::DirEntry, t: fs::FileType) -> io::Result<Option<Entry>> {
+        Ok(Some(if t.is_symlink() {
+            Entry::Symlink(fs::read_link(e.path())?.into_os_string().into_vec())
+        } else if t.is_file() {
+            let m = e.metadata()?;
+            Entry::File {
+                mode: m.permissions().mode() & 0o7777,
+                size: m.len(),
+                mtime: wire_time(m.modified()?),
+            }
+        } else {
+            return Ok(None);
+        }))
+    }
+
     pub(crate) fn executable(&self) -> bool {
         matches!(self, Entry::File { mode, .. } if mode & 0o111 != 0)
     }
@@ -239,8 +255,7 @@ pub(crate) fn sync(
     warn: &mut dyn FnMut(String),
     stop: &dyn Fn() -> bool,
 ) -> Counts {
-    let path = manifest;
-    let mut old = read_manifest(path).unwrap_or_default();
+    let mut old = read_manifest(manifest).unwrap_or_default();
     old.retain(|rel, _| !dropped.contains(rel));
     let requests = client.requests();
     found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -313,9 +328,9 @@ pub(crate) fn sync(
         }
     }
     if new != old
-        && let Err(e) = write_manifest(path, &new)
+        && let Err(e) = write_manifest(manifest, &new)
     {
-        warn(format!("pull: {}: {e}", path.display()));
+        warn(format!("pull: {}: {e}", manifest.display()));
     }
     counts.round_trips = client.requests() - requests;
     counts
@@ -387,19 +402,11 @@ enum Found {
 fn entry(rules: &PullRules, rel: &Path, e: io::Result<fs::DirEntry>) -> io::Result<Option<Found>> {
     let e = e?;
     let t = e.file_type()?;
-    let entry = if t.is_dir() {
+    if t.is_dir() {
         let own = rules.dirs().any(|d| d == rel);
         return Ok((!own && rules.reaches(rel)).then(|| Found::Dir(e.path())));
-    } else if t.is_symlink() {
-        Entry::Symlink(fs::read_link(e.path())?.into_os_string().into_vec())
-    } else if t.is_file() {
-        let m = e.metadata()?;
-        Entry::File {
-            mode: m.permissions().mode() & 0o7777,
-            size: m.len(),
-            mtime: wire_time(m.modified()?),
-        }
-    } else {
+    }
+    let Some(entry) = Entry::of(&e, t)? else {
         return Ok(None);
     };
     Ok(rules

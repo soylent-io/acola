@@ -5,38 +5,12 @@
 use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use acola_remote::git::cred::Credential;
-use acola_remote::git::test_server::Server;
+use acola_remote::git::test_server::{Server, git as sh_git};
 use acola_remote::git::{Asker, CHECKOUT, Git, prepare};
 
 const MARKER: &str = "tok-MARKER-9f3c2a";
-
-fn sh_git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "init.defaultBranch=main",
-        ])
-        .args(["-c", "protocol.file.allow=always"])
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
 
 /// Answers with `secret` for `user`, or none; counts the questions.
 struct Client {
@@ -79,11 +53,8 @@ fn private() -> Option<(Env, String)> {
         extra_env: server.git_env(),
     };
     let d = dir.path();
-    for name in ["lib", "main"] {
-        let bare = server.root.join(format!("{name}.git"));
-        sh_git(d, &["init", "-q", "--bare", bare.to_str().unwrap()]);
-        sh_git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
-    }
+    server.bare("lib");
+    server.bare("main");
     let lib = d.join("src-lib");
     fs::create_dir_all(&lib).unwrap();
     sh_git(&lib, &["init", "-q"]);
@@ -128,13 +99,7 @@ fn private() -> Option<(Env, String)> {
             "HEAD:main",
         ],
     );
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&main)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .unwrap();
-    let hash = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let hash = sh_git(&main, &["rev-parse", "HEAD"]);
     Some((Env { dir, server, git }, hash))
 }
 

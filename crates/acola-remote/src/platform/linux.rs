@@ -79,34 +79,12 @@ pub fn launch(l: &Launch) -> io::Result<Build> {
     }
     let (ours, theirs) = mode_pair()?;
     let their_fd = theirs.as_raw_fd();
-    let mut cmd = Command::new("unshare");
-    cmd.args([
-        "--user",
-        "--map-root-user",
-        "--mount",
-        "--propagation",
-        "private",
-        "--pid",
-        "--fork",
-        "--kill-child",
-        "--mount-proc",
-        "sh",
-        "-c",
-        SCRIPT,
-        "acola-ns",
-    ]);
-    script_args(&mut cmd, l);
+    let mut cmd = ns_command(l, None);
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
-        cmd.pre_exec(move || {
-            // The build dies with the agent, even when the agent is killed.
-            cvt(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL))?;
-            as_fd3(their_fd)
-        });
+        cmd.pre_exec(move || as_fd3(their_fd));
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| io::Error::new(e.kind(), format!("starting unshare: {e}")))?;
+    let mut child = spawn(cmd)?;
     drop(theirs);
     let fuse = match recv_fds(ours.as_raw_fd()) {
         Ok((None, _)) => Err(io::Error::new(
@@ -131,10 +109,9 @@ pub fn launch(l: &Launch) -> io::Result<Build> {
     }
 }
 
-/// Starts a build in the tree's checkout of a commit (change git-source G4): the namespaces of
-/// [`launch`] without a mount. Its stdout and stderr are piped.
-pub fn launch_checkout(l: &Launch) -> io::Result<Child> {
-    fs::create_dir_all(l.work.join(RUN_DIR))?;
+/// `unshare` running the namespace script for `l`, in MODE `mode` when given; the build dies
+/// with the agent, even when the agent is killed.
+fn ns_command(l: &Launch, mode: Option<&str>) -> Command {
     let mut cmd = Command::new("unshare");
     cmd.args([
         "--user",
@@ -151,13 +128,24 @@ pub fn launch_checkout(l: &Launch) -> io::Result<Child> {
         SCRIPT,
         "acola-ns",
     ]);
-    script_args(&mut cmd, l);
+    script_args(&mut cmd, l, mode);
     // SAFETY: prctl is async-signal-safe.
     unsafe {
         cmd.pre_exec(|| cvt(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL)).map(drop));
     }
+    cmd
+}
+
+fn spawn(mut cmd: Command) -> io::Result<Child> {
     cmd.spawn()
         .map_err(|e| io::Error::new(e.kind(), format!("starting unshare: {e}")))
+}
+
+/// Starts a build in the tree's checkout of a commit (change git-source G4): the namespaces of
+/// [`launch`] without a mount, MODE `git`. Its stdout and stderr are piped.
+pub fn launch_checkout(l: &Launch) -> io::Result<Child> {
+    fs::create_dir_all(l.work.join(RUN_DIR))?;
+    spawn(ns_command(l, Some("git")))
 }
 
 /// `acola agent --mount SRC`, inside the namespace: mounts FUSE on `src` and sends the
