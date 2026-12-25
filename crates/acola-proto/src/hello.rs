@@ -27,7 +27,7 @@ const _: () =
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
 /// The capabilities this release offers. A feature is used only when both sides offer it (D5).
-pub const OFFER: u64 = caps::ZSTD | caps::FAST_CODEC | caps::LANES | caps::OVERLAY;
+pub const OFFER: u64 = caps::ZSTD | caps::FAST_CODEC | caps::LANES | caps::OVERLAY | caps::DELTA;
 
 /// Capability bits in HELLO. A peer ignores bits it does not know.
 pub mod caps {
@@ -37,6 +37,7 @@ pub mod caps {
     pub const METADATA_CACHE: u64 = 1 << 3;
     pub const KEPT_OUTPUTS: u64 = 1 << 4;
     pub const OVERLAY: u64 = 1 << 5;
+    pub const DELTA: u64 = 1 << 8;
 }
 
 /// Every capability bit: value, name, meaning.
@@ -58,6 +59,11 @@ pub const CAPABILITIES: &[(u64, &str, &str)] = &[
         caps::OVERLAY,
         "OVERLAY",
         "the overlay mode, and PLAIN when the build runs without it (overlay-mode V1, V5)",
+    ),
+    (
+        caps::DELTA,
+        "DELTA",
+        "delta copy-back: SIGNATURE, DELTA, DELTA_END (delta-copy-back D3)",
     ),
 ];
 

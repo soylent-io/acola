@@ -23,9 +23,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use acola_proto::{
-    Applied, AppliedOutput, ApplyError, HashAnswer, Kind, LocalMsg, NodeRef, RemoteMsg,
+    Applied, AppliedOutput, ApplyError, DeltaEnd, HashAnswer, Kind, LocalMsg, NodeRef, RemoteMsg,
+    Signature,
 };
 
+use crate::delta;
 use crate::node::{Located, Tree};
 use crate::platform::{self, RawEntry, Stat, err, rename_flags};
 use crate::serve::Transport;
@@ -89,6 +91,8 @@ pub enum OpKind {
         content: u64,
         size: u64,
         hash: Option<[u8; 32]>,
+        /// The agent takes a delta: a file this replaces is answered with its signature.
+        delta: bool,
     },
 }
 
@@ -173,6 +177,7 @@ impl Op {
                     content: m.content,
                     size: m.size,
                     hash: m.hash,
+                    delta: m.delta == Some(true),
                 },
             ),
             _ => return None,
@@ -200,6 +205,18 @@ pub struct Report {
     pub errors: Vec<Failure>,
     pub outputs: Vec<AppliedOutput>,
     pub hashed: Vec<HashAnswer>,
+    /// Answers to hashed CLOSE_WRITEs that asked for a delta (delta-copy-back D3).
+    pub signatures: Vec<Sums>,
+    pub delta_ends: Vec<DeltaEnd>,
+}
+
+/// SIGNATURE, owned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sums {
+    pub content: u64,
+    pub size: u64,
+    pub block: u32,
+    pub sums: Vec<u8>,
 }
 
 impl Report {
@@ -218,7 +235,19 @@ impl Report {
             errors,
             outputs: self.outputs.clone(),
             hashed: self.hashed.clone(),
-        }))
+        }))?;
+        for s in &self.signatures {
+            out.send(&LocalMsg::Signature(Signature {
+                content: s.content,
+                size: s.size,
+                block: s.block,
+                sums: &s.sums,
+            }))?;
+        }
+        for e in &self.delta_ends {
+            out.send(&LocalMsg::DeltaEnd(e.clone()))?;
+        }
+        Ok(())
     }
 }
 
@@ -257,6 +286,16 @@ struct Pending {
     truncate: Option<u64>,
     atime: Option<i64>,
     mtime: Option<i64>,
+}
+
+/// The client file a delta is built against (delta-copy-back D3), open since its signature.
+struct Base {
+    file: File,
+    /// Size, mtime and ctime when it was summed: a change since asks for the whole file.
+    seen: (u64, i64, i64),
+    block: u32,
+    /// The content's hash, from CLOSE_WRITE.
+    hash: [u8; 32],
 }
 
 /// Content arriving in WDATA, in a temporary file.
@@ -336,6 +375,12 @@ pub struct Applier {
     outputs: Vec<AppliedOutput>,
     /// Answers to hashed CLOSE_WRITEs not reported yet.
     hashed: Vec<HashAnswer>,
+    /// Contents coming as a delta, by content id.
+    bases: HashMap<u64, Base>,
+    signatures: Vec<Sums>,
+    delta_ends: Vec<DeltaEnd>,
+    /// Deltas given up for the whole file: their DELTA frames are ignored.
+    refetched: HashSet<u64>,
     /// Set by [`Applier::finish`], or by another thread through [`Applier::stopper`].
     stopped: Arc<AtomicBool>,
     /// Setuid and setgid in the build's modes are applied (`--keep-setid`).
@@ -386,6 +431,10 @@ impl Applier {
             reported: 0,
             outputs: Vec::new(),
             hashed: Vec::new(),
+            bases: HashMap::new(),
+            signatures: Vec::new(),
+            delta_ends: Vec::new(),
+            refetched: HashSet::new(),
             stopped: Arc::default(),
             keep_setid: false,
             durable: None,
@@ -492,21 +541,8 @@ impl Applier {
             return;
         }
         let owner = self.owners.get(&content).copied();
-        if !self.uploads.contains_key(&content) {
-            // In the target directory, or the root while the CLOSE_WRITE has not arrived.
-            let pending = owner.map(|o| &self.pending[&o]);
-            let dir = pending
-                .and_then(|p| p.names.first())
-                .map_or(self.tree.root(), |n| n.0);
-            let up = self
-                .temp(dir, content, pending.map(|p| p.seq))
-                .at(|| "temporary file for an upload".into());
-            match up {
-                Ok(up) => {
-                    self.uploads.insert(content, up);
-                }
-                Err(f) => return self.drop_content(content, f),
-            }
+        if !self.has_upload(content, owner) {
+            return;
         }
         let up = self.uploads.get_mut(&content).unwrap();
         if let Err(f) = up
@@ -520,6 +556,130 @@ impl Applier {
         if let Some(obj) = owner {
             self.try_place(obj);
         }
+    }
+
+    /// Makes sure `content` has its temporary file; false when it could not be made, and the
+    /// content was dropped.
+    fn has_upload(&mut self, content: u64, owner: Option<NodeRef>) -> bool {
+        if self.uploads.contains_key(&content) {
+            return true;
+        }
+        // In the target directory, or the root while the CLOSE_WRITE has not arrived.
+        let pending = owner.map(|o| &self.pending[&o]);
+        let dir = pending
+            .and_then(|p| p.names.first())
+            .map_or(self.tree.root(), |n| n.0);
+        let up = self
+            .temp(dir, content, pending.map(|p| p.seq))
+            .at(|| "temporary file for an upload".into());
+        match up {
+            Ok(up) => {
+                self.uploads.insert(content, up);
+                true
+            }
+            Err(f) => {
+                self.drop_content(content, f);
+                false
+            }
+        }
+    }
+
+    /// Takes DELTA (delta-copy-back D3): `parts` from `offset` of content `content`, built from
+    /// its base. A base that changed since its signature, or parts that do not fit it, ask for
+    /// the whole file instead.
+    pub fn delta(&mut self, content: u64, offset: u64, parts: &[delta::Part]) {
+        if self.is_stopped() || self.dropped.contains(&content) {
+            return;
+        }
+        let Some(owner) = self.owners.get(&content).copied() else {
+            return;
+        };
+        if self.refetched.contains(&content)
+            || !self.bases.contains_key(&content)
+            || !self.has_upload(content, Some(owner))
+        {
+            return;
+        }
+        let size = self.pending[&owner].content.map_or(0, |c| c.size);
+        let (base, up) = (&self.bases[&content], &self.uploads[&content]);
+        match write_delta(base, &up.file, offset, size, parts) {
+            Ok(Some(n)) => {
+                self.uploads.get_mut(&content).unwrap().received += n;
+                self.try_place(owner);
+            }
+            Ok(None) => self.refetch(content),
+            Err(e) => self.drop_content(content, fail_at(e, "writing an upload".into())),
+        }
+    }
+
+    /// Gives up on a delta: the agent sends the whole file, into an emptied temporary file.
+    fn refetch(&mut self, content: u64) {
+        self.end_delta(content, true);
+        self.refetched.insert(content);
+        if let Some(up) = self.uploads.get_mut(&content) {
+            up.received = 0;
+            if let Err(e) = up.file.set_len(0) {
+                self.drop_content(content, fail_at(e, "emptying an upload".into()));
+            }
+        }
+    }
+
+    /// The delta of `content`, if it comes as one, is over: DELTA_END tells the agent.
+    fn end_delta(&mut self, content: u64, refetch: bool) {
+        if self.bases.remove(&content).is_some() {
+            self.delta_ends.push(DeltaEnd { content, refetch });
+        }
+    }
+
+    /// Answers a hashed CLOSE_WRITE whose content the file at `obj`'s target does not hold with
+    /// that file's signature, when it can be a base (delta-copy-back D2). True if so.
+    fn sign(&mut self, obj: NodeRef, c: Content, hash: [u8; 32]) -> bool {
+        if c.size < delta::MIN {
+            return false;
+        }
+        let p = &self.pending[&obj];
+        let target = match (p.inode, p.names.as_slice()) {
+            (Some(inode), _) => self.tree.locate(inode).ok().map(|l| (l.parent, l.name)),
+            (None, [n]) if p.replaced.contains(n) => Some(n.clone()),
+            _ => None,
+        };
+        let Some((parent, name)) = target else {
+            return false;
+        };
+        let stopped = self.stopped.clone();
+        let signed = self.tree.dir_fd(parent).and_then(|dir| {
+            let file = platform::open_read_at(dir.as_fd(), &name)?;
+            let st = platform::fstat(file.as_fd())?;
+            let block = delta::block_size(st.size);
+            if st.kind != Kind::File
+                || st.size < delta::MIN
+                || delta::blocks(st.size, block) > delta::MAX_BLOCKS
+            {
+                return Ok(None);
+            }
+            let sums =
+                delta::signature(&file, st.size, block, &|| stopped.load(Ordering::Relaxed))?;
+            Ok(sums.map(|sums| (file, st, block, sums)))
+        });
+        let Ok(Some((file, st, block, sums))) = signed else {
+            return false;
+        };
+        self.bases.insert(
+            c.id,
+            Base {
+                file,
+                seen: (st.size, st.mtime, st.ctime),
+                block,
+                hash,
+            },
+        );
+        self.signatures.push(Sums {
+            content: c.id,
+            size: st.size,
+            block,
+            sums,
+        });
+        true
     }
 
     /// Gives up on a content after an error: its file fails, reported with its CLOSE_WRITE.
@@ -561,12 +721,18 @@ impl Applier {
             errors,
             outputs: std::mem::take(&mut self.outputs),
             hashed: std::mem::take(&mut self.hashed),
+            signatures: std::mem::take(&mut self.signatures),
+            delta_ends: std::mem::take(&mut self.delta_ends),
         }
     }
 
     /// Whether [`Applier::report`] has errors, outputs or hash answers not reported yet.
     pub fn has_news(&self) -> bool {
-        self.failures.len() > self.reported || !self.outputs.is_empty() || !self.hashed.is_empty()
+        self.failures.len() > self.reported
+            || !self.outputs.is_empty()
+            || !self.hashed.is_empty()
+            || !self.signatures.is_empty()
+            || !self.delta_ends.is_empty()
     }
 
     /// Every failure so far.
@@ -747,6 +913,7 @@ impl Applier {
     }
 
     fn discard(&mut self, content: u64) {
+        self.end_delta(content, false);
         if let Some(up) = self.uploads.remove(&content) {
             let _ = platform::unlink_at(up.dir.as_fd(), &up.name, false);
         }
@@ -898,6 +1065,7 @@ impl Applier {
                 content,
                 size,
                 hash,
+                delta,
             } => self.close_write(
                 object,
                 Content {
@@ -906,6 +1074,7 @@ impl Applier {
                     seq,
                 },
                 hash,
+                delta,
             ),
         }
     }
@@ -1287,8 +1456,14 @@ impl Applier {
         Ok(())
     }
 
-    fn close_write(&mut self, object: NodeRef, content: Content, hash: Option<[u8; 32]>) -> Step {
-        let r = self.take_content(object, content, hash);
+    fn close_write(
+        &mut self,
+        object: NodeRef,
+        content: Content,
+        hash: Option<[u8; 32]>,
+        delta: bool,
+    ) -> Step {
+        let r = self.take_content(object, content, hash, delta);
         if r.is_err() {
             // Nothing will place its data: what came is removed, and what comes is ignored
             // rather than held open in a temporary file until the session ends.
@@ -1305,7 +1480,13 @@ impl Applier {
         r
     }
 
-    fn take_content(&mut self, object: NodeRef, content: Content, hash: Option<[u8; 32]>) -> Step {
+    fn take_content(
+        &mut self,
+        object: NodeRef,
+        content: Content,
+        hash: Option<[u8; 32]>,
+        delta: bool,
+    ) -> Step {
         if let Some(f) = self.broken.remove(&content.id) {
             self.drop_file(object);
             self.mark_failed(object);
@@ -1342,12 +1523,18 @@ impl Applier {
         }
         if let Some(hash) = hash {
             let have = self.keep_same(object, content, &hash);
-            self.hashed.push(HashAnswer {
-                content: content.id,
-                have,
-            });
             if have {
+                self.hashed.push(HashAnswer {
+                    content: content.id,
+                    have,
+                });
                 return Ok(());
+            }
+            if !(delta && self.sign(object, content, hash)) {
+                self.hashed.push(HashAnswer {
+                    content: content.id,
+                    have,
+                });
             }
         }
         self.follow(object);
@@ -1459,6 +1646,19 @@ impl Applier {
         };
         if self.uploads.get(&c.id).map_or(0, |u| u.received) < c.size {
             return;
+        }
+        if let Some(b) = self.bases.get(&c.id) {
+            let want = b.hash;
+            let got = self.uploads[&c.id].file.try_clone().and_then(|mut f| {
+                f.seek(io::SeekFrom::Start(0))?;
+                self.hash_unless_stopped(&f)
+            });
+            match got {
+                // Stopped: the end fails it.
+                Ok(None) => return,
+                Ok(Some(h)) if *h.as_bytes() == want => self.end_delta(c.id, false),
+                _ => return self.refetch(c.id),
+            }
         }
         let p = self.take_pending(obj).unwrap();
         match self.place(&p, c) {
@@ -1777,4 +1977,51 @@ pub(crate) fn is_temp(name: &[u8]) -> bool {
         .and_then(|n| n.strip_suffix(b".tmp"))
         .and_then(|n| n.split_last_chunk::<13>())
         .is_some_and(|(id, r)| r[0] == b'-' && hex(id) && hex(&r[1..]))
+}
+
+/// Writes DELTA's `parts` at `offset` of `to`, a content of `size` bytes, from `base`: the bytes
+/// written, or `None` when the base changed or the parts do not fit it or the content.
+fn write_delta(
+    base: &Base,
+    to: &File,
+    offset: u64,
+    size: u64,
+    parts: &[delta::Part],
+) -> io::Result<Option<u64>> {
+    let st = platform::fstat(base.file.as_fd())?;
+    if (st.size, st.mtime, st.ctime) != base.seen {
+        return Ok(None);
+    }
+    let mut at = offset;
+    let mut buf = Vec::new();
+    for p in parts {
+        let len = p.literal.len() as u64;
+        if at.checked_add(len).is_none_or(|end| end > size) {
+            return Ok(None);
+        }
+        to.write_all_at(&p.literal, at)?;
+        at += len;
+        if p.blocks == 0 {
+            continue;
+        }
+        let first = delta::block_at(st.size, base.block, p.block);
+        let last = (p.block.checked_add(p.blocks - 1))
+            .and_then(|b| delta::block_at(st.size, base.block, b));
+        let (Some((from, _)), Some((l_at, l_len))) = (first, last) else {
+            return Ok(None);
+        };
+        let mut left = l_at + l_len - from;
+        if at.checked_add(left).is_none_or(|end| end > size) {
+            return Ok(None);
+        }
+        let mut src = from;
+        while left > 0 {
+            let n = left.min(1 << 20) as usize;
+            buf.resize(n, 0);
+            base.file.read_exact_at(&mut buf, src)?;
+            to.write_all_at(&buf, at)?;
+            (src, at, left) = (src + n as u64, at + n as u64, left - n as u64);
+        }
+    }
+    Ok(Some(at - offset))
 }

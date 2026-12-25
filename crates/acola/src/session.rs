@@ -413,16 +413,32 @@ enum Work {
         offset: u64,
         bytes: Vec<u8>,
     },
+    Delta {
+        content: u64,
+        offset: u64,
+        parts: Vec<acola_local::delta::Part>,
+    },
 }
 
 impl Work {
-    /// The result `msg` carries: a journal operation or WDATA.
+    /// The result `msg` carries: a journal operation, WDATA or DELTA.
     fn from_msg(msg: &RemoteMsg<'_>) -> Option<Work> {
         match msg {
             RemoteMsg::WData(w) => Some(Work::Data {
                 content: w.content,
                 offset: w.offset,
                 bytes: w.bytes.to_vec(),
+            }),
+            RemoteMsg::Delta(d) => Some(Work::Delta {
+                content: d.content,
+                offset: d.offset,
+                parts: (d.pieces.iter())
+                    .map(|p| acola_local::delta::Part {
+                        literal: p.literal.to_vec(),
+                        block: p.block,
+                        blocks: p.blocks,
+                    })
+                    .collect(),
             }),
             m => Op::from_msg(m).map(Work::Op),
         }
@@ -454,6 +470,11 @@ fn apply_results(q: &Bounded<Work>, mut applier: Applier, out: &Out, hooks: &Hoo
                 offset,
                 bytes,
             } => applier.data(content, offset, &bytes),
+            Work::Delta {
+                content,
+                offset,
+                parts,
+            } => applier.delta(content, offset, &parts),
         }
         if applier.has_news() {
             let _ = applier.report().send(out);
@@ -947,7 +968,7 @@ fn extra_lane_start(
             stream.reader,
             stream.writer,
             move |_, ty, body| match RemoteMsg::decode(ty, body)? {
-                RemoteMsg::WData(_) => frame(&out, &s, &pool, ty, body),
+                RemoteMsg::WData(_) | RemoteMsg::Delta(_) => frame(&out, &s, &pool, ty, body),
                 m => Err(Error::Peer(format!("{} on lane {n}", m.name()))),
             },
         )
@@ -1544,6 +1565,7 @@ mod tests {
             content: 7,
             size: 5,
             hash: None,
+            delta: None,
         }));
         send(RemoteMsg::WData(WData {
             content: 7,
@@ -1671,6 +1693,7 @@ mod tests {
             content: 7,
             size: 10,
             hash: None,
+            delta: None,
         }));
         a.exit(Some(0), None, vec![]);
         std::thread::sleep(Duration::from_millis(200));
@@ -1850,6 +1873,7 @@ mod tests {
                 content: 7,
                 size: 5,
                 hash: None,
+                delta: None,
             }));
             a.send(RemoteMsg::WData(WData {
                 content: 7,
@@ -2095,6 +2119,83 @@ mod tests {
         assert_eq!(stderr.bytes(), b"bd");
     }
 
+    /// A rewritten output comes back as a delta against the client's file (delta-copy-back):
+    /// the client answers with its signature, builds the file and says it is done.
+    #[test]
+    fn a_delta_rebuilds_the_file() {
+        use acola_local::delta;
+        let t = tree();
+        let mut x = 1u64;
+        let old: Vec<u8> = (0..2 << 20)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        std::fs::write(t.path().join("sub/big"), &old).unwrap();
+        let mut new = old.clone();
+        new.splice(1 << 20..1 << 20, *b"inserted");
+        let a = start(
+            params(t.path(), false),
+            Box::new(Sink::default()),
+            Box::new(Sink::default()),
+            || None,
+        );
+        let big = a.dirs[1].1[0];
+        a.send(RemoteMsg::CloseWrite(CloseWrite {
+            seq: 1,
+            object: big,
+            content: 7,
+            size: new.len() as u64,
+            hash: Some(*blake3::hash(&new).as_bytes()),
+            delta: Some(true),
+        }));
+        let sig = loop {
+            let (ty, body) = a.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            match LocalMsg::decode(ty, &body).unwrap() {
+                LocalMsg::Signature(s) => break (s.size, s.block, s.sums.to_vec()),
+                LocalMsg::Applied(r) => assert!(r.hashed.is_empty(), "no hash answer"),
+                _ => {}
+            }
+        };
+        assert_eq!(sig.0, old.len() as u64);
+        let ix = delta::Index::new(sig.0, sig.1, &sig.2).unwrap();
+        let mut f = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut f, &new).unwrap();
+        let mut parts = Vec::new();
+        delta::scan(&ix, &f, new.len() as u64, &mut |p| {
+            delta::add(&mut parts, p);
+            true
+        })
+        .unwrap();
+        let pieces = (parts.iter())
+            .map(|p| acola_proto::DeltaPiece {
+                literal: &p.literal,
+                block: p.block,
+                blocks: p.blocks,
+            })
+            .collect();
+        a.send(RemoteMsg::Delta(acola_proto::Delta {
+            content: 7,
+            offset: 0,
+            pieces,
+        }));
+        loop {
+            let (ty, body) = a.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            if let LocalMsg::DeltaEnd(e) = LocalMsg::decode(ty, &body).unwrap() {
+                assert_eq!((e.content, e.refetch), (7, false));
+                break;
+            }
+        }
+        a.exit(Some(0), None, vec![]);
+        next(&a.rx, "BYE");
+        let outcome = a.end();
+        assert_eq!(outcome.code(), 0, "{:?}", outcome.failures);
+        assert!(std::fs::read(t.path().join("sub/big")).unwrap() == new);
+    }
+
     /// The applier hashes a file the build announced, to see whether it may keep it; a READ
     /// sent after that CLOSE_WRITE is answered while the applier is busy with it.
     #[test]
@@ -2129,6 +2230,7 @@ mod tests {
             content: 7,
             size: SIZE as u64,
             hash: Some([0; 32]),
+            delta: None,
         }));
         // On the wire before the READ, which would overtake it in the agent's queue.
         while a.h.queued(Class::U3) > 0 {

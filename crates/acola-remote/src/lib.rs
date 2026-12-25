@@ -2,6 +2,7 @@
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 pub mod agent;
+mod delta;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod exec;
 pub mod fs;

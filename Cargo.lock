@@ -12,6 +12,7 @@ dependencies = [
  "acola-remote",
  "acola-tools",
  "aws-lc-rs",
+ "blake3",
  "libc",
  "tempfile",
 ]

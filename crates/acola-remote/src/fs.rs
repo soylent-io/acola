@@ -37,7 +37,10 @@ type Then<T> = Box<dyn FnOnce(&mut State, Result<T, Errno>) + Send>;
 /// An upload starts this long after the last close of a file (D13).
 pub const UPLOAD_DELAY: Duration = Duration::from_millis(100);
 /// Outputs of at least this size are announced by their BLAKE3 hash (D13).
-pub const HASH_MIN: u64 = 1 << 20;
+pub const HASH_MIN: u64 = acola_local::delta::MIN;
+/// Outputs come back as a delta only below this link rate, in bytes per second
+/// (delta-copy-back D2).
+pub const DELTA_MAX_RATE: f64 = 100e6;
 /// The sequential readahead window grows up to this many chunks (D1).
 const MAX_WINDOW: u64 = 32;
 /// Waits logged for push hints at most (push-hints H1); later ones are only counted.
@@ -58,8 +61,14 @@ pub const UPLOAD_PIECE: usize = 1 << 20;
 pub trait Upstream: Send + Sync {
     fn send(&self, msg: &RemoteMsg<'_>);
     fn wdata(&self, content: u64, offset: u64, bytes: Vec<u8>);
+    /// A message of the upload class (DELTA), on the lanes WDATA takes.
+    fn bulk(&self, msg: &RemoteMsg<'_>) {
+        self.send(msg);
+    }
     /// Jobs of `class` not written yet.
     fn queued(&self, class: Class) -> usize;
+    /// The link's rate estimate in bytes per second (D6).
+    fn link_rate(&self) -> f64;
 }
 
 /// A job that runs outside the file system's lock.
@@ -71,20 +80,18 @@ pub trait Spawn: Send + Sync {
     fn spawn(&self, job: Job);
 }
 
-/// Runs jobs in order on one thread, `acola-copy`, which ends when this is dropped.
+/// Runs jobs in order on one thread of its own, which ends when this is dropped.
 pub struct CopyThread(mpsc::Sender<Job>);
 
 impl CopyThread {
-    pub fn new() -> io::Result<CopyThread> {
+    pub fn new(name: &str) -> io::Result<CopyThread> {
         let (tx, rx) = mpsc::channel::<Job>();
-        thread::Builder::new()
-            .name("acola-copy".into())
-            .spawn(move || {
-                for job in rx {
-                    // Already reported by the panic hook; the next copies still run.
-                    let _ = panic::catch_unwind(AssertUnwindSafe(job));
-                }
-            })?;
+        thread::Builder::new().name(name.into()).spawn(move || {
+            for job in rx {
+                // Already reported by the panic hook; the next copies still run.
+                let _ = panic::catch_unwind(AssertUnwindSafe(job));
+            }
+        })?;
         Ok(CopyThread(tx))
     }
 }
@@ -157,6 +164,12 @@ pub struct Counters {
     pub upload_bytes: u64,
     pub upload_skipped: u64,
     pub upload_cancelled: u64,
+    /// Outputs sent as a delta (delta-copy-back), their literal bytes, the bytes the delta
+    /// saved, and deltas the client refetched whole.
+    pub delta_files: u64,
+    pub delta_bytes: u64,
+    pub delta_saved: u64,
+    pub delta_refetched: u64,
     pub errors: u64,
 }
 
@@ -228,6 +241,10 @@ impl Counters {
             ("upload_bytes", self.upload_bytes),
             ("upload_skipped", self.upload_skipped),
             ("upload_cancelled", self.upload_cancelled),
+            ("delta_files", self.delta_files),
+            ("delta_bytes", self.delta_bytes),
+            ("delta_saved", self.delta_saved),
+            ("delta_refetched", self.delta_refetched),
             ("errors", self.errors),
         ];
         list.extend(Dropped::ALL.map(|d| (d.name(), self.dropped(d))));
@@ -422,8 +439,19 @@ struct Upload {
     blob: Arc<Blob>,
     size: u64,
     sent: u64,
-    /// Waiting for APPLIED's answer to the hash (D13).
-    asked: bool,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Waiting for the answer to its hash (D13).
+    Asked,
+    /// Sent whole, as WDATA.
+    Whole,
+    /// Scanned and sent as DELTA (delta-copy-back D3).
+    Scanning,
+    /// Sent as DELTA, waiting for DELTA_END.
+    Verify,
 }
 
 /// A file ready to be journaled: frozen in [`State::take_due`], hashed outside the lock.
@@ -520,6 +548,10 @@ pub struct State {
     /// The kernel opens files itself and releases no handle (fuse-no-open N1).
     no_open: bool,
     uploads: VecDeque<Upload>,
+    /// Deltas to scan, started once the lock is released.
+    deltas: Vec<crate::delta::Job>,
+    /// The client takes deltas (HELLO's DELTA).
+    delta: bool,
     /// Every inode with dirty staged content, and some whose content no longer is:
     /// [`State::take_due`] drops those, so neither it nor [`Fs::results_done`] scans every node.
     dirty: BTreeSet<Ino>,
@@ -550,6 +582,8 @@ pub struct Fs {
     up: Arc<dyn Upstream>,
     staging: Arc<Staging>,
     spawn: Arc<dyn Spawn>,
+    /// Where deltas are scanned.
+    delta_spawn: Arc<dyn Spawn>,
     /// Itself, for the copies to report back.
     me: Weak<Fs>,
     /// Where the tests make a copy panic: [`Fault`].
@@ -607,7 +641,11 @@ enum Writable {
 
 impl Fs {
     /// A file system of the tree whose root is `root` with `attr`, staging writes in `staging`;
-    /// copies of staged files run on `spawn`.
+    /// copies of staged files run on `spawn`, scans for deltas on `delta_spawn`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts of a session, each its own"
+    )]
     pub fn new(
         root: NodeRef,
         attr: &acola_proto::Attr<'_>,
@@ -616,6 +654,7 @@ impl Fs {
         read_only: bool,
         up: Arc<dyn Upstream>,
         spawn: Arc<dyn Spawn>,
+        delta_spawn: Arc<dyn Spawn>,
     ) -> Arc<Fs> {
         let mut s = State {
             nodes: HashMap::new(),
@@ -641,6 +680,8 @@ impl Fs {
             appends: HashSet::new(),
             dir_snapshots: HashMap::new(),
             uploads: VecDeque::new(),
+            deltas: Vec::new(),
+            delta: false,
             dirty: BTreeSet::new(),
             journaling: 0,
             read_only,
@@ -657,6 +698,7 @@ impl Fs {
             up,
             staging,
             spawn,
+            delta_spawn,
             me: me.clone(),
             #[cfg(test)]
             fault: std::sync::atomic::AtomicU8::new(Fault::None as u8),
@@ -669,15 +711,43 @@ impl Fs {
 
     /// Runs `f` on the state, then starts the copies it left, with the lock released.
     fn with<R>(&self, f: impl FnOnce(&mut State, &dyn Upstream) -> R) -> R {
-        let (r, work) = {
+        let (r, work, deltas) = {
             let mut s = self.lock();
             // Set only while a message is handled; a panic there leaves it set.
             s.answering = false;
             let r = f(&mut s, &*self.up);
-            (r, std::mem::take(&mut s.work))
+            (
+                r,
+                std::mem::take(&mut s.work),
+                std::mem::take(&mut s.deltas),
+            )
         };
         self.start(work);
+        for job in deltas {
+            self.start_delta(job);
+        }
         r
+    }
+
+    /// The client takes deltas (HELLO's DELTA, delta-copy-back D3).
+    pub fn take_deltas(&self, on: bool) {
+        self.lock().delta = on;
+    }
+
+    /// Scans `job` on the delta thread and sends its frames, while it is still wanted.
+    fn start_delta(&self, job: crate::delta::Job) {
+        let (me, up) = (self.me.clone(), self.up.clone());
+        self.delta_spawn.spawn(Box::new(move || {
+            let go = || {
+                me.upgrade()
+                    .is_some_and(|fs| fs.lock().scanning(job.content))
+            };
+            let r = panic::catch_unwind(AssertUnwindSafe(|| crate::delta::send(&job, &*up, &go)))
+                .unwrap_or_else(|_| Err(io::Error::other("the delta scan panicked")));
+            if let Some(fs) = me.upgrade() {
+                fs.lock().delta_done(&job, r);
+            }
+        }));
     }
 
     fn start(&self, work: Vec<Work>) {
@@ -1296,9 +1366,39 @@ impl State {
                     if h.have {
                         self.uploads.remove(i);
                         self.stats.upload_skipped += 1;
-                    } else {
-                        self.uploads[i].asked = false;
+                    } else if self.uploads[i].phase == Phase::Asked {
+                        self.uploads[i].phase = Phase::Whole;
                     }
+                }
+            }
+            LocalMsg::Signature(sig) => {
+                let Some(u) = (self.uploads.iter_mut())
+                    .find(|u| u.content == sig.content && u.phase == Phase::Asked)
+                else {
+                    return;
+                };
+                u.phase = Phase::Scanning;
+                self.deltas.push(crate::delta::Job {
+                    content: u.content,
+                    blob: u.blob.clone(),
+                    size: u.size,
+                    base: sig.size,
+                    block: sig.block,
+                    sums: sig.sums.to_vec(),
+                });
+            }
+            LocalMsg::DeltaEnd(e) => {
+                let Some(i) = self.uploads.iter().position(|u| {
+                    u.content == e.content && matches!(u.phase, Phase::Scanning | Phase::Verify)
+                }) else {
+                    return;
+                };
+                if e.refetch {
+                    let u = &mut self.uploads[i];
+                    (u.phase, u.sent) = (Phase::Whole, 0);
+                    self.stats.delta_refetched += 1;
+                } else {
+                    self.uploads.remove(i);
                 }
             }
             _ => {}
@@ -2814,6 +2914,7 @@ impl State {
             return;
         };
         let (r, mtime) = (n.r, due.mtime);
+        let delta = hash.is_some() && self.delta && up.link_rate() < DELTA_MAX_RATE;
         // An earlier content of the same file is replaced by this one.
         let before = self.uploads.len();
         self.uploads.retain(|u| u.object != due.ino);
@@ -2825,6 +2926,7 @@ impl State {
                 content: due.content,
                 size: due.size,
                 hash,
+                delta: delta.then_some(true),
             })
         });
         self.journal(up, |seq| {
@@ -2845,15 +2947,50 @@ impl State {
                 blob: due.blob,
                 size: due.size,
                 sent: 0,
-                asked: hash.is_some(),
+                phase: if hash.is_some() {
+                    Phase::Asked
+                } else {
+                    Phase::Whole
+                },
             });
         }
     }
 
     fn next_piece(&mut self) -> Option<(u64, Arc<Blob>, u64, usize)> {
-        let u = self.uploads.iter().find(|u| !u.asked)?;
+        let u = self.uploads.iter().find(|u| u.phase == Phase::Whole)?;
         let len = (u.size - u.sent).min(UPLOAD_PIECE as u64) as usize;
         Some((u.content, u.blob.clone(), u.sent, len))
+    }
+
+    /// Whether the delta of `content` is still being scanned and wanted.
+    pub(crate) fn scanning(&self, content: u64) -> bool {
+        (self.uploads.iter()).any(|u| u.content == content && u.phase == Phase::Scanning)
+    }
+
+    /// The scan of `job` ended: its upload waits for DELTA_END, or goes whole when the
+    /// signature did not fit; a failure drops it, so the client reports the content missing.
+    fn delta_done(&mut self, job: &crate::delta::Job, r: io::Result<crate::delta::Outcome>) {
+        use crate::delta::Outcome;
+        if let Ok(Outcome::Sent(literal)) = r {
+            self.stats.delta_files += 1;
+            self.stats.delta_bytes += literal;
+            self.stats.delta_saved += job.size.saturating_sub(literal);
+        }
+        // DELTA_END may have come first.
+        let Some(i) = (self.uploads.iter())
+            .position(|u| u.content == job.content && u.phase == Phase::Scanning)
+        else {
+            return;
+        };
+        match r {
+            Ok(Outcome::Sent(_)) => self.uploads[i].phase = Phase::Verify,
+            Ok(Outcome::BadSignature) => self.uploads[i].phase = Phase::Whole,
+            Ok(Outcome::Stopped) => {}
+            Err(_) => {
+                self.uploads.remove(i);
+                self.stats.errors += 1;
+            }
+        }
     }
 
     fn piece_sent(&mut self, content: u64, len: usize) {

@@ -68,12 +68,32 @@
   size, mtime or ctime differ), it answers with a refetch for that content, and the agent sends
   the whole file as WDATA.
 
+- As built (2026-12-25):
+  - Feature bit `DELTA` = `1 << 8`. The agent asks for a signature with CLOSE_WRITE's tagged
+    field 1 `delta`, set only under `DELTA` and below `DELTA_MAX_RATE`; a client that may build
+    on a file answers with SIGNATURE (local → remote `0x38`, class C4, optional) in place of
+    the `hashed` answer, else with `have = false` as before. Without the field a client sends
+    no signature, so neither side needs the other's link rate.
+  - SIGNATURE: content, the client file's size and block size, and 20 bytes of sums per
+    block. DELTA (remote → local `0x48`, U4, optional): content, the offset of its first
+    piece, and pieces of literal bytes followed by a run of blocks. Each frame carries its
+    offset, so frames on several lanes may arrive in any order.
+  - DELTA_END (local → remote `0x39`, C0, optional) ends every signature once: the file was
+    built and matched its hash, it was dropped (the build removed it), or `refetch`. The agent
+    keeps the upload until then, so the session does not end while a refetch may come; after
+    a refetch, DELTA frames still on the way are ignored and WDATA fills an emptied
+    temporary file.
+
 ## D4. Where the work runs
 
-- The client reads its base once for the signature and once for the copies, on the applier's
-  thread pool, off the thread that applies journal operations (as hashing is now, D13).
+- The client reads its base once for the signature and once for the copies. As built, both
+  run on the applier's thread, where the `keep_same` hash of D13 already runs (the applier has
+  no pool); the signature reads at about 1.4 GB/s on the older Intel Mac (task 1.2), and the
+  base stays open from the signature to the end of the delta.
 - The agent computes the delta off the upload thread, so other files keep moving while a large
-  one is scanned. The staged file or the upper layer's copy is read once.
+  one is scanned. The staged file or the upper layer's copy is read once. As built: one
+  `acola-delta` thread scans in arrival order and queues frames while the upload class holds
+  less than 2 MiB, so a scan never runs far ahead of the link.
 
 ## Alternatives
 
