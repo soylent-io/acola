@@ -15,8 +15,8 @@ Environment: a client and a Linux build host; group 4 also a WAN link, emulated 
 
 ## 3. The way back
 
-- [ ] 3.1 The reverse rewrite (GI5) in plain mode, before the hash; verify with unit tests, and on a Linux build host that after a build's `git add` the client's `git status` reads no other file (traced)
-- [ ] 3.2 The same in the overlay mode, before the scan; verify the same way, and with a build killed after `git add`, that the next session brings the index back valid and with the file staged
+- [x] 3.1 The reverse rewrite (GI5) in plain mode, before the hash; verify with unit tests, and on a Linux build host that after a build's `git add` the client's `git status` reads no other file (traced)
+- [x] 3.2 The same in the overlay mode, through the same uploader; verify the same way, and with a build killed after `git add`, that the next session brings the index back valid and with the file staged
 
 ## 4. Checks
 

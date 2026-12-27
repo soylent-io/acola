@@ -56,12 +56,17 @@ index the agent cannot parse whole SHALL be served byte for byte.
 ### Requirement: An index the build writes fits the client
 An index the build writes SHALL come back with the client's inodes and owner in every entry whose
 file is still as the client has it. Its paths, object ids, modes, stages and flags SHALL come back
-as the build wrote them.
+as the build wrote them. After an interrupted build in the overlay mode it MAY come back exactly as
+the build wrote it.
 
 #### Scenario: File staged by the build
 - **WHEN** the build changes one tracked file and runs `git add` on it
 - **THEN** after the build the client's git shows that file staged, and the client's next
   `git status` reads the content of no other tracked file
+
+#### Scenario: Interrupted build
+- **WHEN** a build in the overlay mode is cut off after its `git add`, and another build starts
+- **THEN** the client's index is valid and shows the file staged
 
 #### Scenario: Next build
 - **WHEN** the same command runs again

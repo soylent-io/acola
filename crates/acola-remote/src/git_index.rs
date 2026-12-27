@@ -43,6 +43,18 @@ struct Entry {
     suffix: Range<usize>,
 }
 
+/// User and group.
+pub type Owner = (u32, u32);
+
+/// An index as the build reads it.
+pub struct Matched {
+    pub bytes: Vec<u8>,
+    /// Entries that matched.
+    pub n: usize,
+    /// The owner the matched entries had, if it was one.
+    pub owner: Option<Owner>,
+}
+
 /// A parsed index.
 pub struct Index {
     bytes: Vec<u8>,
@@ -89,6 +101,10 @@ impl Index {
         self.entries.len()
     }
 
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Runs `f` with each entry's path.
     pub fn each(&self, mut f: impl FnMut(&[u8])) {
         let mut path = Vec::new();
@@ -99,23 +115,54 @@ impl Index {
     }
 
     /// The index with `owner` and the mount's inode in each entry that matches the file `shown`
-    /// gives for its path (GI2), and how many matched.
-    pub fn matched(
-        mut self,
-        owner: (u32, u32),
+    /// gives for its path (GI2).
+    pub fn matched(self, owner: Owner, mut shown: impl FnMut(&[u8]) -> Option<Shown>) -> Matched {
+        let mut client = None;
+        let mut mixed = false;
+        let (bytes, n) = self.rewrite(|path, e| {
+            let s = shown(path).filter(|s| matches(e, s, s.client_ino))?;
+            let theirs = (be32(e, UID), be32(e, GID));
+            mixed |= *client.get_or_insert(theirs) != theirs;
+            Some((s.ino, owner))
+        });
+        Matched {
+            bytes,
+            n,
+            owner: client.filter(|_| !mixed),
+        }
+    }
+
+    /// The way back (GI5): `client`'s owner and the client's inode in each entry that records
+    /// the file `shown` gives as the mount shows it, with `owner`. And how many did.
+    pub fn returned(
+        self,
+        owner: Owner,
+        client: Owner,
         mut shown: impl FnMut(&[u8]) -> Option<Shown>,
+    ) -> (Vec<u8>, usize) {
+        self.rewrite(|path, e| {
+            let s = shown(path).filter(|s| matches(e, s, s.ino))?;
+            ((be32(e, UID), be32(e, GID)) == owner).then_some((s.client_ino, client))
+        })
+    }
+
+    /// Sets the inode and owner `new` gives for an entry's path and fields, and the checksum;
+    /// returns how many entries it gave them for.
+    fn rewrite(
+        mut self,
+        mut new: impl FnMut(&[u8], &[u8]) -> Option<(u64, Owner)>,
     ) -> (Vec<u8>, usize) {
         let mut n = 0;
         let mut path = Vec::new();
         for e in &self.entries {
             e.path(&self.bytes, &mut path);
             let b = &mut self.bytes[e.at..e.at + STAT];
-            let Some(s) = shown(&path).filter(|s| matches(b, s)) else {
+            let Some((ino, (uid, gid))) = new(&path, b) else {
                 continue;
             };
-            b[INO..INO + 4].copy_from_slice(&(s.ino as u32).to_be_bytes());
-            b[UID..UID + 4].copy_from_slice(&owner.0.to_be_bytes());
-            b[GID..GID + 4].copy_from_slice(&owner.1.to_be_bytes());
+            for (at, v) in [(INO, ino as u32), (UID, uid), (GID, gid)] {
+                b[at..at + 4].copy_from_slice(&v.to_be_bytes());
+            }
             n += 1;
         }
         if let Some(hash) = self.sum {
@@ -217,15 +264,15 @@ fn varint(b: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-/// The entry records the file as it is on the client now.
-fn matches(e: &[u8], s: &Shown) -> bool {
+/// The entry records the file as it is on the client now, with the inode `ino`.
+fn matches(e: &[u8], s: &Shown, ino: u64) -> bool {
     let time = |at: usize, ns: i64| {
         be32(e, at) == ns.div_euclid(1_000_000_000) as u32
             && matches!(be32(e, at + 4), n if n == 0 || n == ns.rem_euclid(1_000_000_000) as u32)
     };
     time(CTIME, s.ctime)
         && time(MTIME, s.mtime)
-        && be32(e, INO) == s.client_ino as u32
+        && be32(e, INO) == ino as u32
         && be32(e, SIZE) == s.size as u32
 }
 
@@ -290,7 +337,7 @@ pub(crate) mod tests {
         Index::parse(bytes.to_vec())
             .unwrap()
             .matched((0, 0), |_| Some(s))
-            .1
+            .n
     }
 
     #[test]
@@ -300,8 +347,9 @@ pub(crate) mod tests {
         let b = index(&entries, b"TREE\0\0\0\x03abc");
         let i = Index::parse(b.clone()).unwrap();
         assert!(paths(&i).iter().eq(names.iter().map(|p| p.as_bytes())));
-        let (out, n) = i.matched((3, 4), |p| (p != b"a").then(shown));
-        assert_eq!((n, out.len()), (3, b.len()));
+        let m = i.matched((3, 4), |p| (p != b"a").then(shown));
+        let out = m.bytes;
+        assert_eq!((m.n, m.owner, out.len()), (3, Some((501, 20)), b.len()));
         let j = Index::parse(out.clone()).expect("a valid checksum");
         for (k, &Entry { at, .. }) in j.entries.iter().enumerate() {
             let e = &out[at..];
@@ -314,6 +362,35 @@ pub(crate) mod tests {
             back[at + UID..at + GID + 4].copy_from_slice(&b[at + UID..at + GID + 4]);
         }
         assert_eq!(back[..b.len() - SHA1_LEN], b[..b.len() - SHA1_LEN]);
+        // GI5 undoes it whole, and changes nothing the second time.
+        for from in [out, b.clone()] {
+            let i = Index::parse(from).unwrap();
+            assert_eq!(i.returned((3, 4), (501, 20), |_| Some(shown())).0, b);
+        }
+    }
+
+    /// What the build recorded of a file that is not the client's, or under another owner,
+    /// stays; owners that differ give none to go back to.
+    #[test]
+    fn the_way_back_leaves_other_entries() {
+        let b = index(&[("a", 5, 10), ("b", 5, 11), ("c", 6, 10)], b"");
+        let back = |owner| {
+            let i = Index::parse(b.clone()).unwrap();
+            i.returned(owner, (1, 2), |_| Some(shown()))
+        };
+        assert_eq!(back((0, 0)), (b.clone(), 0));
+        let (out, n) = back((501, 20));
+        let inos: Vec<u32> = (Index::parse(out.clone()).unwrap().entries.iter())
+            .map(|e| be32(&out[e.at..], INO))
+            .collect();
+        assert_eq!((n, inos), (1, vec![77, 5, 6]));
+
+        let mut b = index(&[("a", 77, 10), ("b", 77, 10)], b"");
+        b[HEADER + UID + 3] ^= 1;
+        b.truncate(b.len() - SHA1_LEN);
+        sign(&mut b, &SHA1_FOR_LEGACY_USE_ONLY);
+        let m = Index::parse(b).unwrap().matched((3, 4), |_| Some(shown()));
+        assert_eq!((m.n, m.owner), (2, None));
     }
 
     #[test]
@@ -434,9 +511,12 @@ pub(crate) mod tests {
         };
         let m = d.join("a").metadata().unwrap();
         let same = parsed().matched((m.uid(), m.gid()), shown(None));
-        assert_eq!(same, (b.clone(), names.len()), "{form}");
+        assert_eq!((same.bytes, same.n), (b.clone(), names.len()), "{form}");
 
-        let (other, _) = parsed().matched((3, 4), shown(Some(123_456_789)));
+        let other = parsed().matched((3, 4), shown(Some(123_456_789))).bytes;
+        let back = Index::parse(other.clone()).expect(&form);
+        let back = back.returned((3, 4), (m.uid(), m.gid()), shown(Some(123_456_789)));
+        assert_eq!(back, (b.clone(), names.len()), "{form}");
         std::fs::write(&file, &other).unwrap();
         let debug = git(d, &["ls-files", "--debug"]);
         assert_eq!(
@@ -534,7 +614,7 @@ pub(crate) mod tests {
                 };
                 parsed += 1;
                 let (len, before) = (i.len(), paths(&i));
-                let (out, n) = i.matched((1, 2), |_| {
+                let m = i.matched((1, 2), |_| {
                     Some(Shown {
                         client_ino: 0,
                         ino: 5,
@@ -543,8 +623,8 @@ pub(crate) mod tests {
                         ctime: 0,
                     })
                 });
-                assert!(n <= len && out.len() == b.len());
-                assert_eq!(paths(&Index::parse(out).unwrap()), before);
+                assert!(m.n <= len && m.bytes.len() == b.len());
+                assert_eq!(paths(&Index::parse(m.bytes).unwrap()), before);
             }
         }
         (inputs, parsed)

@@ -22,6 +22,8 @@ const STAGING_CAP: usize = 8;
 struct Up {
     msgs: Mutex<Vec<(u8, Vec<u8>)>>,
     wdata: Mutex<Vec<(u64, u64, usize)>>,
+    /// The content of the pieces.
+    pieces: Mutex<Vec<Vec<u8>>>,
     /// What `queued` answers, for every class.
     queued: AtomicUsize,
     /// What `link_rate` answers.
@@ -39,6 +41,7 @@ impl Upstream for Up {
             .lock()
             .unwrap()
             .push((content, offset, bytes.len()));
+        self.pieces.lock().unwrap().push(bytes);
     }
     fn bulk(&self, msg: &RemoteMsg<'_>) {
         self.send(msg);
@@ -3101,6 +3104,48 @@ mod git_index {
             assert_eq!(["b", "c", "d"].map(|p| inode(&got, p)), [11, 12, 13]);
             // The build still sees the files as listed first.
             assert_eq!(now(&lookup(&t.fs, ROOT, "b")).unwrap().unwrap().ctime, TIME);
+        }
+    }
+
+    /// The index the build writes, before or after its rename, is uploaded with the client's
+    /// numbers for the files it left alone; the build reads its own.
+    #[test]
+    fn a_written_index_goes_back_with_the_clients_numbers() {
+        for renamed in [false, true] {
+            let t = setup();
+            let bytes = index(&[("a", 10, 5), ("b", 11, 5)], b"");
+            let root = || {
+                vec![
+                    entry(b"a", 10, Kind::File, 5, TIME),
+                    entry(b"b", 11, Kind::File, 5, TIME),
+                ]
+            };
+            let file = tree(&t, bytes.len() as u64, root());
+            let rx = read(&t, file, 0, 1 << 20);
+            feed(&t, &bytes);
+            recheck(&t, |_| Some(root()));
+            let new = now(&rx).unwrap();
+            let git = ino(&t, ROOT, ".git");
+            let b = ino(&t, ROOT, "b");
+            // The build changes "b" and stages it.
+            let fh = op(|done| open_fh(&t.fs, b, true, true, done)).unwrap();
+            t.fs.write(fh, 0, b"built").unwrap();
+            t.fs.release(fh);
+            let (made, fh) = op(|d| t.fs.create(git, b"index.lock", 0o644, d)).unwrap();
+            t.fs.write(fh, 0, &new).unwrap();
+            t.fs.release(fh);
+            if renamed {
+                op(|d| t.fs.rename(git, b"index.lock", git, b"index", 0, d)).unwrap();
+            }
+            uploads(&t);
+            assert_eq!(t.fs.stats().git_index_returned, 1, "renamed: {renamed}");
+            let sent = t.up.pieces.lock().unwrap();
+            let sent = sent.iter().find(|d| d.starts_with(b"DIRC")).unwrap();
+            assert!(Index::parse(sent.clone()).is_some());
+            assert_eq!((inode(sent, "a"), inode(sent, "b")), (10, b));
+            // The build's own copy is as it wrote it.
+            let got = now(&read(&t, made.ino, 0, 1 << 20)).unwrap();
+            assert_eq!(got, new);
         }
     }
 

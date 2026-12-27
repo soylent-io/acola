@@ -770,11 +770,15 @@ fn git_index_line(stat: &dyn Fn(&str) -> u64) -> Option<String> {
         "git_index_left",
         "git_index_unknown",
         "git_index_large",
+        "git_index_returned",
     ];
-    let [matched, left, unknown, large] = names.map(stat);
+    let [matched, left, unknown, large, returned] = names.map(stat);
     let mut parts = Vec::new();
     if matched + left > 0 {
         parts.push(format!("{matched} entries matched, {left} left"));
+    }
+    if returned > 0 {
+        parts.push(format!("{returned} sent back with the client's numbers"));
     }
     for (n, why) in [(unknown, "unknown form"), (large, "too large")] {
         if n > 0 {
@@ -1640,6 +1644,10 @@ mod tests {
         assert_eq!(
             line(&[("git_index_matched", 7), ("git_index_left", 1)]).unwrap(),
             "git index: 7 entries matched, 1 left"
+        );
+        assert_eq!(
+            line(&[("git_index_matched", 7), ("git_index_returned", 6)]).unwrap(),
+            "git index: 7 entries matched, 0 left, 6 sent back with the client's numbers"
         );
         assert_eq!(
             line(&[("git_index_unknown", 1)]).unwrap(),

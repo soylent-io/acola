@@ -20,7 +20,7 @@ use acola_proto::{
     NewSymlink, NodeRef, Read, RemoteMsg, Remove, Rename, SetAttr,
 };
 
-use crate::git_index::{Index, Shown};
+use crate::git_index::{Index, Owner, Shown};
 use crate::staging::{Blob, Staging};
 use crate::store::{CHUNK, Refused, Store};
 
@@ -187,6 +187,7 @@ pub struct Counters {
     /// served as they are, for a form the agent does not know or for their size.
     pub git_index_matched: u64,
     pub git_index_left: u64,
+    pub git_index_returned: u64,
     pub git_index_unknown: u64,
     pub git_index_large: u64,
     pub errors: u64,
@@ -267,6 +268,7 @@ impl Counters {
             ("delta_fast_link", self.delta_fast_link),
             ("git_index_matched", self.git_index_matched),
             ("git_index_left", self.git_index_left),
+            ("git_index_returned", self.git_index_returned),
             ("git_index_unknown", self.git_index_unknown),
             ("git_index_large", self.git_index_large),
             ("errors", self.errors),
@@ -712,6 +714,8 @@ pub struct State {
     wait_cap: usize,
     /// Git indexes are matched with the mount (change git-index GI6).
     git_index: bool,
+    /// The client's owner in the matched index of each working tree, for the way back (GI5).
+    git_owner: HashMap<Ino, Owner>,
     /// Reads waiting for the match of a git index.
     index_wait: HashMap<Ino, Vec<IndexWait>>,
     /// By index.
@@ -860,6 +864,7 @@ impl Fs {
             waits: Vec::new(),
             wait_cap: 0,
             git_index: false,
+            git_owner: HashMap::new(),
             index_wait: HashMap::new(),
             rechecks: HashMap::new(),
         };
@@ -1310,7 +1315,8 @@ impl Fs {
     /// `room` bytes. True when it stopped at a full class with pieces left to queue. Called from
     /// one thread only.
     pub fn upload_step(&self, all: bool, room: usize) -> bool {
-        for due in self.take_due(all) {
+        for mut due in self.take_due(all) {
+            self.return_index(&mut due);
             let hash = if due.size >= HASH_MIN {
                 due.blob.file().and_then(|f| hash_file(&f, due.size)).ok()
             } else {
@@ -1338,6 +1344,39 @@ impl Fs {
             }
             self.up.wdata(content, offset, buf);
             self.piece_sent(content, len);
+        }
+    }
+
+    /// A git index the build wrote goes back with the client's inodes and owner (GI5), in a file
+    /// of its own: the build keeps reading the mount's. One this can't do goes as written.
+    fn return_index(&self, due: &mut Due) {
+        if due.size > INDEX_MAX {
+            return;
+        }
+        let Some((top, client)) = self.lock().index_owner(due.ino) else {
+            return;
+        };
+        let read = || {
+            let mut bytes = vec![0; due.size as usize];
+            due.blob.file()?.read_exact_at(&mut bytes, 0)?;
+            io::Result::Ok(bytes)
+        };
+        let Some(index) = read().ok().and_then(Index::parse) else {
+            return;
+        };
+        let (bytes, n) = self.lock().returned_index(top, client, index);
+        // Staged work depends on it: only one that parses, checksum and all, goes back.
+        let Some(index) = Index::parse(bytes).filter(|_| n > 0) else {
+            return;
+        };
+        let write = || {
+            let (blob, file) = self.staging.create()?;
+            file.write_all_at(index.bytes(), 0)?;
+            io::Result::Ok(blob)
+        };
+        if let Ok(blob) = write() {
+            due.blob = Arc::new(blob);
+            self.lock().stats.git_index_returned += n as u64;
         }
     }
 
@@ -2570,18 +2609,35 @@ impl State {
 
     /// The directory whose `.git/index` `ino` is, when it is to be matched with the mount (GI1).
     fn git_worktree(&self, ino: Ino) -> Option<Ino> {
-        let n = &self.nodes[&ino];
         // A failed copy-up is read as it is, like any file.
-        if !self.git_index || !State::follows_local(&self.copies, ino, n) {
-            return None;
-        }
-        n.names.iter().find_map(|(dir, name)| {
-            if **name != *b"index" {
+        (self.git_index && State::follows_local(&self.copies, ino, &self.nodes[&ino]))
+            .then(|| self.in_git_dir(ino, &[b"index"]))?
+    }
+
+    /// The directory in whose `.git` `ino` has one of `names`.
+    fn in_git_dir(&self, ino: Ino, names: &[&[u8]]) -> Option<Ino> {
+        self.nodes.get(&ino)?.names.iter().find_map(|(dir, name)| {
+            if !names.contains(&&**name) {
                 return None;
             }
             let (top, git) = self.nodes.get(dir)?.names.first()?;
             (**git == *b".git").then_some(*top)
         })
+    }
+
+    /// The working tree of the index `ino` and the client's owner in it, once one was matched.
+    /// git writes the index as `index.lock`, and may run hooks before it renames it.
+    fn index_owner(&self, ino: Ino) -> Option<(Ino, Owner)> {
+        if self.git_owner.is_empty() {
+            return None;
+        }
+        let top = self.in_git_dir(ino, &[b"index", b"index.lock"])?;
+        Some((top, *self.git_owner.get(&top)?))
+    }
+
+    /// `index`, of the working tree `top`, as the client's git would have it.
+    fn returned_index(&self, top: Ino, client: Owner, index: Index) -> (Vec<u8>, usize) {
+        index.returned(crate::platform::owner(), client, self.shown_below(top))
     }
 
     /// Matches the index `ino` with the files below `top`, once for all its readers (GI2, GI3),
@@ -2686,8 +2742,24 @@ impl State {
         same: &HashSet<Ino>,
     ) {
         let entries = index.len();
+        let mut shown = self.shown_below(top);
+        let m = index.matched(crate::platform::owner(), |path| {
+            shown(path).filter(|s| same.contains(&s.ino))
+        });
+        drop(shown);
+        self.stats.git_index_matched += m.n as u64;
+        self.stats.git_index_left += (entries - m.n) as u64;
+        match m.owner {
+            Some(o) => _ = self.git_owner.insert(top, o),
+            None => _ = self.git_owner.remove(&top),
+        }
+        self.index_matched(up, ino, version, Some(m.bytes));
+    }
+
+    /// The client's file at a path below `top`, for paths in the order of an index.
+    fn shown_below(&self, top: Ino) -> impl FnMut(&[u8]) -> Option<Shown> {
         let mut last: Option<(Vec<u8>, Option<Ino>)> = None;
-        let (bytes, n) = index.matched(crate::platform::owner(), |path| {
+        move |path| {
             let (dir, name) = split_path(path);
             let at = match &last {
                 Some((d, at)) if d == dir => *at,
@@ -2697,12 +2769,8 @@ impl State {
                     at
                 }
             };
-            let file = self.child(at?, name)?;
-            self.shown(file).filter(|_| same.contains(&file))
-        });
-        self.stats.git_index_matched += n as u64;
-        self.stats.git_index_left += (entries - n) as u64;
-        self.index_matched(up, ino, version, Some(bytes));
+            self.shown(self.child(at?, name)?)
+        }
     }
 
     /// Asks for the listings of `dirs` once more, all at once, for the match of `index`, and runs

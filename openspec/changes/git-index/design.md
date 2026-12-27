@@ -125,10 +125,17 @@ are those the mount shows, and whose size and times are still the listing's, get
 low 32 bits and the client's owner. The owner comes from the entries GI2 matched, when they all
 have one; without it the index goes back as written.
 
-Both ways results return use it: the journal's upload in plain mode, and the overlay mode's
-copy-back, where the upper file is replaced before the scan with its mtime kept, so that "same
-content" is decided on what the client gets. [?] That an interrupted build's reconciliation in the
-next session, whose inode numbers differ, sends the index as written (task 3.2).
+The uploader does it, for a file named `index` or `index.lock` in a `.git` directory (git may run
+hooks before the rename). The upload gets a staged file of its own; the build goes on reading what
+it wrote. The overlay mode's copy-back writes its files through the same uploader, so one place
+serves both modes, and the client compares the hash of what it gets.
+
+- An entry of a file the build changed stays as written: the client's git reads that file.
+- The index of an interrupted overlay build goes back in the next session, whose inode numbers
+  differ, as written: valid, with its staged files, but the client's next `git status` reads every
+  file, and until then a build matches nothing [v] (2026-12-27).
+- Rejected: replacing the overlay's upper file before the scan. It needs a crash-safe replacement
+  and gains nothing.
 
 ### GI6. Setting and statistics
 

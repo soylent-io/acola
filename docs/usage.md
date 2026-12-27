@@ -423,14 +423,14 @@ acola suggests `push_files` patterns; `pull_files` you choose yourself.
   after `never read`, how many pushed files were evicted unread.
 - On a Linux build host, git in a build reads the tree's `.git/index` with the inode numbers and
   owner the build sees, for each file that is as the index records it, so `git status` does not
-  read every tracked file again over the link. The client's own index does not change. Files edited after the
-  build started are found when git first reads the index; an edit after that may show only once
-  the build reads the file. A split
-  index, a sparse index and one over 64 MiB, or over half the content store, are served as they
-  are; `--stats` says so. An index
-  the build itself writes, as with `git add`, comes back with the host's numbers, and the next
-  `git status` on the client reads the files again. `git_index = false` in `.acola` turns this
-  off.
+  read every tracked file again over the link. The client's own index does not change. Files
+  edited after the build started are found when git first reads the index; an edit after that may
+  show only once the build reads the file. An index the build itself writes, as with `git add`,
+  comes back with the client's numbers, so the next `git status` on the client reads only the
+  files the build changed. After an interrupted overlay build it comes back with the host's, and
+  that `git status` reads every file once. A split index, a sparse index and one over 64 MiB, or
+  over half the content store, are served as they are; `--stats` says so. `git_index = false` in
+  `.acola` turns this off.
 - The agent reads FUSE requests on one thread. `fuse_queues = N` in a host's entry of
   `~/.config/acola/config.toml` reads them on N threads, each with its own cloned `/dev/fuse`
   descriptor (0 to 256; 0 means one per CPU of the host; at most one per CPU). One was fastest
