@@ -39,8 +39,8 @@ pub const UPLOAD_DELAY: Duration = Duration::from_millis(100);
 /// Outputs of at least this size are announced by their BLAKE3 hash (D13).
 pub const HASH_MIN: u64 = acola_local::delta::MIN;
 /// Outputs come back as a delta only below this link rate, in bytes per second
-/// (delta-copy-back D2).
-pub const DELTA_MAX_RATE: f64 = 100e6;
+/// (delta-copy-back D2): half of the slowest scan's rate on a build host.
+pub const DELTA_MAX_RATE: f64 = 185e6;
 /// The sequential readahead window grows up to this many chunks (D1).
 const MAX_WINDOW: u64 = 32;
 /// Waits logged for push hints at most (push-hints H1); later ones are only counted.

@@ -50,10 +50,10 @@
   (100 ms), so the applier already has the final name when CLOSE_WRITE arrives; GNU ld and ar
   unlink the old file and create a new one, whose base is gone in plain mode (task 1.1).
 - The link-rate rule, as for compression (native-protocol D6): a delta only when the link is
-  slower than the agent can compute it. The agent's scan runs at 200 to 470 MB/s per
-  core in the worst case (task 1.2), so the delta is used below `DELTA_MAX_RATE` = 100 MB/s of
-  link rate (the pacer's estimate, as for the codec rule): a WAN link gets deltas, a LAN link
-  whole files.
+  slower than the agent can compute it. The agent's scan runs at 370 to 410 MB/s per
+  core in the worst case on a Linux build host (task 1.2), so the delta is used below
+  `DELTA_MAX_RATE` = 185 MB/s of link rate (the pacer's estimate, as for the codec rule): a WAN
+  link gets deltas, a LAN link whole files.
 
 ## D3. Protocol
 
@@ -149,7 +149,7 @@ to 16 bytes), on 256 MiB of random data, one core:
 
 - No 2-CPU build host is available now: that row is open; the rate is per core, so a second
   core does not change it.
-- `DELTA_MAX_RATE` = 100 MB/s, half of the slowest worst-case scan measured: on a WAN link
+- `DELTA_MAX_RATE` was 100 MB/s, half of the slowest worst-case scan measured: on a WAN link
   (about 6 MB/s) the scan of a 146 MB file takes at most 0.7 s of the 24 s its whole upload
   takes; on the LAN link (about 1 GB/s) whole files go.
 
@@ -162,10 +162,33 @@ data, block size 16 KiB, one thread, medians of 7 (Mac: 5, with other programs r
 | The same, pinned to 2 CPUs (an approximation of a 2-CPU host) | 3.5 GB/s | 1.4 GB/s | 45 MB/s | 1.29 GB/s | 1.28 GB/s |
 | Older Intel Mac client | 1.8 GB/s | 1.2 GB/s | 34 MB/s | 1.08 GB/s | 1.03 GB/s |
 
-- `DELTA_MAX_RATE` = 100 MB/s does not fit the shipped scan: with no matching block it is about 10
-  times slower than the throwaway program's, and slower than the link from 45 MB/s up. Half of the
-  slowest worst case on a build host, the rule used above, would be about 22 MB/s. The threshold is
-  unchanged. On a 6 MB/s link the scan is still faster than the upload.
+- `DELTA_MAX_RATE` = 100 MB/s did not fit this scan: with no matching block it was about 10
+  times slower than the throwaway program's, and slower than the link from 45 MB/s up.
+
+The faster scan, 2026-12-27, against 26.12.8's in the same runs: `cargo run --release -p acola-local
+--example delta_speed`, which adds a case of mostly zero bits without a match ("sparse"). One
+thread; medians, as ranges over 3 runs of 7 rounds (Mac: 2 of 3, with other programs running). The
+Linux host now has 16 CPUs, so its rows do not compare with the table above.
+
+| Machine, file | Scan | Signature | No match | Sparse | All match | One byte inserted |
+|---|---|---|---|---|---|---|
+| Linux build host, 256 MiB | before | 1.12 GB/s | 45 MB/s | 45 MB/s | 1.04 GB/s | 1.04 GB/s |
+| the same | after | 1.12 GB/s | 409–410 MB/s | 418–419 MB/s | 1.05–1.06 GB/s | 1.05–1.06 GB/s |
+| the same, pinned to 2 CPUs (1 run) | after | 0.80 GB/s | 406 MB/s | 417 MB/s | 1.03 GB/s | 1.03 GB/s |
+| the same, 1 GiB (1 run of 5 rounds) | after | 1.14 GB/s | 370 MB/s | 372 MB/s | 1.08 GB/s | 1.08 GB/s |
+| Older Intel Mac client, 256 MiB | before | 0.97–0.99 GB/s | 20–23 MB/s | 21–22 MB/s | 0.84–0.86 GB/s | 0.71–0.80 GB/s |
+| the same | after | 0.83–0.97 GB/s | 145–157 MB/s | 133–167 MB/s | 0.79–0.89 GB/s | 0.80–0.96 GB/s |
+
+- [v] Both scans give the same pieces in every case at 256 MiB, by a hash of them.
+- [v] Cause, from a profile on the Mac: 95% of the time was in the scan's own loop, most of it in
+  two binary searches for the 1 window in 16 that passed the bitmap. Now the filter has two bits
+  per block in one word, with at least 128 bits of filter per block, and the bytes between two
+  candidates are rolled over in a loop on plain slices.
+- `DELTA_MAX_RATE` = 185 MB/s: half of the slowest worst case on a build host, the 1 GiB file's
+  370 MB/s (a larger file has a larger filter). At that link rate a scan without a match takes at
+  most half as long as sending the file.
+- The older Mac's worst case was 133 MB/s while busy: as a build host on a link of 133 to
+  185 MB/s, it could scan such a file slower than the link sends it.
 
 ### Task 2.4: smoke suite (2026-12-25)
 
