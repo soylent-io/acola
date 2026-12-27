@@ -44,7 +44,8 @@
   symlink, with no access for group and others; otherwise it refuses lanes for the session.
   Where the path exceeds Linux's 108 bytes, `/tmp/acola-<uid>/` is used, checked the same way.
 - At start, the agent removes socket files there that refuse `connect()` (ECONNREFUSED): their
-  sessions are gone. The session removes its own at its end.
+  sessions are gone. A socket also refuses between `bind` and `listen`, so the agent binds its own
+  as `<id>.bind` and renames it once it listens. The session removes its own at its end.
 - One thread accepts until the session ends. A connection's first byte, read with `recvmsg`,
   tells the two kinds apart: 0 with two descriptors is a stub's handover (L5); anything else is
   the first byte of a CONNECT frame, put back in front of the stream.

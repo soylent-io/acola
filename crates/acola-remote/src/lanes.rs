@@ -108,17 +108,29 @@ pub struct LaneSocket {
 impl LaneSocket {
     /// Binds a new socket for the session, after removing stale ones beside it.
     pub fn bind(home: &Path) -> io::Result<LaneSocket> {
-        Self::bind_in(home, Path::new("/tmp"))
+        Self::bind_in(home, Path::new("/tmp"), || {})
     }
 
-    fn bind_in(home: &Path, tmp: &Path) -> io::Result<LaneSocket> {
+    /// [`bind`] with `/tmp` as `tmp`, calling `bound` before the socket gets its name. Until it
+    /// listens it refuses connections, and another session would remove it as stale; so it is
+    /// bound under a name [`remove_stale`] passes over.
+    ///
+    /// [`bind`]: LaneSocket::bind
+    fn bind_in(home: &Path, tmp: &Path, bound: impl FnOnce()) -> io::Result<LaneSocket> {
         let mut id = [0u8; 8];
         random(&mut id)?;
         let path = socket_path(home, tmp, &acola_proto::hex(&id));
         let dir = path.parent().expect("a socket path has a directory");
         private_dir(dir)?;
         remove_stale(dir);
-        let listener = UnixListener::bind(&path)?;
+        // As long as the final name, so within the limit too.
+        let unnamed = path.with_extension("bind");
+        let listener = UnixListener::bind(&unnamed)?;
+        bound();
+        if let Err(e) = std::fs::rename(&unnamed, &path) {
+            let _ = std::fs::remove_file(&unnamed);
+            return Err(e);
+        }
         Ok(LaneSocket { path, listener })
     }
 
@@ -255,7 +267,7 @@ mod tests {
         let home = tmp.path().join("h".repeat(100));
         let p = socket_path(&home, tmp.path(), "0123456789abcdef");
         assert!(p.starts_with(tmp.path()) && !p.starts_with(&home), "{p:?}");
-        let s = LaneSocket::bind_in(&home, tmp.path()).unwrap();
+        let s = LaneSocket::bind_in(&home, tmp.path(), || {}).unwrap();
         assert!(s.path.starts_with(tmp.path()) && s.path.as_os_str().len() <= SOCKET_PATH_MAX);
     }
 
@@ -293,6 +305,37 @@ mod tests {
         assert!(stale.exists());
         let other = LaneSocket::bind(home.path()).unwrap();
         assert!(!stale.exists() && live.path.exists() && other.path.exists());
+    }
+
+    /// A session that starts while another binds its socket leaves it alone.
+    #[test]
+    fn a_socket_not_listening_yet_stays() {
+        let home = tempfile::tempdir().unwrap();
+        let run = home.path().join(".acola/run");
+        let names = || {
+            let entries = std::fs::read_dir(&run).unwrap();
+            let mut names: Vec<_> = entries.map(|e| e.unwrap().path()).collect();
+            names.sort();
+            names
+        };
+        let mut other = None;
+        let s = LaneSocket::bind_in(home.path(), Path::new("/tmp"), || {
+            assert!(names().iter().all(|p| p.extension().unwrap() != "sock"));
+            // Another socket at the stage before it listens.
+            leave_stale(&run.join("feedfeedfeedfeed.bind"));
+            other = Some(LaneSocket::bind(home.path()).unwrap());
+        })
+        .unwrap();
+        let other = other.unwrap();
+        let mut want = vec![
+            s.path.clone(),
+            other.path.clone(),
+            run.join("feedfeedfeedfeed.bind"),
+        ];
+        want.sort();
+        assert_eq!(names(), want);
+        UnixStream::connect(&s.path).unwrap();
+        UnixStream::connect(&other.path).unwrap();
     }
 
     #[test]
