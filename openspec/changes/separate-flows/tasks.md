@@ -22,7 +22,7 @@ measurements over a WAN link between the client VM and the builder VM.
 
 ## 3. Gate
 
-- [ ] 3.1 1.1 again with the change, on the VMs and on a slow link no other build uses: with 3 concurrent sessions, and with one session reading a large file, each session's small reads within the idle RTT + 100 ms at p95 and its serial wait within 1.5× of the session alone; a large read alone at least 90% of today's rate; after 2.1 alone and again after 2.3, to show what F1 and F2 add; if the bound is missed, F3 is decided again; a single session's start time within 0.1 s of today's with a warm slot; waits for the user's confirmation; record in design.md
+- [x] 3.1 1.1 again with the change, on the VMs and on a slow link no other build uses: with 3 concurrent sessions, and with one session reading a large file, each session's small reads within the idle RTT + 100 ms at p95 and its serial wait within 1.5× of the session alone; a large read alone at least 90% of today's rate; after 2.1 alone and again after 2.3, to show what F1 and F2 add; if the bound is missed, F3 is decided again; a single session's start time within 0.1 s of today's with a warm slot; waits for the user's confirmation; record in design.md
 
 ## 4. Later environments
 

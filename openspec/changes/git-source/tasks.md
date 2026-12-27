@@ -21,7 +21,7 @@ Step S25. Unit tests on any Unix with `git`; the smoke suite on a Linux build ho
 
 ## 3. Gate
 
-- [ ] 3.1 Over a WAN link, the corpus's Rust workspace at a commit: first build, no-op rebuild and a one-commit step with `--git` against the same from a local clone, wall time and bytes over the client's link from `--stats`; `--git` is never slower; a private repository once, with a credential the user provides; waits for the user's confirmation; record in design.md
+- [x] 3.1 Over a WAN link, the corpus's Rust workspace at a commit: first build, no-op rebuild and a one-commit step with `--git` against the same from a local clone, wall time and bytes over the client's link from `--stats`; `--git` is never slower; a private repository once, with a credential the user provides; waits for the user's confirmation; record in design.md
 
 ## 4. Later environments
 

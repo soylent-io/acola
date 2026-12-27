@@ -219,5 +219,10 @@
   under 35 kB per build by `--stats`, the clone 28–30 MB. `--git` was faster in every round: the bound
   is met. All 18 builds exited 0, every `--git` first build fetched, and each step's `nu` reported the
   right commit. FUSE io_uring was enabled on the builder.
-- Not run: 3.1's private repository (needs a credential from the user), 4.1, 4.2; `git lfs pull` with
-  git-lfs installed (none on the build host).
+- [v] 3.1, private repository part, 2026-12-27, 26.12.8, a Mac client to a Linux build host: a small
+  private GitHub repository with `credential_command = "gh auth token"`. The first build fetched 35 kB
+  in 0.7 s, the rebuild fetched nothing and rewrote no file, the next commit fetched 21 kB and rewrote 7
+  files; each result matched its commit. A wrong credential was refused naming the server and the setting. No
+  token in any process's arguments or environment, sampled during the three builds, nor in the
+  cache or the checkout; `--forget` removed both.
+- Not run: 4.1, 4.2; `git lfs pull` with git-lfs installed (none on the build host).

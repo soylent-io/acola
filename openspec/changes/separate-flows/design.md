@@ -404,3 +404,6 @@
     - The serial wait was within the bound everywhere, at most 1.18×.
     - 5 rounds were planned; the link was down for hours, and 4 of the 20 runs were given up after 5
       attempts each. No run ended with "content never arrived".
+    - Decided by the maintainer, 2026-12-27: the miss beside a 40 MB result is accepted as a known
+      limit and F3 stays. It lasts only as long as the copy-back, the serial wait keeps its bound,
+      and the p95 rests on few reads.
