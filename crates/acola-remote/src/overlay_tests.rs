@@ -96,6 +96,11 @@ impl FakeDisk {
         s.cur.insert(p.into(), n);
     }
 
+    fn build_link(&self, p: &str, target: &[u8]) {
+        self.build_entry(p, Kind::Symlink, false);
+        self.st().cur.get_mut(Path::new(p)).unwrap().data = target.to_vec();
+    }
+
     /// The host loses power and boots again.
     fn power_loss(&self) {
         let mut s = self.st();
@@ -341,10 +346,7 @@ impl FakeClient {
     }
 
     fn base(&self, p: &str) -> Base {
-        match self.files.get(p.as_bytes()) {
-            Some(f) => Base::Present(f.seen),
-            None => Base::Absent,
-        }
+        base_in(&self.files, p.as_bytes())
     }
 }
 
@@ -358,6 +360,12 @@ fn file(data: &[u8], mtime: i64) -> File {
         },
         data: data.to_vec(),
     }
+}
+
+fn link(target: &[u8], mtime: i64) -> File {
+    let mut f = file(target, mtime);
+    f.seen.kind = K::Symlink;
+    f
 }
 
 impl Client for FakeClient {
@@ -402,7 +410,11 @@ impl Client for FakeClient {
                         kind,
                         mode: meta.mode,
                         size: data.len() as u64,
-                        mtime: meta.mtime,
+                        // A symlink gets the client's own time.
+                        mtime: match kind {
+                            K::Symlink => 777,
+                            _ => meta.mtime,
+                        },
                     },
                     data,
                 };
@@ -482,6 +494,10 @@ fn meta(kind: Kind, size: u64, mtime: i64) -> Meta {
 
 #[test]
 fn the_reconcile_table() {
+    let verdict = |base: Base, now, upper: &Meta| {
+        let same = upper.version(b"").still(now, None);
+        verdict(base.still(now, None), same, now, upper)
+    };
     let upper = meta(Kind::File, 3, 50);
     let base = Base::Present(seen(2, 10));
     // The client still has the base: back.
@@ -573,7 +589,7 @@ fn the_journal_survives_a_torn_last_record() {
     let bytes = d.data(&paths().journal()).unwrap();
     let full = Journal::parse(&bytes);
     assert_eq!(full.bases.len(), 2);
-    assert_eq!(full.bases[&b"b".to_vec()], Base::Absent);
+    assert_eq!(full.bases[&b"b".to_vec()], Base::Absent.into());
     assert!(!full.confirmed);
     for cut in 1..bytes.len() {
         let j = Journal::parse(&bytes[..cut]);
@@ -715,6 +731,328 @@ fn an_interrupted_copy_back_is_reconciled() {
         d.names(Path::new(&format!("{WORK}/upper"))).unwrap(),
         [b"target".to_vec()]
     );
+}
+
+/// A first session interrupted with files, a symlink and a deletion pending. Returns the
+/// client's files as it saw them: what the bases come from.
+fn interrupted_build(d: &FakeDisk, c: &mut FakeClient) -> BTreeMap<Vec<u8>, File> {
+    let first = c.files.clone();
+    let mut h = Host::new(d, paths(), keep());
+    h.start(c, true, true).unwrap();
+    d.build_write(&up("old"), b"old 1");
+    d.build_write(&up("new"), b"new 1");
+    d.build_write(&up("extra"), b"extra 1");
+    d.build_link(&up("ln"), b"v1");
+    d.build_entry(&up("gone"), Kind::Whiteout, false);
+    h.note_bases(&|rel| base_in(&first, rel)).unwrap();
+    drop(h);
+    d.restart();
+    first
+}
+
+/// What the second session's build leaves.
+fn build_again(d: &FakeDisk) {
+    d.build_write(&up("old"), b"old, second");
+    d.build_write(&up("new"), b"new, second");
+    d.build_entry(&up("extra"), Kind::Whiteout, false);
+    d.build_link(&up("ln"), b"v2");
+    d.build_write(&up("gone"), b"back, second");
+}
+
+fn base_in(files: &BTreeMap<Vec<u8>, File>, rel: &[u8]) -> Base {
+    files
+        .get(rel)
+        .map_or(Base::Absent, |f| Base::Present(f.seen))
+}
+
+fn tree_client(d: &FakeDisk) -> FakeClient {
+    let mut c = FakeClient::with(d, &[("old", b"old 0"), ("gone", b"gone 0")]);
+    c.files.insert(b"ln".to_vec(), link(b"v0", 5));
+    c
+}
+
+fn assert_second_build_is_here(c: &FakeClient, case: &str) {
+    let have: Vec<(&str, &[u8])> = c
+        .files
+        .iter()
+        .map(|(k, f)| (std::str::from_utf8(k).unwrap(), &f.data[..]))
+        .collect();
+    let want: [(&str, &[u8]); 4] = [
+        ("gone", b"back, second"),
+        ("ln", b"v2"),
+        ("new", b"new, second"),
+        ("old", b"old, second"),
+    ];
+    assert_eq!(have, want, "{case}");
+}
+
+/// A build that changes again what its own session's start copied back: its results come back,
+/// none is a conflict.
+#[test]
+fn a_rebuild_after_a_reconcile_is_no_conflict() {
+    let d = FakeDisk::default();
+    let mut c = tree_client(&d);
+    let first = interrupted_build(&d, &mut c);
+    let mut h = Host::new(&d, paths(), keep());
+    let st = h.start(&mut c, true, true).unwrap();
+    assert_eq!(st.reconciled.sent, 5, "{:?}", st.reconciled);
+    build_again(&d);
+    let r = h.copy_back(&mut c, &|rel| base_in(&first, rel)).unwrap();
+    assert!(r.conflicts.is_empty() && r.failed.is_empty(), "{r:?}");
+    assert_second_build_is_here(&c, "");
+    c.bye();
+    h.confirm().unwrap();
+    assert_eq!(
+        d.names(Path::new(&format!("{WORK}/upper"))).unwrap(),
+        [b"target".to_vec()]
+    );
+}
+
+/// A build that removes a directory its session's start made, or makes it again: what was in
+/// it goes from the client too.
+#[test]
+fn a_reconciled_directory_can_be_removed() {
+    for again in [false, true] {
+        let d = FakeDisk::default();
+        let mut c = FakeClient::with(&d, &[]);
+        let mut h = Host::new(&d, paths(), keep());
+        h.start(&mut c, true, true).unwrap();
+        d.build_write(&up("gen/x"), b"x");
+        h.note_bases(&|_| Base::Absent).unwrap();
+        drop(h);
+        let mut h = Host::new(&d, paths(), keep());
+        h.start(&mut c, true, true).unwrap();
+        assert_eq!(c.get("gen/x"), Some(&b"x"[..]));
+        d.remove_all(Path::new(&up("gen"))).unwrap();
+        if again {
+            d.build_entry(&up("gen"), Kind::Dir, true);
+            d.build_write(&up("gen/y"), b"y");
+        } else {
+            d.build_entry(&up("gen"), Kind::Whiteout, false);
+        }
+        let r = h.copy_back(&mut c, &|_| Base::Absent).unwrap();
+        assert!(r.conflicts.is_empty(), "again={again}: {r:?}");
+        assert_eq!(c.get("gen/x"), None, "again={again}");
+        assert_eq!(c.get("gen/y").is_some(), again);
+    }
+}
+
+/// Every build makes a directory again, and one was interrupted: its reconcile keeps the local
+/// files the directory hid and shows them to the build; a build that ends removes them, one
+/// that leaves the directory alone does not.
+#[test]
+fn a_directory_made_by_every_build_keeps_no_stale_files() {
+    for again in [false, true] {
+        let d = FakeDisk::default();
+        let mut c = FakeClient::with(&d, &[("gen/x", b"x")]);
+        let mut h = Host::new(&d, paths(), keep());
+        h.start(&mut c, true, true).unwrap();
+        d.build_entry(&up("gen"), Kind::Dir, true);
+        d.build_write(&up("gen/y"), b"y");
+        h.note_bases(&|_| Base::Absent).unwrap();
+        drop(h);
+        let mut h = Host::new(&d, paths(), keep());
+        h.start(&mut c, true, true).unwrap();
+        assert!(c.get("gen/x").is_some() && c.get("gen/y").is_some());
+        let gen_dir = d.meta(Path::new(&up("gen"))).unwrap().unwrap();
+        assert!(!gen_dir.opaque, "the build sees what the client has");
+        if again {
+            d.remove_all(Path::new(&up("gen"))).unwrap();
+            d.build_entry(&up("gen"), Kind::Dir, true);
+        }
+        d.build_write(&up("gen/z"), b"z");
+        let r = h.copy_back(&mut c, &|_| Base::Absent).unwrap();
+        assert!(r.conflicts.is_empty(), "again={again}: {r:?}");
+        assert!(c.get("gen/z").is_some());
+        assert_eq!(c.get("gen/x").is_none(), again);
+        assert_eq!(c.get("gen/y").is_none(), again);
+    }
+}
+
+/// The build makes the same file again, with its time, over a file the start left as the user
+/// has it; and it removes the one set aside. Both come back.
+#[test]
+fn a_result_after_a_conflict_at_the_start_comes_back() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[("a", b"0")]);
+    let first = c.files.clone();
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_write(&up("a"), b"build");
+    let made = d.st().cur[Path::new(&up("a"))].clone();
+    h.note_bases(&|rel| base_in(&first, rel)).unwrap();
+    drop(h);
+    c.edit("a", b"the user's edit");
+    let first = c.files.clone();
+    let mut h = Host::new(&d, paths(), keep());
+    let st = h.start(&mut c, true, true).unwrap();
+    assert_eq!(st.reconciled.conflicts, [b"a".to_vec()]);
+    let aside = c.files.keys().find(|k| k.starts_with(b"a.acola-build-"));
+    let aside = String::from_utf8(aside.unwrap().clone()).unwrap();
+    d.st().cur.insert(up("a").into(), made);
+    d.remove(Path::new(&up(&aside))).unwrap();
+    d.build_entry(&up(&aside), Kind::Whiteout, false);
+    let r = h.copy_back(&mut c, &|rel| base_in(&first, rel)).unwrap();
+    assert!(r.conflicts.is_empty(), "{r:?}");
+    assert_eq!(c.get("a"), Some(&b"build"[..]));
+    assert_eq!(c.files.len(), 1);
+}
+
+/// The agent dies within a confirmation; the next session's results are not taken as confirmed
+/// when its agent is killed too.
+#[test]
+fn a_confirmation_covers_its_own_session_only() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[]);
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_write(&up("a"), b"1");
+    h.copy_back(&mut c, &|_| Base::Absent).unwrap();
+    // Dies right after the `confirmed` record.
+    let at = d.st().ops + 2;
+    d.st().crash_at = Some(at);
+    assert!(h.confirm().is_err());
+    drop(h);
+    d.restart();
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_write(&up("b"), b"2");
+    drop(h);
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    assert_eq!(c.get("b"), Some(&b"2"[..]));
+}
+
+/// The real disk changes the opaque mark of a directory the build left read-only.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_read_only_directory_loses_its_opaque_mark() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("d");
+    std::fs::create_dir(&dir).unwrap();
+    RealDisk.set_opaque(&dir, true).unwrap();
+    let ro = std::fs::Permissions::from_mode(0o555);
+    std::fs::set_permissions(&dir, ro).unwrap();
+    RealDisk.set_opaque(&dir, false).unwrap();
+    let m = RealDisk.meta(&dir).unwrap().unwrap();
+    assert_eq!((m.opaque, m.mode), (false, 0o555));
+}
+
+/// How the second session ends, before its results came back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    /// The link went during the build.
+    LinkLost,
+    /// The agent was killed: it wrote no more records.
+    Killed,
+    /// The link went after the copy-back was sent, and the client applied none of it.
+    AfterCopyBack,
+}
+
+/// Two interruptions in a row, with the first one's reconcile applied by the client or lost
+/// with the link: either way the third session copies the second build's results back.
+#[test]
+fn two_interruptions_in_a_row_are_no_conflict() {
+    for end in [End::LinkLost, End::Killed, End::AfterCopyBack] {
+        for applied in [true, false] {
+            for edit in [false, true] {
+                let case = format!("{end:?} applied={applied} edit={edit}");
+                let d = FakeDisk::default();
+                let mut c = tree_client(&d);
+                let first = interrupted_build(&d, &mut c);
+                let mut h = Host::new(&d, paths(), keep());
+                h.start(&mut c, true, true).unwrap();
+                let reconciled = c.files.clone();
+                build_again(&d);
+                let bases = |rel: &[u8]| base_in(&first, rel);
+                match end {
+                    End::LinkLost => h.note_bases(&bases).unwrap(),
+                    End::Killed => {}
+                    End::AfterCopyBack => drop(h.copy_back(&mut c, &bases).unwrap()),
+                }
+                drop(h);
+                d.restart();
+                c.files = if applied { reconciled } else { first };
+                if edit {
+                    for f in ["old", "gone"] {
+                        c.edit(f, b"the user's edit");
+                    }
+                    c.files.insert(b"ln".to_vec(), link(b"v9", 999_999));
+                }
+
+                let mut h = Host::new(&d, paths(), keep());
+                let st = h.start(&mut c, true, true).unwrap();
+                let conflicts = &st.reconciled.conflicts;
+                if edit {
+                    let want = [b"gone".to_vec(), b"ln".to_vec(), b"old".to_vec()];
+                    assert_eq!(conflicts, &want, "{case}");
+                    assert_eq!(c.get("old"), Some(&b"the user's edit"[..]), "{case}");
+                    assert_eq!(c.get("gone"), Some(&b"the user's edit"[..]), "{case}");
+                    assert_eq!(c.get("ln"), Some(&b"v9"[..]), "{case}");
+                    assert_eq!(c.get("new"), Some(&b"new, second"[..]), "{case}");
+                    continue;
+                }
+                assert!(conflicts.is_empty(), "{case}: {conflicts:?}");
+                assert_second_build_is_here(&c, &case);
+            }
+        }
+    }
+}
+
+/// The user edits a file the start copied back, and the build then changes it too: the edit
+/// stays. A build that writes over an edit the start kept is no conflict: it saw the edit.
+#[test]
+fn an_edit_after_a_reconcile_is_a_conflict() {
+    let d = FakeDisk::default();
+    let mut c = tree_client(&d);
+    interrupted_build(&d, &mut c);
+    c.edit("old", b"edited before the start");
+    let mut h = Host::new(&d, paths(), keep());
+    let first = c.files.clone();
+    let st = h.start(&mut c, true, true).unwrap();
+    assert_eq!(st.reconciled.conflicts, [b"old".to_vec()]);
+    c.edit("new", b"edited during the build");
+    build_again(&d);
+    let r = h.copy_back(&mut c, &|rel| base_in(&first, rel)).unwrap();
+    assert_eq!(r.conflicts, [b"new".to_vec()], "{r:?}");
+    assert_eq!(c.get("new"), Some(&b"edited during the build"[..]));
+    assert_eq!(c.get("old"), Some(&b"old, second"[..]));
+}
+
+/// The agent dies at every step of a reconcile: the next start finishes it, and a file the
+/// user edited before it stays, set aside once.
+#[test]
+fn a_crash_during_a_reconcile_keeps_the_edit() {
+    for crash_at in 1.. {
+        let d = FakeDisk::default();
+        let mut c = tree_client(&d);
+        interrupted_build(&d, &mut c);
+        c.edit("old", b"the user's edit");
+        let mut h = Host::new(&d, paths(), keep());
+        let at = d.st().ops + crash_at;
+        d.st().crash_at = Some(at);
+        let done = h.start(&mut c, true, true).is_ok();
+        drop(h);
+        d.restart();
+        let mut h = Host::new(&d, paths(), keep());
+        h.start(&mut c, true, true).unwrap();
+        let case = format!("crash_at={crash_at}");
+        assert_eq!(c.get("old"), Some(&b"the user's edit"[..]), "{case}");
+        let aside: Vec<_> = (c.files.iter())
+            .filter(|(k, _)| k.windows(12).any(|w| w == b".acola-build"))
+            .map(|(_, f)| &f.data[..])
+            .collect();
+        assert_eq!(aside, [b"old 1"], "{case}");
+        for (f, want) in [("new", b"new 1".as_slice()), ("ln", b"v1")] {
+            assert_eq!(c.get(f), Some(want), "{case}");
+        }
+        assert_eq!(c.get("gone"), None, "{case}");
+        if done {
+            assert!(crash_at > 5, "too few crash points: {crash_at}");
+            return;
+        }
+    }
 }
 
 /// Ctrl-C after the build stops copy-back between entries: what was sent stays sent, the rest
@@ -1048,22 +1386,10 @@ fn a_removed_output_directory_is_made_again() {
 fn a_symlink_is_compared_by_target() {
     let d = FakeDisk::default();
     let mut c = FakeClient::with(&d, &[]);
-    c.files.insert(
-        b"cur".to_vec(),
-        File {
-            seen: Seen {
-                kind: K::Symlink,
-                mode: 0o777,
-                size: 2,
-                mtime: 1,
-            },
-            data: b"v1".to_vec(),
-        },
-    );
+    c.files.insert(b"cur".to_vec(), link(b"v1", 1));
     let mut h = Host::new(&d, paths(), keep());
     h.start(&mut c, true, true).unwrap();
-    d.build_write(&up("cur"), b"v2");
-    d.st().cur.get_mut(Path::new(&up("cur"))).unwrap().kind = Kind::Symlink;
+    d.build_link(&up("cur"), b"v2");
     let r = h.copy_back(&mut c, &|_| Base::Unknown).unwrap();
     assert_eq!(r.dropped, 0, "{r:?}");
 }
@@ -1428,13 +1754,21 @@ fn a_reconcile_keeps_directories_under_unionfs() {
     h.start(&mut c, true, true).unwrap();
     renames_and_removals(&d);
     drop(h);
+    let listed_now = std::cell::Cell::new(false);
+    let listed = |_: &[u8]| listed_now.get();
     let mut h = Host::new(&d, paths(), keep());
-    h.guard_dirs(&none);
+    h.guard_dirs(&listed);
     let st = h.start(&mut c, true, true).unwrap();
     assert_eq!(st.reconciled.dirs_kept, [b"gone".to_vec(), b"ld".to_vec()]);
     for f in ["ld/sub/l", "keepme/f", "gone/g", "fresh/h"] {
         assert!(c.get(f).is_some(), "{f}");
     }
+    // The build lists such a directory and removes it now.
+    listed_now.set(true);
+    d.build_entry(&up("gone"), Kind::Whiteout, false);
+    let r = h.copy_back(&mut c, &dir_base).unwrap();
+    assert!(r.conflicts.is_empty(), "{r:?}");
+    assert_eq!(c.get("gone/g"), None);
 }
 
 /// overlayfs refuses the rename: without the guard every whiteout over a directory removes it.

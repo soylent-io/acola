@@ -1923,6 +1923,41 @@ fn pull_through_the_file_system(no_open: bool) {
     assert_eq!(now(&lookup(&t.fs, target, "debug")).unwrap(), None);
 }
 
+/// The copy-back of a file whose old version has another name here: that name keeps its content.
+#[test]
+fn a_copy_back_leaves_other_hard_links_alone() {
+    use crate::overlay::{Client as _, Disk as _};
+    let t = setup();
+    listed(&t, &[(b"d", 10, Kind::Dir, 0)]);
+    dir_page(&t.fs, None, NodeRef(10), &[]);
+    let work = tempfile::tempdir().unwrap();
+    let stopped = || false;
+    let mut c = crate::replay::Replay::new(&t.fs, &stopped);
+    let put = |c: &mut crate::replay::Replay, rel: &[u8], data: &[u8]| {
+        let p = work.path().join("f");
+        std::fs::write(&p, data).unwrap();
+        let meta = crate::overlay::RealDisk.meta(&p).unwrap().unwrap();
+        c.put(rel, &p, &meta).unwrap();
+    };
+    put(&mut c, b"d/a", b"old");
+    c.link(b"d/b", b"d/a").unwrap();
+    put(&mut c, b"d/a", b"newer");
+    let d = ino(&t, ROOT, "d");
+    let at = |n: &str| now(&lookup(&t.fs, d, n)).unwrap().unwrap();
+    assert_eq!((at("a").size, at("a").nlink), (5, 1));
+    assert_eq!((at("b").size, at("b").nlink), (3, 1));
+    let sent = names(&t.up.take());
+    assert!(
+        sent.contains(&"RENAME") && !sent.contains(&"UNLINK"),
+        "{sent:?}"
+    );
+    // The other name is a new file too: on the client both are one until the first is there.
+    let b = at("b").ino;
+    put(&mut c, b"d/b", b"second");
+    assert_eq!(at("b").size, 6);
+    assert_ne!(at("b").ino, b);
+}
+
 /// Only the kernel's OPENDIR marks a directory listed by the build: a listing the client
 /// pushed does not (freebsd-overlay G5).
 #[test]

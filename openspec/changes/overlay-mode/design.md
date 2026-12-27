@@ -159,7 +159,8 @@ entries of `pull_files`; what stays on the host and what comes back are as below
   batch.
 - After a confirmed apply, the entry's base becomes what the client reported (APPLIED carries
   the local version after the apply, as D25 does): a file rewritten after it came back is
-  compared with what the client has now.
+  compared with what the client has now. An interrupt can lose the confirmation or the
+  copy-back itself, so until then the version sent counts as unchanged beside the base (V13).
 - An upper entry without a record (the agent died before writing it, or a pattern removed from
   `outputs` releases files that were kept) has an unknown base.
 
@@ -357,9 +358,29 @@ Where the first implementation differs from V1–V12; the decisions above stand 
   build host. A signal during the build stops the build and then the copy-back before its
   first entry: the client forwards only one signal, and a second one gives up on the session
   without applying the results (2026-12-18, after 5.4 found one Ctrl-C did not stop copy-back).
+- Before a reconcile sends anything, the agent replaces the journal with new records of every
+  pending entry: for one it sends or drops, the base is what the client has now, and the
+  record also holds the version sent; for a conflict, the earlier bases stay. When the same
+  session's build changes such a path again, the copy-back and the next start take either
+  version as unchanged, so the build's own output is no conflict whether or not the client applied the
+  reconcile, and also when the agent was killed. Any other version is the user's change and
+  stays. A symlink sent is known by its target, as its time is the client's own. (2026-12-26:
+  until then the base stayed what the session first saw, and a build after an interrupted one
+  had its results set aside.)
+- A directory the start made or wrote into is known within the session as the start left it, so
+  a build can remove it. After an interrupt its times on the client are not known, and removing
+  it stays a conflict: it may hold a new local file.
+- A file copied back over one that has other hard links on the client takes the name by a
+  rename: the other names keep their content, as in the upper layer (2026-12-26: until then
+  every name got the new content).
+- Not covered: a plain build (`overlay = false`) that changes a path its start reconciled, and is
+  interrupted before BYE. Its newer result is on the client, and the next start sets the older
+  one aside.
 - A deletion the client still has as its base is sent; one already gone is dropped. A
   conflicting file goes to the client as `<name>.acola-build-<12 hex>`. A reconcile, unlike a
-  live copy-back, keeps local children an opaque directory hid.
+  live copy-back, keeps local children an opaque directory hid, and takes the opaque mark off:
+  the build sees them, and one that makes the directory again removes them (2026-12-26: until
+  then the mark stayed, and they stayed on the client).
 - Host outputs are checked at a start in the mode that settles, once nothing is pending,
   without D11's delta (a plain build never sees file globs): `overlay/kept` holds the client's version (kind, size, mtime) of each
   kept file it also has. A kept file whose client version differs from the recorded one, or

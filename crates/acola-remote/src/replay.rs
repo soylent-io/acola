@@ -4,7 +4,7 @@
 //! copy-back (change overlay-mode V3) and pulls from output directories (change pull-files) both
 //! go through [`Replay`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -31,6 +31,8 @@ pub struct Replay<'a> {
     stopped: &'a dyn Fn() -> bool,
     /// Directories resolved, by path from the tree root.
     dirs: HashMap<Vec<u8>, Ino>,
+    /// Files a name was taken from: the client has them linked until the new file is there.
+    split: HashSet<Ino>,
     buf: Vec<u8>,
 }
 
@@ -51,6 +53,7 @@ impl<'a> Replay<'a> {
             fs,
             stopped,
             dirs: HashMap::new(),
+            split: HashSet::new(),
             buf: Vec::new(),
         }
     }
@@ -193,6 +196,19 @@ impl<'a> Replay<'a> {
         written
     }
 
+    /// Writes `host` as a new file that takes the name of the file at `rel`.
+    fn replace_file(&mut self, rel: &[u8], host: &Path, meta: &overlay::Meta) -> io::Result<()> {
+        let dir = rel.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+        let mut r = [0u8; 6];
+        crate::staging::random(&mut r);
+        let tmp = format!(".acola-0-{}.tmp", acola_proto::hex(&r));
+        let tmp = [&rel[..dir], tmp.as_bytes()].concat();
+        self.write_file(&tmp, host, meta.mode, meta.mtime, false)?;
+        let p = self.place(&tmp, false)?;
+        let p = p.ok_or_else(|| errno(libc::ENOENT))?;
+        self.call(|done| (self.fs).rename(p.parent, p.name, p.parent, &rel[dir..], 0, done))
+    }
+
     /// Writes all of `f` to the handle `fh` through `buf`.
     fn write_from(&self, f: &File, fh: u64, buf: &mut [u8]) -> io::Result<()> {
         let mut off = 0u64;
@@ -315,7 +331,15 @@ impl overlay::Client for Replay<'_> {
                 let target = std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str());
                 self.symlink(rel, target, true)
             }
-            overlay::Kind::File => self.write_file(rel, upper, meta.mode, meta.mtime, true),
+            // Its other names keep their content, as in the upper layer: a new file takes the
+            // name. Under a name the client hides, should a lost link leave it there.
+            overlay::Kind::File => match self.attr(rel)? {
+                Some(a) if a.kind == Kind::File && (a.nlink > 1 || self.split.contains(&a.ino)) => {
+                    self.split.insert(a.ino);
+                    self.replace_file(rel, upper, meta)
+                }
+                _ => self.write_file(rel, upper, meta.mode, meta.mtime, true),
+            },
             _ => Err(errno(libc::EOPNOTSUPP)),
         }
     }

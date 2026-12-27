@@ -168,6 +168,21 @@ impl Meta {
         nlink: 1,
         opaque: false,
     };
+
+    /// The version the client has once it took this file, whiteout or symlink to `target`.
+    pub fn version(&self, target: &[u8]) -> Base {
+        match self.kind {
+            Kind::Whiteout => Base::Absent,
+            Kind::Symlink => Base::link(target),
+            Kind::File => Base::Present(Seen {
+                kind: acola_proto::Kind::File,
+                mode: self.mode,
+                size: self.size,
+                mtime: self.mtime,
+            }),
+            Kind::Dir | Kind::Other => Base::Unknown,
+        }
+    }
 }
 
 /// A directory entry; `whiteout` where the listing says so (unionfs).
@@ -200,7 +215,47 @@ impl Eq for Seen {}
 pub enum Base {
     Absent,
     Present(Seen),
+    /// A symlink acola sent, by the hash of its target: its time is the client's own.
+    Link([u8; 16]),
     Unknown,
+}
+
+impl Base {
+    /// The link with `target`.
+    fn link(target: &[u8]) -> Base {
+        Base::Link(blake3::hash(target).as_bytes()[..16].try_into().unwrap())
+    }
+
+    /// Whether the client, with `now` at the path (a symlink to `target`), still has this
+    /// version. One with an unknown base is unchanged only when absent.
+    pub fn still(self, now: Option<Seen>, target: Option<&[u8]>) -> bool {
+        match (self, now) {
+            (Base::Absent | Base::Unknown, None) => true,
+            (Base::Present(b), Some(n)) => b == n,
+            (Base::Link(_), Some(_)) => target.is_some_and(|t| Base::link(t) == self),
+            _ => false,
+        }
+    }
+}
+
+/// The versions the client may have at a path without a change of its own: the base, and what
+/// a copy-back sent since, which an interrupt may have kept from the client (V4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bases {
+    pub base: Base,
+    pub sent: Option<Base>,
+}
+
+impl From<Base> for Bases {
+    fn from(base: Base) -> Bases {
+        Bases { base, sent: None }
+    }
+}
+
+impl Bases {
+    fn still(self, now: Option<Seen>, target: Option<&[u8]>) -> bool {
+        self.base.still(now, target) || self.sent.is_some_and(|b| b.still(now, target))
+    }
 }
 
 /// What happens to a pending upper entry (V6).
@@ -214,35 +269,17 @@ pub enum Verdict {
     Conflict,
 }
 
-/// V6's table.
-pub fn verdict(base: Base, now: Option<Seen>, upper: &Meta) -> Verdict {
-    verdict_of(base, now, same_as_upper(now, upper), upper)
-}
-
-/// V6's table, with `same` saying whether the client already has the upper entry's content.
-/// With the content, only a mode the client lacks comes back, whatever the base.
-fn verdict_of(base: Base, now: Option<Seen>, same: bool, upper: &Meta) -> Verdict {
+/// V6's table: `still` says whether the client has a version known here, `same` whether it
+/// already has the upper entry's content. With the content, only a mode the client lacks comes
+/// back, whatever the base.
+pub fn verdict(still: bool, same: bool, now: Option<Seen>, upper: &Meta) -> Verdict {
     if same {
         let mode = now.is_some_and(|n| upper.kind == Kind::File && n.mode != upper.mode);
-        return if mode { Verdict::Send } else { Verdict::Drop };
-    }
-    match (base, now) {
-        (Base::Absent | Base::Unknown, None) => Verdict::Send,
-        (Base::Present(b), Some(n)) if b == n => Verdict::Send,
-        _ => Verdict::Conflict,
-    }
-}
-
-fn same_as_upper(now: Option<Seen>, upper: &Meta) -> bool {
-    use acola_proto::Kind as K;
-    match (upper.kind, now) {
-        (Kind::Whiteout, None) => true,
-        (Kind::File, Some(n)) => {
-            n.kind == K::File && n.size == upper.size && n.mtime == upper.mtime
-        }
-        // Equal targets are checked apart: `settle` reads both.
-        (Kind::Symlink, Some(n)) => n.kind == K::Symlink && n.size == upper.size,
-        _ => false,
+        if mode { Verdict::Send } else { Verdict::Drop }
+    } else if still {
+        Verdict::Send
+    } else {
+        Verdict::Conflict
     }
 }
 
@@ -322,7 +359,7 @@ pub struct Pending {
 /// applied every result durably.
 #[derive(Debug, Default, PartialEq)]
 pub struct Journal {
-    pub bases: BTreeMap<Vec<u8>, Base>,
+    pub bases: BTreeMap<Vec<u8>, Bases>,
     pub confirmed: bool,
 }
 
@@ -342,10 +379,20 @@ fn record(payload: &[u8]) -> Vec<u8> {
     r
 }
 
-fn base_record(rel: &[u8], base: Base) -> Vec<u8> {
+/// `rel` with its base, then the version sent since if any.
+fn base_record(rel: &[u8], bases: impl Into<Bases>) -> Vec<u8> {
+    let bases = bases.into();
     let mut p = vec![REC_BASE];
     p.extend_from_slice(&(rel.len() as u32).to_le_bytes());
     p.extend_from_slice(rel);
+    put_version(&mut p, bases.base);
+    if let Some(sent) = bases.sent {
+        put_version(&mut p, sent);
+    }
+    record(&p)
+}
+
+fn put_version(p: &mut Vec<u8>, base: Base) {
     match base {
         Base::Absent => p.push(0),
         Base::Present(s) => {
@@ -355,8 +402,11 @@ fn base_record(rel: &[u8], base: Base) -> Vec<u8> {
             p.extend_from_slice(&s.mtime.to_le_bytes());
         }
         Base::Unknown => p.push(2),
+        Base::Link(target) => {
+            p.push(3);
+            p.extend_from_slice(&target);
+        }
     }
-    record(&p)
 }
 
 impl Journal {
@@ -373,9 +423,9 @@ impl Journal {
             match p.first() {
                 Some(&REC_CONFIRMED) => j.confirmed = true,
                 Some(&REC_BASE) => match parse_base(&p[1..]) {
-                    Some((rel, base)) => {
+                    Some((rel, bases)) => {
                         j.confirmed = false;
-                        j.bases.insert(rel, base);
+                        j.bases.insert(rel, bases);
                     }
                     None => break,
                 },
@@ -386,27 +436,38 @@ impl Journal {
     }
 }
 
-fn parse_base(p: &[u8]) -> Option<(Vec<u8>, Base)> {
+fn parse_base(p: &[u8]) -> Option<(Vec<u8>, Bases)> {
     let n = u32::from_le_bytes(p.get(..4)?.try_into().ok()?) as usize;
     let rel = p.get(4..4 + n)?.to_vec();
-    let rest = &p[4 + n..];
-    let base = match *rest.first()? {
-        0 => Base::Absent,
+    let (base, rest) = take_version(&p[4 + n..])?;
+    let sent = match rest {
+        [] => None,
+        rest => Some(take_version(rest)?.0),
+    };
+    Some((rel, Bases { base, sent }))
+}
+
+/// The version at the start of `b`, and what follows it.
+fn take_version(b: &[u8]) -> Option<(Base, &[u8])> {
+    let (&tag, rest) = b.split_first()?;
+    Some(match tag {
+        0 => (Base::Absent, rest),
         1 => {
-            let kind = kind_of(*rest.get(1)?)?;
-            let size = u64::from_le_bytes(rest.get(2..10)?.try_into().ok()?);
-            let mtime = i64::from_le_bytes(rest.get(10..18)?.try_into().ok()?);
-            Base::Present(Seen {
+            let kind = kind_of(*rest.first()?)?;
+            let size = u64::from_le_bytes(rest.get(1..9)?.try_into().ok()?);
+            let mtime = i64::from_le_bytes(rest.get(9..17)?.try_into().ok()?);
+            let seen = Seen {
                 kind,
                 mode: 0,
                 size,
                 mtime,
-            })
+            };
+            (Base::Present(seen), &rest[17..])
         }
-        2 => Base::Unknown,
+        2 => (Base::Unknown, rest),
+        3 => (Base::Link(rest.get(..16)?.try_into().ok()?), &rest[16..]),
         _ => return None,
-    };
-    Some((rel, base))
+    })
 }
 
 fn kind_of(b: u8) -> Option<acola_proto::Kind> {
@@ -514,6 +575,16 @@ pub fn stats(mounted: bool, st: &Started, back: Option<&Report>) -> [(&'static s
     ]
 }
 
+/// A pending entry against what the client has.
+struct Judged {
+    now: Option<Seen>,
+    /// The version the client has once it took the entry.
+    sent: Base,
+    /// The client already has the entry's content.
+    same: bool,
+    verdict: Verdict,
+}
+
 /// What a session's start or copy-back did, for stderr and `--stats`.
 #[derive(Debug, Default)]
 pub struct Report {
@@ -564,6 +635,9 @@ pub struct Host<'a, D: Disk> {
     marker: Option<PathBuf>,
     /// Entries this session sent, as they were then: not sent again unchanged.
     sent: HashMap<Vec<u8>, Meta>,
+    /// The journal's bases of what is pending. Those of what the start reconciled stay for the
+    /// copy-back, as the build can change such a path again.
+    bases: HashMap<Vec<u8>, Bases>,
     /// Where a rename loses a directory's content (unionfs): whether the kernel listed a
     /// directory in this session. None where every removal of a directory is one (overlayfs).
     listed: Option<Listed<'a>>,
@@ -577,6 +651,7 @@ impl<'a, D: Disk> Host<'a, D> {
             keep,
             marker: None,
             sent: HashMap::new(),
+            bases: HashMap::new(),
             listed: None,
         }
     }
@@ -654,9 +729,13 @@ impl<'a, D: Disk> Host<'a, D> {
                 d.remove(&self.paths.journal())?;
             } else if journal.confirmed {
                 self.drop_all(&pending)?;
+                // Its `confirmed` is not about what this session leaves.
+                d.sync(&self.paths.upper())?;
+                d.remove(&self.paths.journal())?;
             } else {
-                let bases = |rel: &[u8]| journal.bases.get(rel).copied().unwrap_or(Base::Unknown);
-                out.reconciled = self.settle(client, &pending, &bases, false, &|| false)?;
+                self.note_reconcile(client, &pending, &journal)?;
+                out.reconciled = self.settle(client, &pending, false, &|| false)?;
+                self.note_dirs(client, &pending)?;
             }
         }
         // Ours first, so a marker covers what is pending at every moment.
@@ -721,7 +800,7 @@ impl<'a, D: Disk> Host<'a, D> {
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Report> {
         let pending = self.note_pending(bases)?;
-        self.settle(client, &pending, bases, true, stop)
+        self.settle(client, &pending, true, stop)
     }
 
     /// Base records for every pending entry, for the next session's reconcile (V4).
@@ -732,15 +811,86 @@ impl<'a, D: Disk> Host<'a, D> {
     fn note_pending(&mut self, bases: &dyn Fn(&[u8]) -> Base) -> io::Result<Vec<Pending>> {
         self.clear_kept_whiteouts()?;
         let pending = self.scan()?;
-        let records: Vec<u8> = pending
-            .iter()
-            .filter(|p| p.meta.kind != Kind::Dir && !self.was_sent(p))
-            .flat_map(|p| base_record(&p.rel, bases(&p.rel)))
-            .collect();
+        let mut records = Vec::new();
+        for p in &pending {
+            if p.meta.kind == Kind::Dir || self.was_sent(p) {
+                continue;
+            }
+            let known = self.bases.entry(p.rel.clone());
+            let known = known.or_insert_with(|| bases(&p.rel).into());
+            records.extend(base_record(&p.rel, *known));
+        }
         if !records.is_empty() {
             self.disk.append(&self.paths.journal(), &records)?;
         }
         Ok(pending)
+    }
+
+    /// Before a reconcile sends anything: the bases of each pending entry from here on, in a
+    /// journal that replaces the earlier one, whose other records are of entries settled since.
+    /// For an entry it sends or drops, what the client has now and the entry itself; for a
+    /// conflict, the bases the journal had, so that the client's change stays one.
+    fn note_reconcile(
+        &mut self,
+        client: &mut dyn Client,
+        pending: &[Pending],
+        journal: &Journal,
+    ) -> io::Result<()> {
+        let mut records = Vec::new();
+        for p in pending {
+            if matches!(p.meta.kind, Kind::Dir | Kind::Other) {
+                continue;
+            }
+            let old = journal.bases.get(&p.rel).copied();
+            let old = old.unwrap_or(Base::Unknown.into());
+            let j = self.judge(client, p, old)?;
+            let bases = match j.verdict {
+                Verdict::Conflict => old,
+                Verdict::Send | Verdict::Drop => Bases {
+                    base: j.now.map_or(Base::Absent, Base::Present),
+                    sent: Some(j.sent),
+                },
+            };
+            records.extend(base_record(&p.rel, bases));
+            self.bases.insert(p.rel.clone(), bases);
+        }
+        if !records.is_empty() {
+            self.disk.put(&self.paths.journal(), &records)?;
+        }
+        Ok(())
+    }
+
+    /// After a reconcile: the directories it made or wrote into, as it left them, for a build
+    /// that removes one. Not in the journal: their times on the client are its own.
+    fn note_dirs(&mut self, client: &mut dyn Client, pending: &[Pending]) -> io::Result<()> {
+        for p in pending.iter().filter(|p| p.meta.kind == Kind::Dir) {
+            if let Some(now) = client.stat(&p.rel)? {
+                self.bases.insert(p.rel.clone(), Base::Present(now).into());
+            }
+        }
+        Ok(())
+    }
+
+    /// V6's verdict on the pending file, symlink or whiteout `p`.
+    fn judge(&self, client: &mut dyn Client, p: &Pending, bases: Bases) -> io::Result<Judged> {
+        let now = client.stat(&p.rel)?;
+        let target = match now {
+            Some(n) if n.kind == acola_proto::Kind::Symlink => Some(client.link_target(&p.rel)?),
+            _ => None,
+        };
+        let upper = match p.meta.kind {
+            Kind::Symlink => self.disk.read_link(&self.paths.in_upper(&p.rel))?,
+            _ => Vec::new(),
+        };
+        let sent = p.meta.version(&upper);
+        let same = sent.still(now, target.as_deref());
+        let still = bases.still(now, target.as_deref());
+        Ok(Judged {
+            now,
+            sent,
+            same,
+            verdict: verdict(still, same, now, &p.meta),
+        })
     }
 
     /// The client applied every result durably (BYE): they leave the upper layer, host outputs
@@ -768,13 +918,16 @@ impl<'a, D: Disk> Host<'a, D> {
         Ok(())
     }
 
-    /// Whether this session sent `p` as it is now: a directory by its name, as removals in it
-    /// change its own attributes; other entries by what came back (a link's count can change).
+    /// Whether this session sent `p` as it is now: a directory by its name and mode, as removals
+    /// in it change its times, unless the build replaced it since (it is opaque); other entries
+    /// by what came back (a link's count can change).
     fn was_sent(&self, p: &Pending) -> bool {
         self.sent.get(&p.rel).is_some_and(|m| {
-            m.kind == p.meta.kind
-                && (m.kind == Kind::Dir
-                    || (m.mode, m.size, m.mtime) == (p.meta.mode, p.meta.size, p.meta.mtime))
+            (m.kind, m.mode) == (p.meta.kind, p.meta.mode)
+                && match m.kind {
+                    Kind::Dir => m.opaque || !p.meta.opaque,
+                    _ => (m.size, m.mtime) == (p.meta.size, p.meta.mtime),
+                }
         })
     }
 
@@ -788,12 +941,12 @@ impl<'a, D: Disk> Host<'a, D> {
     }
 
     /// Each pending entry by V6's table, parents first. With `live`, an opaque directory removes
-    /// the local entries it hides; a reconcile has no bases for them and keeps them.
+    /// the local entries it hides; a reconcile has no bases for them, keeps them and takes the
+    /// mark off, so the build sees them as the client has them.
     fn settle(
         &mut self,
         client: &mut dyn Client,
         pending: &[Pending],
-        bases: &dyn Fn(&[u8]) -> Base,
         live: bool,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Report> {
@@ -814,6 +967,8 @@ impl<'a, D: Disk> Host<'a, D> {
                 r.stopped = true;
                 break;
             }
+            // What the client has afterwards, unless it kept its own.
+            let mut sent = Some(p.meta.clone());
             let res = match p.meta.kind {
                 Kind::Dir => {
                     let mut only = None;
@@ -824,7 +979,16 @@ impl<'a, D: Disk> Host<'a, D> {
                             only = Some(d.names(&upper)?);
                         }
                     }
-                    client.dir(&p.rel, p.meta.mode, only.as_deref())
+                    let made = client.dir(&p.rel, p.meta.mode, only.as_deref());
+                    if made.is_ok()
+                        && !live
+                        && p.meta.opaque
+                        && d.set_opaque(&upper, false).is_ok()
+                        && let Some(m) = &mut sent
+                    {
+                        m.opaque = false;
+                    }
+                    made
                 }
                 Kind::Other => {
                     r.unsupported.push(p.rel.clone());
@@ -832,14 +996,14 @@ impl<'a, D: Disk> Host<'a, D> {
                 }
                 Kind::Whiteout if self.keeps_dir(&p.rel, client.stat(&p.rel)?.as_ref()) => {
                     r.dirs_kept.push(p.rel.clone());
+                    self.bases.remove(&p.rel);
+                    sent = None;
                     d.remove(&upper)
                 }
                 Kind::File | Kind::Symlink | Kind::Whiteout => {
-                    let now = client.stat(&p.rel)?;
-                    let same = same_as_upper(now, &p.meta)
-                        && (p.meta.kind != Kind::Symlink
-                            || client.link_target(&p.rel)? == d.read_link(&upper)?);
-                    match verdict_of(bases(&p.rel), now, same, &p.meta) {
+                    let bases = self.bases.get(&p.rel).copied();
+                    let j = self.judge(client, p, bases.unwrap_or(Base::Unknown.into()))?;
+                    match j.verdict {
                         Verdict::Drop => {
                             r.dropped += 1;
                             d.remove(&upper)
@@ -848,30 +1012,33 @@ impl<'a, D: Disk> Host<'a, D> {
                             let linked = (p.meta.kind == Kind::File && p.meta.nlink > 1)
                                 .then(|| first.get(&p.meta.id))
                                 .flatten();
-                            let sent = match linked {
+                            let put = match linked {
                                 Some(f) => client.link(&p.rel, f),
                                 // Only the mode changed: no content goes back.
-                                None if same => client.chmod(&p.rel, p.meta.mode),
+                                None if j.same => client.chmod(&p.rel, p.meta.mode),
                                 None => client.put(&p.rel, &upper, &p.meta),
                             };
-                            if sent.is_ok() {
+                            if put.is_ok() {
                                 r.sent += 1;
                                 if p.meta.kind == Kind::File {
                                     first.entry(p.meta.id).or_insert_with(|| p.rel.clone());
                                 }
                             }
-                            sent
+                            put
                         }
                         Verdict::Conflict => {
                             r.conflicts.push(p.rel.clone());
-                            self.set_aside(client, p)
+                            // The build sees the client's version from here on.
+                            self.bases.remove(&p.rel);
+                            sent = None;
+                            self.set_aside(client, p, j.sent)
                         }
                     }
                 }
             };
             match res {
                 Ok(()) => {
-                    self.sent.insert(p.rel.clone(), p.meta.clone());
+                    self.sent.extend(sent.map(|m| (p.rel.clone(), m)));
                 }
                 Err(e) => r.failed.push((p.rel.clone(), e.to_string())),
             }
@@ -880,8 +1047,8 @@ impl<'a, D: Disk> Host<'a, D> {
     }
 
     /// The build's file goes beside the client's as `<name>.acola-build-<hex>`; a deletion of a
-    /// changed file is dropped.
-    fn set_aside(&mut self, client: &mut dyn Client, p: &Pending) -> io::Result<()> {
+    /// changed file is dropped. `version` is the one the client has once it took the file.
+    fn set_aside(&mut self, client: &mut dyn Client, p: &Pending, version: Base) -> io::Result<()> {
         let d = self.disk;
         let upper = self.paths.in_upper(&p.rel);
         if p.meta.kind == Kind::Whiteout {
@@ -897,7 +1064,12 @@ impl<'a, D: Disk> Host<'a, D> {
         .concat();
         let moved = self.paths.in_upper(&aside);
         d.rename(&upper, &moved)?;
-        d.append(&self.paths.journal(), &base_record(&aside, Base::Absent))?;
+        let bases = Bases {
+            base: Base::Absent,
+            sent: Some(version),
+        };
+        d.append(&self.paths.journal(), &base_record(&aside, bases))?;
+        self.bases.insert(aside.clone(), bases);
         client.put(&aside, &moved, &p.meta)?;
         self.sent.insert(aside, p.meta.clone());
         Ok(())
@@ -959,7 +1131,7 @@ impl<'a, D: Disk> Host<'a, D> {
                 {
                     let pulled = now.kind == acola_proto::Kind::File
                         && crate::pull::pulled_as(&c.pulled, &rel, now.size, now.mtime);
-                    if c.old.get(&rel) != Some(&Base::Present(now)) && !pulled {
+                    if c.old.get(&rel) != Some(&Base::Present(now).into()) && !pulled {
                         c.drop.push(rel.clone());
                     }
                     c.seen.extend(base_record(&rel, Base::Present(now)));
@@ -1339,7 +1511,20 @@ impl Disk for RealDisk {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::fd::AsFd;
-            crate::xattr::set_opaque(std::fs::File::open(dir)?.as_fd(), on)
+            use std::os::unix::fs::PermissionsExt;
+            let f = std::fs::File::open(dir)?;
+            match crate::xattr::set_opaque(f.as_fd(), on) {
+                // The build may leave a directory read-only.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    let old = f.metadata()?.permissions();
+                    let mode = old.mode() | 0o200;
+                    f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                    let set = crate::xattr::set_opaque(f.as_fd(), on);
+                    f.set_permissions(old)?;
+                    set
+                }
+                r => r,
+            }
         }
         #[cfg(target_os = "freebsd")]
         {
@@ -1394,7 +1579,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 /// What `check_kept` found: the client's versions recorded last time, those of now, and the
 /// entries to drop.
 struct Check {
-    old: BTreeMap<Vec<u8>, Base>,
+    old: BTreeMap<Vec<u8>, Bases>,
     /// The pull manifest: local copies a pull left.
     pulled: crate::pull::Manifest,
     seen: Vec<u8>,

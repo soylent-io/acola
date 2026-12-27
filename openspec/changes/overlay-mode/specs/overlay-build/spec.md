@@ -68,8 +68,9 @@ the local edit, with the build's file set aside and reported.
 After a build in the overlay mode ends by Ctrl-C, a lost connection or a killed agent, the
 next build of the tree SHALL settle every result left on the host before the build starts: copy
 it back where the local file is unchanged since the build read it, remove it where the local
-file already equals it, and keep a locally changed file and report a conflict otherwise. Every
-step SHALL be repeatable.
+file already equals it, and keep a locally changed file and report a conflict otherwise. A
+result acola itself copied back SHALL NOT count as a local change. Every step SHALL be
+repeatable.
 
 #### Scenario: Ctrl-C during copy-back
 - **WHEN** the user presses Ctrl-C once while results are coming back, and builds again
@@ -87,6 +88,13 @@ step SHALL be repeatable.
 - **WHEN** a build is interrupted after writing `a.txt`, the user edits `a.txt` locally, and
   builds again
 - **THEN** the local edit stays, the build's file is set aside beside it, and acola reports a
+  conflict
+
+#### Scenario: Results changed again after a reconcile
+- **WHEN** a build is interrupted, and the next build changes the same files again and is
+  interrupted too or runs to its end, whether or not the client applied what was copied back at
+  its start
+- **THEN** the local tree gets the newest results, none is set aside, and acola reports no
   conflict
 
 ### Requirement: Host power loss
