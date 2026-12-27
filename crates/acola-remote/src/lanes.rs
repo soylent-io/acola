@@ -7,6 +7,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use acola_link::lanes::{SocketWriter, read_connect};
@@ -103,6 +105,7 @@ fn socket_path(home: &Path, tmp: &Path, id: &str) -> PathBuf {
 pub struct LaneSocket {
     pub path: PathBuf,
     listener: UnixListener,
+    closed: Arc<AtomicBool>,
 }
 
 impl LaneSocket {
@@ -131,7 +134,11 @@ impl LaneSocket {
             let _ = std::fs::remove_file(&unnamed);
             return Err(e);
         }
-        Ok(LaneSocket { path, listener })
+        Ok(LaneSocket {
+            path,
+            listener,
+            closed: Arc::default(),
+        })
     }
 
     /// Accepts connections and hands each to `f` on a thread of its own, until [`close`].
@@ -139,12 +146,16 @@ impl LaneSocket {
     /// [`close`]: LaneSocket::close
     pub fn serve(&self, f: impl Fn(UnixStream) + Send + Sync + 'static) -> io::Result<()> {
         let listener = self.listener.try_clone()?;
-        let f = std::sync::Arc::new(f);
+        let closed = self.closed.clone();
+        let f = Arc::new(f);
         std::thread::Builder::new()
             .name("acola-lanes".into())
             .spawn(move || {
                 for conn in listener.incoming() {
                     let Ok(conn) = conn else { return };
+                    if closed.load(Ordering::SeqCst) {
+                        return;
+                    }
                     let f = f.clone();
                     let _ = std::thread::Builder::new()
                         .name("acola-lane-join".into())
@@ -156,8 +167,13 @@ impl LaneSocket {
 
     /// Stops accepting, which wakes the accept thread, and removes the socket.
     pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         // SAFETY: shutting a listening socket down wakes its accept; the descriptor stays open.
-        unsafe { libc::shutdown(self.listener.as_raw_fd(), libc::SHUT_RDWR) };
+        let r = unsafe { libc::shutdown(self.listener.as_raw_fd(), libc::SHUT_RDWR) };
+        if r != 0 {
+            // macOS refuses to shut a listening socket down: a connection wakes the accept.
+            let _ = UnixStream::connect(&self.path);
+        }
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -336,6 +352,21 @@ mod tests {
         assert_eq!(names(), want);
         UnixStream::connect(&s.path).unwrap();
         UnixStream::connect(&other.path).unwrap();
+    }
+
+    /// Closing ends the accept thread, which drops what it runs for each connection.
+    #[test]
+    fn closing_ends_the_accept_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let s = LaneSocket::bind(home.path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.serve(move |_| tx.send(()).unwrap()).unwrap();
+        let wait = Duration::from_secs(10);
+        UnixStream::connect(&s.path).unwrap();
+        assert_eq!(rx.recv_timeout(wait), Ok(()));
+        s.close();
+        let ended = Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+        assert_eq!(rx.recv_timeout(wait), ended);
     }
 
     #[test]
