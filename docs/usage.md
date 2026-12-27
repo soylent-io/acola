@@ -291,6 +291,12 @@ directory stays, with a line on stderr, unless the build listed it first: then i
 here, as after `rm -r`. A build that cannot live with this, or that needs results before it
 ends, takes `overlay = false`. Builds of one tree in the mode run one at a time on a host.
 
+Hard links that were in the tree before the build split in this mode: when the build changes a
+file through one name, or changes its mode or times, its other names keep the old file. Hard links
+the build makes may come back as separate files with the same content. A build that changes such
+files in place and reads them by another name takes `overlay = false`, where all names stay one
+file.
+
 The results of a build that was interrupted (Ctrl-C, a lost connection) are copied back at the
 next build's start. A file you changed meanwhile stays; the build's version goes beside it as
 `<name>.acola-build-<hex>`. A directory the build removed stays whole if you changed anything in

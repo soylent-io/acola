@@ -1,0 +1,9 @@
+# Paths of the write-back scenario that differ from a local run in the overlay mode: the build
+# changes one name of a file with hard links that was there before it, and the others keep the
+# old content (overlay-mode design, "Hard links of the lower layer split at copy-up").
+pre/hl/orig
+pre/hl/l1
+pre/hl/l2
+hl2/a
+hl2/c
+tlinked

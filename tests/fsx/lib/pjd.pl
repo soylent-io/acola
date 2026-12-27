@@ -46,6 +46,7 @@ die "no pjdfstest results in $ARGV[0]\n" unless $count{all};
 printf "  %d compared, %d pass through acola, %d known failures (FSX.md L2)\n",
 	$count{all}, $count{ok} // 0, $count{known} // 0;
 print "  not compared, plans differ: $_ ($bplan->{$_} tests, $aplan->{$_} through acola)\n" for sort keys %differ;
-print "  known failure now passes: $_\n" for @fixed;
+printf "  %d known failures now pass: %s%s\n", scalar @fixed, join(' ', @fixed[0 .. ($#fixed < 4 ? $#fixed : 4)]),
+	@fixed > 5 ? ' ...' : '' if @fixed;
 print "  regression: $_\n" for @regressed;
 exit(@regressed ? 1 : 0);

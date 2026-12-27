@@ -1,21 +1,32 @@
 #!/usr/bin/perl
-# compare.pl [--no-mtime] EXPECTED.m ACTUAL.m: entries that differ between two manifests
-# (manifest.pl), counted by kind, with the first paths of each kind. File mtimes are compared
-# unless --no-mtime. Exits 1 if any entry differs.
+# compare.pl [--no-mtime] [--no-links] [--except FILE] EXPECTED.m ACTUAL.m: entries that differ
+# between two manifests (manifest.pl), counted by kind, with the first paths of each kind. File
+# mtimes are compared unless --no-mtime, hard links unless --no-links. The paths FILE lists are
+# not compared. Exits 1 if any entry differs.
 use strict;
 use warnings;
-my $mtime = 1;
-if (@ARGV && $ARGV[0] eq '--no-mtime') { $mtime = 0; shift }
-@ARGV == 2 or die "usage: compare.pl [--no-mtime] EXPECTED.m ACTUAL.m\n";
+my ($mtime, $links, %except) = (1, 1);
+while (@ARGV && $ARGV[0] =~ /^--/) {
+	my $o = shift;
+	if ($o eq '--no-mtime') { $mtime = 0 }
+	elsif ($o eq '--no-links') { $links = 0 }
+	elsif ($o eq '--except' && @ARGV) {
+		open my $f, '<', $ARGV[0] or die "$ARGV[0]: $!\n";
+		shift;
+		while (<$f>) { $except{$1} = 1 if /^([^#\s]\S*)/ }
+	} else { @ARGV = () }
+}
+@ARGV == 2 or die "usage: compare.pl [--no-mtime] [--no-links] [--except FILE] EXPECTED.m ACTUAL.m\n";
 sub load {
 	my %m;
 	open my $f, '<', $_[0] or die "$_[0]: $!\n";
-	while (<$f>) { chomp; my @f = split / /, $_, 9; $m{$f[0]} = \@f }
+	while (<$f>) { chomp; my @f = split / /, $_, 9; $m{$f[0]} = \@f unless $except{$f[0]} }
 	return \%m;
 }
 my ($e, $a) = (load($ARGV[0]), load($ARGV[1]));
 my %kinds;
-my @fields = ([1, 'type'], [2, 'perm'], [4, 'content'], [5, 'nlink'], [6, 'links'], [8, 'target']);
+my @fields = ([1, 'type'], [2, 'perm'], [4, 'content'], [8, 'target']);
+push @fields, [5, 'nlink'], [6, 'links'] if $links;
 for my $p (sort keys %$a) {
 	my ($x, $y) = ($e->{$p}, $a->{$p});
 	if (!$x) { push @{$kinds{'only in actual'}}, $p; next }

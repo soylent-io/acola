@@ -33,10 +33,14 @@ if [ "$(head -c 2 "$rb")" = '#!' ] && grep -q sftp-server "$rb"; then proto=true
 
 ok() { echo "ok   $1"; }
 fail() { echo "FAIL $1${2:+ ($2)}"; }
+log= # the build log a failed check of this group prints the end of
 check() { # check NAME CONDITION...
 	name=$1
 	shift
-	if "$@"; then ok "$name"; else fail "$name"; fi
+	if "$@"; then ok "$name"; else
+		fail "$name"
+		[ ! -s "$log" ] || tail -20 "$log" | sed 's/^/     /'
+	fi
 }
 skip() { echo "skip $1 ($2)"; } # skip NAME REASON
 # timeout's KILL option: -s KILL (GNU, uutils) or -9 (some BSD builds). Split on purpose.
@@ -44,7 +48,16 @@ skip() { echo "skip $1 ($2)"; } # skip NAME REASON
 { tkill='-s KILL' && timeout $tkill 1 true; } 2>/dev/null || tkill=-9
 # shellcheck disable=SC2086
 run() { (cd "$tmp/$1" && shift && timeout $tkill 120 "$rb" "$@"); }
-remote() { ssh -o BatchMode=yes "$host" "$@"; }
+# remote CMD: runs it on HOST. The groups log in at once, and sshd drops some logins beyond its
+# MaxStartups: ssh's 255 is tried again.
+remote() {
+	for wait in 1 2 0; do
+		ssh -o BatchMode=yes "$host" "$@"
+		rc=$?
+		[ $rc -eq 255 ] && [ $wait -gt 0 ] || return $rc
+		sleep $wait
+	done
+}
 # exe FILE: a 64-bit executable of the host's system.
 exe() {
 	case $hostos in
@@ -255,8 +268,9 @@ output_checks() {
 	$proto || printf '%s\n' \
 		'pull_files = ["!obj/", "!bin/", { pattern = "bin/app", kind = "executable" }]' \
 		>"$tmp/output-c/.acola"
-	run output-c "$host" sh -c "$mk && $mk" >"$tmp/output.log" 2>&1
-	check "output dirs: build and incremental rebuild" grep -q "is up to date" "$tmp/output.log"
+	log=$tmp/output.log
+	run output-c "$host" sh -c "$mk && $mk" >"$log" 2>&1
+	check "output dirs: build and incremental rebuild" grep -q "is up to date" "$log"
 	check "output dir objects stay remote" test -z "$(ls -A "$tmp/output-c/obj")"
 	if $proto; then skip "pull_files: bin/app" "prototype: no pull_files"; else
 		check "pull_files: bin/app is local" exe "$tmp/output-c/bin/app"
@@ -289,6 +303,7 @@ overlay_checks() {
 		skip "overlay mode" "$hostos hosts have no overlay mode"
 		return
 	fi
+	log=$tmp/overlay.log
 	check "overlay: the build runs in the mode" grep -q 'overlay: on' "$tmp/overlay.log"
 	check "overlay: results come back" exe "$o/bin/app"
 	check "overlay: host outputs stay remote" test -z "$(ls -A "$o/obj" 2>/dev/null)"
@@ -302,16 +317,18 @@ overlay_checks() {
 	else
 		check "overlay: a renamed directory comes back" test -f "$o/ren2/r" -a ! -e "$o/ren"
 	fi
-	run overlay-c "$host" "$mk" >"$tmp/overlay2.log" 2>&1
-	check "overlay: incremental rebuild" grep -q "is up to date" "$tmp/overlay2.log"
+	log=$tmp/overlay2.log
+	run overlay-c "$host" "$mk" >"$log" 2>&1
+	check "overlay: incremental rebuild" grep -q "is up to date" "$log"
 	# unionfs's whiteouts in obj/t would keep a plain build from removing it.
 	printf '%s\n' 'overlay = false' 'pull_files = ["!obj/"]' >"$o/.acola"
-	run overlay-c "$host" rmdir obj/t 2>"$tmp/overlay3.log"
+	log=$tmp/overlay3.log
+	run overlay-c "$host" rmdir obj/t 2>"$log"
 	check "overlay: a plain build removes a directory the mode emptied" test "$?" -eq 0
 }
 
 # Delta copy-back (change delta-copy-back): a 2 MiB file rewritten on the host with its first
-# byte changed comes back as a delta. Needs a link slower than the agent's DELTA_MAX_RATE.
+# byte changed comes back as a delta, unless the link is faster than the agent's DELTA_MAX_RATE.
 delta_checks() {
 	if $proto; then
 		skip "delta copy-back" "prototype: whole files"
@@ -323,9 +340,14 @@ delta_checks() {
 	cp "$d/big.bin" "$tmp/delta.old"
 	run delta --stats "$host" sh -c 'printf X | dd of=big.bin bs=1 count=1 conv=notrunc 2>/dev/null' \
 		>"$tmp/delta.log" 2>&1
-	lit=$(sed -n 's/^ *delta: [1-9][0-9]* files, \([0-9]*\) literal bytes.*/\1/p' "$tmp/delta.log")
-	check "delta: a 2 MiB output, first byte changed, comes back with under 64 KiB of literals (${lit:-none})" \
-		test "${lit:-65536}" -lt 65536
+	log=$tmp/delta.log
+	name="delta: a 2 MiB output, first byte changed, comes back with under 64 KiB of literals"
+	if grep -q '^ *delta: 0 files.* [1-9][0-9]* not tried on a fast link' "$log"; then
+		skip "$name" "the link to $host is too fast for deltas"
+	else
+		lit=$(sed -n 's/^ *delta: [1-9][0-9]* files, \([0-9]*\) literal bytes.*/\1/p' "$log")
+		check "$name (${lit:-none})" test "${lit:-65536}" -lt 65536
+	fi
 	check "delta: the file is the build's" \
 		sh -c '[ "$(head -c 1 "$1")" = X ] && cmp -s -i 1 "$1" "$2"' - "$d/big.bin" "$tmp/delta.old"
 }
@@ -370,19 +392,21 @@ git_checks() {
 }
 
 go_checks() {
-	run hello-go "$host" sh -c 'command -v go >/dev/null || exit 99; go build -o bin/hello .' 2>/dev/null
+	run hello-go "$host" sh -c 'command -v go >/dev/null || exit 99; go build -o bin/hello .' >"$tmp/go.log" 2>&1
 	if [ $? -eq 99 ]; then skip "Go build" "no go on $host"; else
+		log=$tmp/go.log
 		check "Go build" exe "$tmp/hello-go/bin/hello"
 	fi
 }
 
 lang_checks() { # lang_checks NAME TOOL
-	run "hello-$1" "$host" sh -c "command -v $2 >/dev/null || exit 99; ./build.sh" >/dev/null 2>&1
+	run "hello-$1" "$host" sh -c "command -v $2 >/dev/null || exit 99; ./build.sh" >"$tmp/$1.log" 2>&1
 	if [ $? -eq 99 ]; then
 		skip "$1 build" "no $2 on $host"
 		skip "$1 target/" "no $2 on $host"
 		return
 	fi
+	log=$tmp/$1.log
 	check "$1 build, output in dist/" test -n "$(ls -A "$tmp/hello-$1/dist" 2>/dev/null)"
 	check "$1 target/ stays remote" test -z "$(ls -A "$tmp/hello-$1/target" 2>/dev/null)"
 }

@@ -8,7 +8,9 @@ and nothing new was found. Release v26.12.0-rc0 is later and contains every fix 
 
 The suites run as a harness: `run.sh ACOLA HOST TOOLS` (pjdfstest against a baseline run in
 the same kind of user namespace, fsx, fsstress and the write-back scenario), with the tools from
-`build-tools.sh`; it fails on a regression, with L1 and L2 expected (`pjdfstest-known.txt`). CI
+`build-tools.sh`, each suite in the plain mode and then in the overlay mode; it fails on a
+regression, with L1 and L2 expected (`pjdfstest-known.txt`) and O1 in the overlay mode (no hard
+links compared, and no paths of `writeback-overlay-known.txt` against a local run). CI
 runs it with the smoke suite from a runner to itself on x86_64 and aarch64
 (`.github/workflows/fsx.yml`).
 
@@ -26,6 +28,7 @@ Device nodes are out of scope. Within each section the more serious issue comes 
 
 | # | Issue | Status | § |
 |---|---|---|---|
+| O1 | Overlay mode: a hard link that was there before the build splits when the build changes one of its names, and the others keep the old content; links the build made may come back as separate files | by design of overlayfs without `index`; documented in `docs/usage.md`; `overlay = false` keeps links whole | — |
 | M4 | Gradle could not read its own cache `executionHistory.bin` in the second warm JUnit 5 WAN run (8f64023) | not acola: a stale `executionHistory.bin` left in the tree by a failed warm-up, which the benchmark script did not clean; `bench` now cleans before the warm-up, and JUnit 5 WAN on 3bcc827 passes | — |
 | L3 | Paths over the Mac's 1,024-byte PATH_MAX and symlink targets of 1 KiB or more are not applied | by design: exit 70 with the list | 10 |
 | L4 | Device nodes (block, char) | out of scope; they need CAP_MKNOD and fail in the baseline too | 5 |
@@ -49,6 +52,7 @@ numbers are those of this file's first version (38b3655), or of the list above f
 | L4 | Set-id bits on the Mac, in a directory whose group isn't the user's: setgid dropped for a new file, chmod failed whole for an existing one | Setgid is dropped in both cases, as Linux does | 9 |
 | L5 | atime was reported as the mtime; utimensat's atime was dropped | An atime the build sets is kept and reported | 6 |
 | L7 | Files came back with the build host's umask (002 there, 0664) instead of the client's (022 on the Mac, 0644) | In f7897d3: the build runs under the client's umask, sent in RUN. From the Mac to the build host (umask 002): a new file and directory are 0644 and 0755 under umask 022, 0664 and 0775 under 002, 0600 and 0700 under 077; the Mac write-back scenario differs in modes only for the set-id file of L4 | — |
+| — | Plain mode, from v26.12.2 to v26.12.8: `open(O_TRUNC)` or `ftruncate` with no write after it left the mtime as it was (`: > stamp`); pjdfstest open/00.t 43. CI ran only the overlay mode since 2026-12-19 | The agent sets the mtime at every truncation that brings no time, also of an empty file | — |
 | M5 | Intermittent: an output of 1 MiB or more written at the build's end (the write-back scenario's `dd … seek=3000000 conv=notrunc` on a pre-existing file) failed with `not applied: …: content never arrived`, exit 70; 3 of 8 write-back runs on main 284f881 | In 559c563: the agent sent EXIT while the file was being hashed, between its CLOSE_WRITE and its WDATA; it now waits for it. The write-back scenario passes 10 of 10 runs, and the full harness passes | — |
 
 ## What passed
