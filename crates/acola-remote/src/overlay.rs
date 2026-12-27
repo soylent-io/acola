@@ -532,7 +532,7 @@ fn show(rel: &[u8]) -> std::borrow::Cow<'_, str> {
 impl Report {
     /// Conflicts and client directories kept: what the build changed that did not come back.
     fn conflict_count(&self) -> usize {
-        self.conflicts.len() + self.dirs_kept.len()
+        self.conflicts.len() + self.dirs_kept.len() + self.dirs_replaced.len()
     }
 
     /// What the user is told on stderr.
@@ -557,6 +557,12 @@ impl Report {
                 show(rel)
             )
         });
+        let dirs_replaced = self.dirs_replaced.iter().map(|rel| {
+            format!(
+                "acola: {}: the build put a file or link in place of this directory, and it or one above it was renamed or removed without listing it; it stays here, the build's file is beside it",
+                show(rel)
+            )
+        });
         let stopped = self.stopped.then(|| match self.left {
             0 => "acola: copy-back stopped; the next build settles the directories left".into(),
             n => format!(
@@ -565,6 +571,7 @@ impl Report {
         });
         (conflicts.chain(failed).chain(unsupported))
             .chain(dirs_kept)
+            .chain(dirs_replaced)
             .chain(stopped)
             .collect()
     }
@@ -649,6 +656,9 @@ pub struct Report {
     /// Client directories the build renamed or removed without listing them, where a rename
     /// loses a directory's content (unionfs): they stayed (change freebsd-overlay G5).
     pub dirs_kept: Vec<Vec<u8>>,
+    /// Client directories that stayed for the same reason, with the file or symlink the build
+    /// put in their place beside them.
+    pub dirs_replaced: Vec<Vec<u8>>,
     /// Stopped by a signal, with `left` results not sent (directories not counted).
     pub stopped: bool,
     pub left: usize,
@@ -715,15 +725,15 @@ impl<'a, D: Disk> Host<'a, D> {
         self.below = below;
     }
 
-    /// A whiteout or an opaque directory over a client directory comes back only where
+    /// What replaces or removes a client directory comes back over it only where
     /// `listed` says the build listed it, as every removal through unionfs does; a rename
     /// does not (change freebsd-overlay G5).
     pub fn guard_dirs(&mut self, listed: Listed<'a>) {
         self.listed = Some(listed);
     }
 
-    /// Whether a whiteout or an opaque directory at `rel` must leave the client's directory
-    /// there as it is: unionfs renamed it, unlisted, without its entries (G5).
+    /// Whether what the build left at `rel` must leave the client's directory there as it is:
+    /// unionfs renamed it, unlisted, without its entries (G5).
     fn keeps_dir(&self, rel: &[u8], now: Option<&Seen>) -> bool {
         now.is_some_and(Seen::is_dir) && self.listed.is_some_and(|listed| !listed(rel))
     }
@@ -1150,7 +1160,15 @@ impl<'a, D: Disk> Host<'a, D> {
                 Kind::File | Kind::Symlink | Kind::Whiteout => {
                     let bases = self.bases.get(&p.rel).copied();
                     let j = self.judge(client, p, bases.unwrap_or(Base::Unknown.into()))?;
-                    match j.verdict {
+                    let now = j.now.as_ref();
+                    let dir_stays = self.keeps_dir(&p.rel, now)
+                        || (below_kept && now.is_some_and(Seen::is_dir));
+                    let verdict = if dir_stays {
+                        Verdict::Conflict
+                    } else {
+                        j.verdict
+                    };
+                    match verdict {
                         Verdict::Drop => {
                             r.dropped += 1;
                             d.remove(&upper)
@@ -1174,7 +1192,11 @@ impl<'a, D: Disk> Host<'a, D> {
                             put
                         }
                         Verdict::Conflict => {
-                            r.conflicts.push(p.rel.clone());
+                            if dir_stays {
+                                r.dirs_replaced.push(p.rel.clone());
+                            } else {
+                                r.conflicts.push(p.rel.clone());
+                            }
                             // The build sees the client's version from here on.
                             self.bases.remove(&p.rel);
                             sent = None;

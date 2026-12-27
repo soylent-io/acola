@@ -121,6 +121,11 @@
   cannot rename a directory, so it stays here`. It counts as a conflict in `--stats`.
 - A reconcile (V6) has no record of the dead session's listings: the local directory stays there
   too.
+- A file or symlink the build put at such a directory's path (`mv d x; echo > d`), or in place of
+  a directory below one that stays, does not replace it: the local directory stays, the build's
+  file goes beside it as `<name>.acola-build-<12 hex>` (overlay-mode V6), stderr says so, and it
+  counts as a conflict. After a listing it replaces the directory, as a whiteout removes it.
+  (2026-12-27: until then a live copy-back put it over the directory, with all that held.)
 - Linux keeps applying every such whiteout: overlayfs refuses the rename (EXDEV).
 - Gap: a build that lists a directory and then renames it loses the directory's local content
   at copy-back, as an `rm -r` would. The docs say so.

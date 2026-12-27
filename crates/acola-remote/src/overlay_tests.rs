@@ -1782,6 +1782,70 @@ fn what_a_renamed_directory_held_stays() {
     assert_eq!(have, ["ld/sub/l", "ld/sub/new", "ld/tmp"]);
 }
 
+/// `echo new > p`, or `ln -s new p`.
+fn build_new(d: &FakeDisk, kind: Kind, p: &str) {
+    match kind {
+        Kind::File => d.build_write(&up(p), b"new"),
+        _ => d.build_link(&up(p), b"new"),
+    }
+}
+
+/// A file or symlink the build put where it renamed a directory goes beside it, as does one put
+/// in place of a directory that a renamed one held; one it listed and removed is replaced.
+#[test]
+fn a_file_over_a_renamed_directory_goes_beside_it() {
+    for kind in [Kind::File, Kind::Symlink] {
+        let d = FakeDisk::default();
+        let mut c = dirs_client(&d);
+        c.edit("keepme/sub/s", b"s");
+        let first = c.files.clone();
+        let listed = |rel: &[u8]| rel == b"gone" || rel == b"keepme/sub";
+        let mut h = Host::new(&d, paths(), keep());
+        h.guard_dirs(&listed);
+        h.start(&mut c, true, true).unwrap();
+        // mv ld x; echo new > ld
+        build_new(&d, kind, "ld");
+        // mv keepme y; mkdir keepme; echo new > keepme/sub
+        d.build_entry(&up("keepme"), Kind::Dir, true);
+        build_new(&d, kind, "keepme/sub");
+        // rm -r gone; echo new > gone
+        build_new(&d, kind, "gone");
+        let r = h.copy_back(&mut c, &|rel| tree_base(&first, rel)).unwrap();
+        assert_eq!(c.get("ld/sub/l"), Some(&b"l"[..]), "{kind:?}: {r:?}");
+        assert_eq!(c.get("keepme/sub/s"), Some(&b"s"[..]), "{kind:?}: {r:?}");
+        for p in ["ld", "keepme/sub"] {
+            assert_eq!(set_aside(&c, p), [(String::new(), &b"new"[..])], "{kind:?}");
+        }
+        assert_eq!(c.get("gone"), Some(&b"new"[..]), "{kind:?}");
+        assert_eq!(c.get("gone/g"), None, "{kind:?}");
+        assert_eq!(r.dirs_replaced, [b"keepme/sub".to_vec(), b"ld".to_vec()]);
+        assert!(r.conflicts.is_empty(), "{kind:?}: {r:?}");
+        let said = "ld: the build put a file or link in place of this directory";
+        assert!(r.lines().iter().any(|l| l.contains(said)), "{kind:?}");
+        c.bye();
+        h.confirm().unwrap();
+        assert!(!d.exists(&up("ld")), "{kind:?}: no longer hides it");
+    }
+}
+
+/// The same after an interrupt.
+#[test]
+fn a_reconciled_file_over_a_renamed_directory_goes_beside_it() {
+    for kind in [Kind::File, Kind::Symlink] {
+        let d = FakeDisk::default();
+        let mut c = dirs_client(&d);
+        interrupted(&d, &mut c, |d| build_new(d, kind, "ld"));
+        let none = |_: &[u8]| false;
+        let mut h = Host::new(&d, paths(), keep());
+        h.guard_dirs(&none);
+        let r = h.start(&mut c, true, true).unwrap().reconciled;
+        assert_eq!(c.get("ld/sub/l"), Some(&b"l"[..]), "{kind:?}: {r:?}");
+        assert_eq!(set_aside(&c, "ld"), [(String::new(), &b"new"[..])]);
+        assert_eq!(r.dirs_replaced, [b"ld".to_vec()], "{kind:?}");
+        assert!(r.conflicts.is_empty(), "{kind:?}: {r:?}");
+    }
+}
+
 /// A reconcile has no listings of the dead session: every such directory stays.
 #[test]
 fn a_reconcile_keeps_directories_under_unionfs() {
