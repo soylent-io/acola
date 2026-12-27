@@ -1,12 +1,11 @@
 ## MODIFIED Requirements
 
 ### Requirement: Refused modes on FreeBSD
-On a FreeBSD build host the client's path SHALL be off, and the overlay mode SHALL be off where
-`.acola` does not set `overlay = true` (the mode is not taken by default there), `unionfs` is not
-loaded, the tree's upper directory is not on UFS, or the host's entry in the client's
-`config.toml` lacks `overlay = true`: the build SHALL run in plain mode at the host path.
-`--stats` SHALL give the reason for the client's path, and stderr SHALL give it when `same_path`
-was explicit; for the overlay mode both SHALL give it where `.acola` sets `overlay = true`.
+On a FreeBSD build host the client's path SHALL be off, and the overlay mode SHALL be off unless
+`.acola` sets `overlay = true`, the host's entry in the client's `config.toml` has
+`overlay = true`, `unionfs` is loaded and the tree's upper directory is on UFS. The build SHALL then
+run in plain mode at the host path. `--stats` SHALL give the reason; stderr SHALL give it when the
+setting was explicit. An overlay mode that `.acola` does not ask for SHALL NOT be reported.
 
 #### Scenario: Overlay asked for
 - **WHEN** `.acola` has `overlay = true` and the build runs on a FreeBSD host without `unionfs`
