@@ -170,6 +170,8 @@ pub struct Counters {
     pub delta_bytes: u64,
     pub delta_saved: u64,
     pub delta_refetched: u64,
+    /// Files sent whole because the link is too fast for deltas.
+    pub delta_fast_link: u64,
     pub errors: u64,
 }
 
@@ -245,6 +247,7 @@ impl Counters {
             ("delta_bytes", self.delta_bytes),
             ("delta_saved", self.delta_saved),
             ("delta_refetched", self.delta_refetched),
+            ("delta_fast_link", self.delta_fast_link),
             ("errors", self.errors),
         ];
         list.extend(Dropped::ALL.map(|d| (d.name(), self.dropped(d))));
@@ -1895,14 +1898,14 @@ impl State {
             Ok(Writable::Ready(file)) => {
                 let n = self.nodes.get_mut(&ino).unwrap();
                 // O_TRUNC: the kernel sends no SETATTR after it (FUSE_ATOMIC_O_TRUNC).
-                if truncate && n.size > 0 {
-                    if let Err(e) = file.set_len(0) {
+                if truncate {
+                    if n.size > 0
+                        && let Err(e) = file.set_len(0)
+                    {
                         return done(self, Err(io_errno(e)));
                     }
                     let t = now_ns();
                     (n.size, n.mtime, n.ctime) = (0, t, t);
-                }
-                if truncate {
                     // The kernel sets its own size to 0 after the open.
                     n.diverged = false;
                 }
@@ -2925,6 +2928,9 @@ impl State {
         }
         if let Some(m) = set.mtime {
             n.mtime = m;
+        } else if set.size.is_some() {
+            // ftruncate or open(O_TRUNC): the kernel leaves the time to the file system.
+            n.mtime = t;
         }
         if changes {
             n.ctime = t;
@@ -3029,7 +3035,9 @@ impl State {
             return;
         };
         let (r, mtime) = (n.r, due.mtime);
-        let delta = hash.is_some() && self.delta && up.link_rate() < DELTA_MAX_RATE;
+        let could = hash.is_some() && self.delta;
+        let delta = could && up.link_rate() < DELTA_MAX_RATE;
+        self.stats.delta_fast_link += (could && !delta) as u64;
         // An earlier content of the same file is replaced by this one.
         let before = self.uploads.len();
         self.uploads.retain(|u| u.object != due.ino);

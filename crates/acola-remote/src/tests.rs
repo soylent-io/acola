@@ -1419,6 +1419,42 @@ fn atime_is_kept() {
     assert_eq!(attr_of(&t, f).atime, 1_000_000_000_000_000_000);
 }
 
+/// A truncation changes the mtime even without a write, also of an empty file (`: > stamp`),
+/// and the client gets it.
+#[test]
+fn a_truncation_sets_the_mtime() {
+    let t = setup();
+    let entries = [(&b"s"[..], 40, Kind::File, 3), (b"o", 41, Kind::File, 0)];
+    listed(&t, &entries);
+    let s = ino(&t, ROOT, "s");
+    let set = SetAttrs {
+        size: Some(0),
+        ..SetAttrs::default()
+    };
+    let a = op(|d| t.fs.setattr(s, set, d)).unwrap();
+    assert!(a.mtime > 1_000);
+    let o = ino(&t, ROOT, "o");
+    let fh = op(|d| t.fs.open(o, true, true, false, d)).unwrap().fh;
+    t.fs.release(fh);
+    let b = attr_of(&t, o);
+    assert!(b.mtime > 1_000);
+    uploads(&t);
+    let sent: Vec<_> = (t.up.take().iter())
+        .filter_map(|(ty, b)| match RemoteMsg::decode(*ty, b).unwrap() {
+            RemoteMsg::SetAttr(m) => m.mtime,
+            _ => None,
+        })
+        .collect();
+    assert!(sent.contains(&a.mtime) && sent.contains(&b.mtime));
+    // A time given with the size is kept.
+    let set = SetAttrs {
+        size: Some(0),
+        mtime: Some(5),
+        ..SetAttrs::default()
+    };
+    assert_eq!(op(|d| t.fs.setattr(s, set, d)).unwrap().mtime, 5);
+}
+
 #[test]
 fn a_push_racing_a_getdir_completes_the_listing_once() {
     let t = setup();
@@ -2342,6 +2378,7 @@ fn no_delta_on_a_fast_link_or_without_the_feature() {
     *t.up.rate.lock().unwrap() = 1e9;
     let (cw, _) = delta_output(&t);
     assert_eq!(cw.delta, None);
+    assert_eq!(t.fs.stats().delta_fast_link, 1);
     let t = setup();
     t.fs.take_deltas(true);
     t.fs.take_deltas(false);

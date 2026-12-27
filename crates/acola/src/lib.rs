@@ -1049,11 +1049,12 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
         stat("errors")
     ));
     lines.push(format!(
-        "delta: {} files, {} literal bytes, {} bytes saved, {} refetched",
+        "delta: {} files, {} literal bytes, {} bytes saved, {} refetched, {} not tried on a fast link",
         stat("delta_files"),
         stat("delta_bytes"),
         stat("delta_saved"),
-        stat("delta_refetched")
+        stat("delta_refetched"),
+        stat("delta_fast_link")
     ));
     lines.extend(pull_line(&o.stats));
     lines.extend(overlay_line(&stat));
