@@ -53,17 +53,28 @@ impl Rolling {
 
     /// Moves a window of `len` bytes one byte on: `out` leaves, `inn` enters.
     fn roll(&mut self, out: u8, inn: u8, len: u32) {
-        let (out, inn) = (u32::from(out) + OFFSET, u32::from(inn) + OFFSET);
-        self.a = self.a.wrapping_sub(out).wrapping_add(inn);
-        self.b = self
-            .b
-            .wrapping_sub(len.wrapping_mul(out))
-            .wrapping_add(self.a);
+        let (out, inn) = (u32::from(out), u32::from(inn));
+        // OFFSET cancels here.
+        self.a = self.a.wrapping_add(inn.wrapping_sub(out));
+        let left = len.wrapping_mul(out + OFFSET);
+        self.b = self.b.wrapping_add(self.a.wrapping_sub(left));
     }
 
     fn sum(self) -> u32 {
         (self.a & 0xffff) | (self.b << 16)
     }
+}
+
+/// The second bit of a rolling sum in its word of an index's filter.
+fn second_bit(sum: u32) -> u64 {
+    1 << (sum.wrapping_mul(0x9e37_79b1) >> 26)
+}
+
+/// Out of line: inlined, it is computed for every window.
+#[cold]
+#[inline(never)]
+fn has_second_bit(word: u64, sum: u32) -> bool {
+    word & second_bit(sum) != 0
 }
 
 fn strong(w: &[u8]) -> [u8; 16] {
@@ -106,10 +117,11 @@ pub struct Index<'a> {
     size: u64,
     block: u32,
     sums: &'a [u8],
-    /// Full blocks in order of their rolling sums.
-    by_sum: Vec<u32>,
-    /// A bit per rolling sum hash, about 16 per block: most windows match none, and miss here.
-    bits: Vec<u64>,
+    /// The rolling sums of the full blocks with their indices, in order.
+    by_sum: Vec<(u32, u32)>,
+    /// The blocks' rolling sums, two bits of one word each ([`Index::bit`], [`second_bit`]):
+    /// most windows match no block and end here.
+    filter: Vec<u64>,
     mask: usize,
 }
 
@@ -124,27 +136,53 @@ impl<'a> Index<'a> {
         if n > MAX_BLOCKS || sums.len() as u64 != n * SUM_LEN as u64 {
             return None;
         }
-        let nbits = (n as usize * 16).next_power_of_two().max(64);
+        let words = (n as usize * 2).next_power_of_two();
         let mut ix = Index {
             size,
             block,
             sums,
-            by_sum: Vec::new(),
-            bits: vec![0; nbits / 64],
-            mask: nbits - 1,
+            by_sum: Vec::with_capacity(n as usize),
+            filter: vec![0; words],
+            mask: words * 64 - 1,
         };
-        let mut by_sum: Vec<u32> = (0..ix.full_blocks() as u32).collect();
-        by_sum.sort_by_key(|&i| ix.sum(i.into()));
-        for &i in &by_sum {
-            let k = ix.bit(ix.sum(i.into()));
-            ix.bits[k >> 6] |= 1 << (k & 63);
+        for i in 0..ix.full_blocks() {
+            let sum = ix.sum(i);
+            let k = ix.bit(sum);
+            ix.filter[k >> 6] |= 1 << (k & 63) | second_bit(sum);
+            ix.by_sum.push((sum, i as u32));
         }
-        ix.by_sum = by_sum;
+        ix.by_sum.sort_unstable();
         Some(ix)
     }
 
+    /// The first bit of a rolling sum in the filter.
     fn bit(&self, sum: u32) -> usize {
-        (sum ^ (sum >> 16)) as usize & self.mask
+        // Brings both halves of the sum into the low bits; cheaper than a multiplication.
+        (sum ^ (sum >> 11)) as usize & self.mask
+    }
+
+    /// False when no full block has this rolling sum.
+    fn may_have(&self, sum: u32) -> bool {
+        let k = self.bit(sum);
+        let w = self.filter[k >> 6];
+        w & 1 << (k & 63) != 0 && has_second_bit(w, sum)
+    }
+
+    /// Rolls `r` on until a block may match, at least once: bytes of `out` leave, those of
+    /// `inn` enter. Returns the bytes moved, all of them when no block may match.
+    #[inline(never)] // Inlined, its values do not fit in registers.
+    fn skip(&self, r: &mut Rolling, out: &[u8], inn: &[u8]) -> usize {
+        // A local copy stays in registers.
+        let (mut roll, mut n) = (*r, 0);
+        for (&o, &i) in out.iter().zip(inn) {
+            roll.roll(o, i, self.block);
+            n += 1;
+            if self.may_have(roll.sum()) {
+                break;
+            }
+        }
+        *r = roll;
+        n
     }
 
     fn full_blocks(&self) -> u64 {
@@ -163,13 +201,12 @@ impl<'a> Index<'a> {
 
     /// The full block whose content `w` is, preferring `next`.
     fn find(&self, w: &[u8], sum: u32, next: u64) -> Option<u64> {
-        let k = self.bit(sum);
-        if self.bits[k >> 6] & (1 << (k & 63)) == 0 {
+        if !self.may_have(sum) {
             return None;
         }
-        let from = self.by_sum.partition_point(|&i| self.sum(i.into()) < sum);
+        let from = self.by_sum.partition_point(|&(s, _)| s < sum);
         let same = &self.by_sum[from..];
-        let to = same.partition_point(|&i| self.sum(i.into()) == sum);
+        let to = same.partition_point(|&(s, _)| s == sum);
         if to == 0 {
             return None;
         }
@@ -178,7 +215,7 @@ impl<'a> Index<'a> {
         if next < self.full_blocks() && self.sum(next) == sum && hit(next) {
             return Some(next);
         }
-        same[..to].iter().map(|&i| u64::from(i)).find(|&i| hit(i))
+        same[..to].iter().map(|&(_, i)| i.into()).find(|&i| hit(i))
     }
 
     /// The short last block, if the file has one: its index and length.
@@ -205,15 +242,19 @@ struct Window<'f> {
 }
 
 impl Window<'_> {
+    /// Where the bytes read so far end.
+    fn end(&self) -> u64 {
+        self.start + self.buf.len() as u64
+    }
+
     /// Makes `[keep, end)` readable, dropping what is before `keep`.
     fn cover(&mut self, keep: u64, end: u64) -> io::Result<()> {
-        let have = self.start + self.buf.len() as u64;
-        if end <= have {
+        if end <= self.end() {
             return Ok(());
         }
         self.buf.drain(..(keep - self.start) as usize);
         self.start = keep;
-        let have = self.start + self.buf.len() as u64;
+        let have = self.end();
         let want = (end.max(have + READ as u64)).min(self.size);
         let old = self.buf.len();
         self.buf.resize(old + (want - have) as usize, 0);
@@ -277,9 +318,9 @@ pub fn scan(
                 lit = pos;
             }
             w.cover(lit, pos + bs + 1)?;
-            let (out, inn) = (w.at(pos, pos + 1)[0], w.at(pos + bs, pos + bs + 1)[0]);
-            roll.roll(out, inn, ix.block);
-            pos += 1;
+            let n = (w.end() - (pos + bs)).min(lit + LITERAL_MAX as u64 - pos);
+            let (out, inn) = (w.at(pos, pos + n), w.at(pos + bs, pos + bs + n));
+            pos += ix.skip(&mut roll, out, inn) as u64;
         }
     }
     w.cover(lit, size)?;
@@ -373,11 +414,15 @@ mod tests {
         f
     }
 
+    fn sums(old: &[u8], block: u32) -> Vec<u8> {
+        signature(&file(old), old.len() as u64, block, &|| false)
+            .unwrap()
+            .unwrap()
+    }
+
     /// The delta of `new` against `old`: the rebuilt content and its literal bytes.
     fn delta(old: &[u8], new: &[u8], block: u32) -> (Vec<u8>, usize) {
-        let sums = signature(&file(old), old.len() as u64, block, &|| false)
-            .unwrap()
-            .unwrap();
+        let sums = sums(old, block);
         let ix = Index::new(old.len() as u64, block, &sums).unwrap();
         let (mut out, mut lit) = (Vec::new(), 0);
         let done = scan(&ix, &file(new), new.len() as u64, &mut |p| {
@@ -514,9 +559,7 @@ mod tests {
         // Every block alike: a match prefers the block after the last one.
         let old = vec![7u8; 64 * 1000];
         let mut blocks = Vec::new();
-        let ix_sums = signature(&file(&old), old.len() as u64, 1000, &|| false)
-            .unwrap()
-            .unwrap();
+        let ix_sums = sums(&old, 1000);
         let ix = Index::new(old.len() as u64, 1000, &ix_sums).unwrap();
         scan(&ix, &file(&old), old.len() as u64, &mut |p| {
             if let Piece::Block(i) = p {
@@ -529,11 +572,55 @@ mod tests {
     }
 
     #[test]
+    fn finds_what_a_plain_search_finds() {
+        // Few byte values and short blocks: equal blocks and equal sums of unlike windows.
+        const B: usize = 8;
+        let few = |n, seed| -> Vec<u8> { bytes(n, seed).iter().map(|b| b & 1).collect() };
+        for seed in 0..20 {
+            let old = few(400, seed);
+            let mut new = few(3000, seed + 100);
+            new.extend_from_slice(&old[..200]);
+            new.extend_from_slice(&old[210..]);
+
+            // The index of each block found, and each literal byte.
+            let blocks = old.as_chunks::<B>().0;
+            let (mut want, mut pos, mut next) = (Vec::new(), 0, 0);
+            while pos + B <= new.len() {
+                let same = |b: &[u8; B]| b == &new[pos..pos + B];
+                let found = if blocks.get(next).is_some_and(same) {
+                    Some(next)
+                } else {
+                    blocks.iter().position(same)
+                };
+                if let Some(i) = found {
+                    want.push(Ok(i as u64));
+                    (pos, next) = (pos + B, i + 1);
+                } else {
+                    want.push(Err(new[pos]));
+                    pos += 1;
+                }
+            }
+            want.extend(new[pos..].iter().map(|&b| Err(b)));
+
+            let sums = sums(&old, B as u32);
+            let ix = Index::new(old.len() as u64, B as u32, &sums).unwrap();
+            let mut got = Vec::new();
+            scan(&ix, &file(&new), new.len() as u64, &mut |p| {
+                match p {
+                    Piece::Block(i) => got.push(Ok(i)),
+                    Piece::Literal(l) => got.extend(l.iter().map(|&b| Err(b))),
+                }
+                true
+            })
+            .unwrap();
+            assert_eq!(got, want, "seed {seed}");
+        }
+    }
+
+    #[test]
     fn a_stopped_scan_says_so() {
         let old = bytes(1 << 20, 1);
-        let sums = signature(&file(&old), old.len() as u64, 1024, &|| false)
-            .unwrap()
-            .unwrap();
+        let sums = sums(&old, 1024);
         let ix = Index::new(old.len() as u64, 1024, &sums).unwrap();
         let done = scan(&ix, &file(&old), old.len() as u64, &mut |_| false).unwrap();
         assert!(!done);
@@ -558,9 +645,7 @@ mod tests {
     fn short_files_and_reads() {
         // The new file is shorter than the size given: an error, not a panic.
         let old = bytes(10_000, 1);
-        let sums = signature(&file(&old), old.len() as u64, 1000, &|| false)
-            .unwrap()
-            .unwrap();
+        let sums = sums(&old, 1000);
         let ix = Index::new(old.len() as u64, 1000, &sums).unwrap();
         assert!(scan(&ix, &file(&old[..5000]), 10_000, &mut |_| true).is_err());
         assert!(signature(&file(&old[..5000]), 10_000, 1000, &|| false).is_err());
