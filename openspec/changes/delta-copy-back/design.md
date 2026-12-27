@@ -153,6 +153,20 @@ to 16 bytes), on 256 MiB of random data, one core:
   (about 6 MB/s) the scan of a 146 MB file takes at most 0.7 s of the 24 s its whole upload
   takes; on the LAN link (about 1 GB/s) whole files go.
 
+The shipped code (`acola_local::delta`, 26.12.7, release build, static on Linux), 2026-12-27, same
+data, block size 16 KiB, one thread, medians of 7 (Mac: 5, with other programs running):
+
+| Machine | BLAKE3 whole | Signature | Scan, no block matches | Scan, all match | One byte inserted |
+|---|---|---|---|---|---|
+| Many-core Linux build host (32 CPUs) | 3.5 GB/s | 1.4 GB/s | 45 MB/s | 1.28 GB/s | 1.28 GB/s |
+| The same, pinned to 2 CPUs (an approximation of a 2-CPU host) | 3.5 GB/s | 1.4 GB/s | 45 MB/s | 1.29 GB/s | 1.28 GB/s |
+| Older Intel Mac client | 1.8 GB/s | 1.2 GB/s | 34 MB/s | 1.08 GB/s | 1.03 GB/s |
+
+- `DELTA_MAX_RATE` = 100 MB/s does not fit the shipped scan: with no matching block it is about 10
+  times slower than the throwaway program's, and slower than the link from 45 MB/s up. Half of the
+  slowest worst case on a build host, the rule used above, would be about 22 MB/s. The threshold is
+  unchanged. On a 6 MB/s link the scan is still faster than the upload.
+
 ### Task 2.4: smoke suite (2026-12-25)
 
 From the older Intel Mac client to the development host over the WAN link: 0 failed, 0

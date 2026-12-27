@@ -392,4 +392,15 @@
     26.12.6 misses it in all.
   - Two bulk lanes were faster than one in 11 of 16 paired runs, 11–16% at the median: less than the
     spread between rounds, so not conclusive.
-  - Not done: 3 concurrent sessions and a slow path (this one carried 3–11 MB/s).
+  - 3 concurrent sessions on a slow path (0.5–5 MB/s), 2026-12-27, 26.12.7 (table in
+    `tests/bench/BENCHMARKS.md`). The bound is each round's idle wait (p50 of one session alone,
+    111–134 ms) + 100 ms at p95, and 1.5× of its serial wait.
+    - Three sessions of small reads (4 rounds) and a large read beside two (3 rounds): met in every
+      session, at most 171 ms beside the bulk.
+    - A 40 MB result beside two: missed in 3 of 4 rounds. The reads issued during the copy-back had
+      a p95 of 301–443 ms against 211–213 ms; the fourth round had 178 and 190 ms against 225 ms.
+      Over the whole session p95 was above the bound in 2 of 8 sessions (220 and 223 ms). Only 37 to
+      140 reads per session fell within the copy-back. 26.12.6 was not measured with this load.
+    - The serial wait was within the bound everywhere, at most 1.18×.
+    - 5 rounds were planned; the link was down for hours, and 4 of the 20 runs were given up after 5
+      attempts each. No run ended with "content never arrived".

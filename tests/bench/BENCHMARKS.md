@@ -317,6 +317,18 @@ a30542e's agent:
 | the same | p50 wait beside it | 311 ms | 128 ms | 128 ms |
 | the same | p95 wait beside it | 383 ms (279–542) | 135 ms (130–143) | 147 ms (134–268) |
 
+Three sessions at once, 26.12.7 (2 lanes), 2026-12-27: Mac on a slow wireless link → a general Linux
+build host through a port-forward, 115 ms round trip (134 ms in round 1); 600 small reads per session,
+40 MB of bulk. Rounds during which another build used the link were repeated. Waits are medians (range)
+over the sessions of small reads; the serial wait is against one session alone in the same round.
+
+| Load | Rounds | p95 wait, whole session | p95 wait beside the bulk | Serial wait / alone | Bulk rate |
+|---|---|---|---|---|---|
+| one session of small reads | 5 | 129 ms (121–194) | – | 1 | – |
+| three sessions of small reads | 4 | 127 ms (120–137) | – | 0.98 (0.88–0.99) | – |
+| a large read, two sessions of small reads | 3 | 130 ms (123–154) | 158 ms (125–171) | 1.00 (0.88–1.09) | 1.9 MB/s (0.5–2.9) |
+| a 40 MB result, two sessions of small reads | 4 | 200 ms (157–223) | 366 ms (178–443) | 1.06 (0.90–1.18) | 3.3 MB/s (2.2–5.1) |
+
 ## Delta copy-back
 
 Results that replace a file the client has come back as deltas (change delta-copy-back), against
