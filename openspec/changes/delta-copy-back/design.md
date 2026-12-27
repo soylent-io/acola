@@ -181,4 +181,4 @@ The corpus's Rust workspace after a one-line change, client VM to builder VM ove
 638.9 instead of 650.4 s. 22 and 18 files came as deltas, none was fetched again, and every output
 matched the host's hash. The client sent 3.35 MB and 1.24 MB of signatures and other pushed data.
 The builds themselves take 631–642 s on both, most of it serial waits for file data. The table is
-in `tests/bench/BENCHMARKS.md`.
+in `tests/bench/BENCHMARKS-32cpu.md`.

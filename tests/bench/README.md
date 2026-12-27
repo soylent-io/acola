@@ -1,7 +1,8 @@
 # Benchmark corpus: rules
 
 How the corpus in [corpus.toml](corpus.toml) is built, queued, re-run and recorded in
-[BENCHMARKS.md](BENCHMARKS.md). The design is
+[BENCHMARKS.md](BENCHMARKS.md); results up to 2026-12-25 on a 32-CPU builder are in
+[BENCHMARKS-32cpu.md](BENCHMARKS-32cpu.md). The design is
 [native-protocol design.md D27](../../openspec/changes/native-protocol/design.md#d27-benchmark-corpus-and-smoke-suite);
 [baseline.sh](baseline.sh) runs the rows.
 

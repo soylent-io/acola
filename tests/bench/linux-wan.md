@@ -1,6 +1,6 @@
 # Linux over the WAN: where the time goes
 
-The Linux rows of [BENCHMARKS.md](BENCHMARKS.md) over the WAN (the Mac to the builder, 113 ms
+The Linux rows of [BENCHMARKS-32cpu.md](BENCHMARKS-32cpu.md) over the WAN (the Mac to the builder, 113 ms
 round trip), split into the config step and `make` (seconds):
 
 | `allmodconfig` | config | make | total |
@@ -143,7 +143,7 @@ All rows again at de51453, cold after `acola --forget` (buildkernel reuses kerne
 tree), with `push_files` presets: `**/Kconfig*` for Linux. For FreeBSD the presets are the
 patterns the hints above named: `contrib/bmake/**`, `contrib/llvm-project/llvm/include/**`,
 `…/llvm/lib/Transforms/**`, `…/llvm/lib/CodeGen/**`, `**/X86*`, `**/module*`, `sys/sys/**`,
-`**/net*` and `**/*.mk`. BENCHMARKS.md's WAN acola push-uncapped column takes the rows without
+`**/net*` and `**/*.mk`. BENCHMARKS-32cpu.md's WAN acola push-uncapped column takes the rows without
 `push_files` from this run. Serial wait and hints in seconds:
 
 | Row | total | serial wait | chained data waits | top hints (s saved, MB pushed) |
@@ -293,7 +293,7 @@ The rest of these presets' rows over the WAN, at 3f2e4cc and cold, on 2026-12-10
 ### Over the LAN
 
 Every row from the client VM at 3f2e4cc with the corpus's presets (Linux and FreeBSD only),
-cold after `--forget`, on 2026-12-10; totals are in BENCHMARKS.md's LAN acola push-uncapped
+cold after `--forget`, on 2026-12-10; totals are in BENCHMARKS-32cpu.md's LAN acola push-uncapped
 column. The rows without `push_files` pushed listings only.
 
 | Row | total | pushed | dropped | read | never read | serial wait |
@@ -315,7 +315,7 @@ Every corpus row over the WAN with `push_files = "**/*"`, client and agent relea
 may fill the whole store, and a full store evicts unread pushed files first; the store was the
 default 4 GiB. Each row ran next to the same row with 3f2e4cc, whose pushes take at most half
 the store, the order alternating from row to row (buildkernel stays with its kernel-toolchain).
-Totals are each session's wall from `--stats`, rounded, and are in BENCHMARKS.md's WAN acola
+Totals are each session's wall from `--stats`, rounded, and are in BENCHMARKS-32cpu.md's WAN acola
 push-all column; the 3f2e4cc column is the pair. Pushed is what the client sent; read is how
 many pushed files the build read, and reads on demand are what it still asked for over the link:
 
@@ -342,9 +342,9 @@ many pushed files the build read, and reads on demand are what it still asked fo
 
 - Three 3f2e4cc runs failed. git (Meson) lost its connection ("Broken pipe", at a round trip
   of 18 s). Apache Maven's apache-rat counted 4 unapproved files in a module's `target/`, as in
-  BENCHMARKS.md's footnote 1. Linux `defconfig` stopped in make when the client's disk filled
+  BENCHMARKS-32cpu.md's footnote 1. Linux `defconfig` stopped in make when the client's disk filled
   ("No space left on device" writing the build's output). These pairs run again once the link is
-  back to that day's rate; until then BENCHMARKS.md shows "…" for them.
+  back to that day's rate; until then BENCHMARKS-32cpu.md shows "…" for them.
 - 3f2e4cc's buildkernel ran at a measured link rate of 231 kB/s, against 1.8 MB/s for
   v26.12.1's.
 - Each session's agent starts with an empty store, so a store fills only within one run.

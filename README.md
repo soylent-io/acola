@@ -139,8 +139,8 @@ now. More in [git-source](openspec/changes/git-source/proposal.md).
   fsstress and a write-back scenario through native acola, with the issues found ranked by their
   effect on builds: two open (no fallocate, no FIFOs or sockets in the tree) and those fixed
   since.
-- **Benchmarks** ([tests/bench/BENCHMARKS.md](tests/bench/BENCHMARKS.md)): clean builds of a corpus of projects on the
-  builder, locally, through the prototype and through native acola, from a LAN and a WAN client.
+- **Benchmarks** ([tests/bench/BENCHMARKS.md](tests/bench/BENCHMARKS.md); these figures are from the
+  [32-CPU builder](tests/bench/BENCHMARKS-32cpu.md)): clean builds of a corpus of projects on the builder, locally, through the prototype and through native acola, from a LAN and a WAN client.
   Over the LAN, builds that keep their outputs on the host take 0–12% longer than local and are
   faster than the prototype on every row; over the WAN, native acola is 1.4 to 14.5 times faster
   than the prototype on the 8 rows run through both.
