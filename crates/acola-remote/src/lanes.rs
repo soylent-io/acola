@@ -259,13 +259,37 @@ mod tests {
         assert!(s.path.starts_with(tmp.path()) && s.path.as_os_str().len() <= SOCKET_PATH_MAX);
     }
 
+    /// Leaves a socket at `path` that refuses connections, as a gone session's does. It never
+    /// listens: a dropped listener still accepts while a child another test forks holds a copy
+    /// of its descriptor.
+    fn leave_stale(path: &Path) {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: all zeroes is a valid sockaddr_un.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = path.as_os_str().as_encoded_bytes();
+        assert!(bytes.len() < addr.sun_path.len());
+        for (to, from) in addr.sun_path.iter_mut().zip(bytes) {
+            *to = *from as libc::c_char;
+        }
+        // SAFETY: a new descriptor nothing else owns, bound to an address of the size given.
+        unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0, "{}", io::Error::last_os_error());
+            let fd = OwnedFd::from_raw_fd(fd);
+            let len = size_of_val(&addr) as libc::socklen_t;
+            let r = libc::bind(fd.as_raw_fd(), (&raw const addr).cast(), len);
+            assert_eq!(r, 0, "{}", io::Error::last_os_error());
+        }
+    }
+
     #[test]
     fn stale_sockets_go_and_live_ones_stay() {
         let home = tempfile::tempdir().unwrap();
         let live = LaneSocket::bind(home.path()).unwrap();
         let dir = live.path.parent().unwrap().to_path_buf();
         let stale = dir.join("feedfeedfeedfeed.sock");
-        drop(UnixListener::bind(&stale).unwrap());
+        leave_stale(&stale);
         assert!(stale.exists());
         let other = LaneSocket::bind(home.path()).unwrap();
         assert!(!stale.exists() && live.path.exists() && other.path.exists());

@@ -2,9 +2,12 @@
 //! socket, `ControlPersist=10m`, `Compression=no`, no tty and D20's cipher order, or through a
 //! connect command.
 
+use std::fs::File;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::cipher;
 use crate::settings::{self, Via};
@@ -63,7 +66,8 @@ impl Control {
 /// client that broke off a few (`PerSourcePenalties`).
 pub enum Warming {
     Waiting(Box<Launcher>),
-    Login(Child),
+    /// The ssh, and the slot lent to it.
+    Login(Child, Option<Arc<Slot>>),
     Ended,
 }
 
@@ -77,13 +81,17 @@ impl Warming {
         if let Warming::Waiting(l) = self {
             match l.login() {
                 Ok(None) => return false,
-                Ok(Some(child)) => *self = Warming::Login(child),
+                Ok(Some(child)) => *self = Warming::Login(child, l.slot.clone()),
                 Err(_) => *self = Warming::Ended,
             }
         }
-        if let Warming::Login(child) = self {
-            if matches!(child.try_wait(), Ok(None)) {
+        if let Warming::Login(child, slot) = self {
+            let status = child.try_wait();
+            if matches!(status, Ok(None)) {
                 return false;
+            }
+            if let (Ok(Some(_)), Some(s)) = (status, slot) {
+                s.lock.returned();
             }
             *self = Warming::Ended;
         }
@@ -103,20 +111,66 @@ const SLOTS: u32 = 64;
 pub struct Slot {
     pub control: Control,
     pub number: u32,
-    lock: std::fs::File,
+    lock: Lock,
 }
 
-/// Locks `path` without waiting; `None` when another process holds it. The descriptor is
-/// close-on-exec, so a master ssh starts does not inherit the lock.
-fn try_lock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
-    let f = std::fs::File::options()
+/// A held `flock`, unlocked when dropped: closing alone leaves it to a child between fork and
+/// exec, which holds a copy of the descriptor. One lent to a child is only closed, so the child
+/// keeps it; also when nobody waited for the child's end (a login over its time limit).
+#[derive(Debug)]
+struct Lock {
+    file: File,
+    lent: AtomicBool,
+}
+
+impl Lock {
+    fn new(file: File) -> Lock {
+        Lock {
+            file,
+            lent: AtomicBool::new(false),
+        }
+    }
+
+    /// A copy of the descriptor for a child; [`Lock::lent`] once it has started.
+    fn copy(&self) -> std::io::Result<Stdio> {
+        Ok(self.file.try_clone()?.into())
+    }
+
+    /// A child has a copy and holds the lock until it ends.
+    fn lent(&self) {
+        self.lent.store(true, Ordering::SeqCst);
+    }
+
+    /// The child is gone.
+    fn returned(&self) {
+        self.lent.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if !*self.lent.get_mut() {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
+/// Opens the lock file `path`, made if missing. The descriptor is close-on-exec, so a master ssh
+/// starts does not inherit the lock.
+fn lock_file(path: &Path) -> std::io::Result<File> {
+    File::options()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path)?;
+        .open(path)
+}
+
+/// Locks `path` without waiting; `None` when another process holds it.
+fn try_lock(path: &Path) -> std::io::Result<Option<Lock>> {
+    let f = lock_file(path)?;
     match f.try_lock() {
-        Ok(()) => Ok(Some(f)),
+        Ok(()) => Ok(Some(Lock::new(f))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
@@ -407,7 +461,7 @@ pub struct Launcher {
     /// The connection slot whose master it uses, held while any clone lives (separate-flows F1);
     /// none: slot 0's master, shared, as a command other than a build uses it. And slot 0,
     /// which other slots are named after.
-    slot: Option<std::sync::Arc<Slot>>,
+    slot: Option<Arc<Slot>>,
     base: Option<Control>,
     pub host: String,
     /// The variables RUN carries: ssh's `SendEnv` patterns, or LANG and LC_* for a connect
@@ -464,7 +518,7 @@ impl Launcher {
                 return Ok(None);
             };
             *control = held.control.clone();
-            l.slot = Some(std::sync::Arc::new(held));
+            l.slot = Some(Arc::new(held));
         }
         Ok(Some(l))
     }
@@ -491,7 +545,7 @@ impl Launcher {
     }
 
     /// A free turn of [`LOGINS`], held through its lock file; `None` when all are taken.
-    fn turn(&self) -> Result<Option<std::fs::File>> {
+    fn turn(&self) -> Result<Option<Lock>> {
         let Some(base) = &self.base else {
             return Err(Error::Launch("a connect command has no ssh master".into()));
         };
@@ -508,25 +562,29 @@ impl Launcher {
     /// ends (ssh closes any other descriptor; the master it leaves has /dev/null), and a Ctrl-C
     /// does not reach it.
     fn login(&self) -> Result<Option<Child>> {
-        use std::os::unix::process::CommandExt;
         let Some(turn) = self.turn()? else {
             return Ok(None);
         };
         if let Route::Ssh { control, .. } = &self.route {
             prepare(control, self.master_pid().is_some())?;
         }
-        let slot = match &self.slot {
-            Some(s) => Stdio::from(s.lock.try_clone()?),
+        let slot = self.slot.as_ref().map(|s| &s.lock);
+        let stdin = match slot {
+            Some(l) => l.copy()?,
             None => Stdio::null(),
         };
         let argv = plan(&self.route, &self.host, "true");
         let child = command(&argv)
-            .stdin(slot)
-            .stdout(turn)
+            .stdin(stdin)
+            .stdout(turn.copy()?)
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
             .map_err(launch_error(&argv))?;
+        turn.lent();
+        if let Some(l) = slot {
+            l.lent();
+        }
         Ok(Some(child))
     }
 
@@ -601,17 +659,10 @@ fn alive(pid: u32) -> bool {
 /// Rewrites the forwards file with `f`, locked against other sessions of the master.
 fn update_forwards(control: &Control, f: impl FnOnce(&str) -> String) -> std::io::Result<()> {
     use std::io::{Read, Seek, Write};
-    use std::os::fd::AsRawFd;
-    let mut file = std::fs::File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(forwards_path(control))?;
-    // SAFETY: flock on an open descriptor; the lock goes with the file's close.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    let file = lock_file(&forwards_path(control))?;
+    file.lock()?;
+    let lock = Lock::new(file);
+    let mut file = &lock.file;
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     let new = f(&text);
@@ -816,7 +867,7 @@ impl crate::lanes::Dial for LaneDial {
     fn refusal(&mut self) -> Option<String> {
         use std::io::{Read, Seek};
         let (_, control) = self.ssh()?;
-        let mut f = std::fs::File::open(&control.log).ok()?;
+        let mut f = File::open(&control.log).ok()?;
         f.seek(std::io::SeekFrom::Start(self.log_from)).ok()?;
         let mut log = Vec::new();
         f.read_to_end(&mut log).ok()?;
@@ -840,6 +891,63 @@ mod tests {
 
     fn words(s: &[&str]) -> Vec<String> {
         s.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Waits for a lock that goes when its last descriptor closes: a child another test forks may
+    /// hold a copy for a moment.
+    fn wait_until(mut done: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A dropped lock is free although a child between fork and exec has a copy of its
+    /// descriptor; one lent to a child stays with it.
+    #[test]
+    fn a_lock_goes_when_dropped_unless_lent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let take = || try_lock(&path).unwrap();
+        let lock = take().unwrap();
+        let _copy = lock.file.try_clone().unwrap();
+        drop(lock);
+        let lock = take().expect("free once dropped");
+        let child = lock.copy().unwrap();
+        lock.lent();
+        drop(lock);
+        assert!(take().is_none(), "the child's");
+        drop(child);
+        wait_until(|| take().is_some());
+        let lock = take().unwrap();
+        let _copy = lock.copy().unwrap();
+        lock.lent();
+        lock.returned();
+        drop(lock);
+        assert!(take().is_some(), "free once the child is gone");
+    }
+
+    /// Once its login has ended, a slot is free as soon as it is dropped; so it is when
+    /// the ssh did not start.
+    #[test]
+    fn a_login_that_ended_gives_the_slot_back() {
+        let home = tempfile::tempdir().unwrap();
+        let via = Via::Ssh(words(&["sh", "-c", "echo ciphers aes128-ctr", "ssh"]));
+        let shared = Launcher::new(via, "h", home.path(), false).unwrap();
+        for starts in [true, false] {
+            let mut a = shared.another().unwrap().unwrap();
+            let slot = a.slot.clone().unwrap();
+            if let (false, Route::Ssh { words, .. }) = (starts, &mut a.route) {
+                *words = vec!["/nonexistent".into()];
+            }
+            let mut w = a.warm();
+            wait_until(|| w.ended());
+            let lock = slot.control.lock_path();
+            let _copy = slot.lock.file.try_clone().unwrap();
+            drop((w, a, slot));
+            assert!(try_lock(&lock).unwrap().is_some(), "started: {starts}");
+        }
     }
 
     #[test]
@@ -983,12 +1091,8 @@ mod tests {
         assert!(!w.ended());
         assert!(matches!(w, Warming::Waiting(_)));
         held.pop();
-        let start = std::time::Instant::now();
-        while !w.ended() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(10));
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(a.turn().unwrap().is_some());
+        wait_until(|| w.ended());
+        wait_until(|| a.turn().unwrap().is_some());
     }
 
     /// separate-flows 2.5: a login goes on without its session, and keeps its slot and turn.
@@ -1011,13 +1115,9 @@ mod tests {
         assert!(try_lock(&lock).unwrap().is_none(), "slot {number} is free");
         let turns = || (0..LOGINS).map_while(|_| shared.turn().unwrap());
         assert_eq!(turns().collect::<Vec<_>>().len(), LOGINS as usize - 1);
-        let start = std::time::Instant::now();
-        while try_lock(&lock).unwrap().is_none() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(10));
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_until(|| try_lock(&lock).unwrap().is_some());
         assert!(done.exists());
-        assert_eq!(turns().collect::<Vec<_>>().len(), LOGINS as usize);
+        wait_until(|| turns().collect::<Vec<_>>().len() == LOGINS as usize);
     }
 
     /// separate-flows 2.3: a warm-up that takes too long is not waited for, one that ends is.
@@ -1030,7 +1130,7 @@ mod tests {
         let l = Launcher::new(via, "h", home.path(), false).unwrap();
         let dial = |cmd: &str, arg: &str, limit| {
             let child = Command::new(cmd).arg(arg).spawn().unwrap();
-            let w = Warming::Login(child);
+            let w = Warming::Login(child, None);
             LaneDial::new(l.clone(), "a", "/s").warming(w, Instant::now() + limit)
         };
         let wait = |mut d: LaneDial| {
