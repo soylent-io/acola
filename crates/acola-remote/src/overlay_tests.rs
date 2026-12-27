@@ -1641,7 +1641,6 @@ fn the_kept_check_keeps_output_parents_and_glob_directories() {
 /// conversion would let the waiter in.
 #[test]
 fn the_lock_stays_exclusive_while_a_session_in_the_mode_waits() {
-    let _g = crate::platform::spawn_guard();
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths {
         work: dir.path().to_path_buf(),
@@ -1649,6 +1648,8 @@ fn the_lock_stays_exclusive_while_a_session_in_the_mode_waits() {
     let (f, _) = lock_tree(&paths, false, || {}).unwrap();
     let turn = crate::workdir::open_lock_at(&paths.turn()).unwrap();
     turn.lock().unwrap();
+    // As a child between fork and exec holds it.
+    let _copy = turn.try_clone().unwrap();
     share_tree(&paths, &f).unwrap();
     let probe = crate::workdir::open_lock(&paths.state()).unwrap();
     assert!(probe.try_lock_shared().is_err(), "still exclusive");

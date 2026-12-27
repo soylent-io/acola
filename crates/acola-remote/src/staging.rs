@@ -10,6 +10,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::workdir::Lock;
+
 /// Staged files kept open at once (default).
 pub const OPEN_CAP: usize = 256;
 
@@ -17,7 +19,7 @@ pub const OPEN_CAP: usize = 256;
 pub struct Staging {
     dir: PathBuf,
     /// Holds the lock for the session's life.
-    _lock: File,
+    _lock: Lock,
     cap: usize,
     open: Mutex<Open>,
 }
@@ -49,7 +51,7 @@ impl Staging {
             let mut r = [0u8; 8];
             random(&mut r);
             let lock = root.join(format!("{}.lock", acola_proto::hex(&r)));
-            let file = match open(&lock, true) {
+            let file = match open_lock(&lock, true) {
                 Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -179,7 +181,9 @@ fn remove_stale(root: &Path) {
         let path = e.path();
         if path.extension().is_some_and(|x| x == "lock") {
             // Held until the files are gone.
-            let Ok(f) = open(&path, false) else { continue };
+            let Ok(f) = open_lock(&path, false) else {
+                continue;
+            };
             if f.try_lock().is_ok() {
                 let _ = fs::remove_dir_all(path.with_extension(""));
                 let _ = fs::remove_file(&path);
@@ -198,9 +202,14 @@ pub fn in_use(tree_dir: &Path) -> bool {
     entries.flatten().any(|e| {
         let path = e.path();
         path.extension().is_some_and(|x| x == "lock")
-            && open(&path, false)
+            && open_lock(&path, false)
                 .is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))
     })
+}
+
+/// A session's lock file, as [`open`] opens it.
+fn open_lock(path: &Path, new: bool) -> io::Result<Lock> {
+    open(path, new).map(Lock)
 }
 
 /// A staged or lock file, read-write, owner-only; never through a symlink.

@@ -10,7 +10,7 @@ pub mod test_server;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 use cred::{Askpass, Credential};
 
 use crate::lanes::private_dir;
+use crate::workdir::Lock;
 
 /// Caches and refs unused this long go (G3).
 pub const MAX_AGE: Duration = crate::workdir::MAX_AGE;
@@ -314,9 +315,9 @@ fn no_access(server: &str, rejected: bool) -> String {
     )
 }
 
-/// The exclusive lock at `path`, held while the file is; none when `wait` is false and another
+/// The exclusive lock at `path`, held until dropped; none when `wait` is false and another
 /// holds it.
-fn lock(path: &Path, wait: bool) -> io::Result<Option<File>> {
+fn lock(path: &Path, wait: bool) -> io::Result<Option<Lock>> {
     let f = crate::workdir::open_lock_at(path)?;
     if wait {
         f.lock()?;

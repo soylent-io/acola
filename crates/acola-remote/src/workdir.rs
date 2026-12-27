@@ -28,9 +28,27 @@ const LOCK: &str = "lock";
 /// Times [`open_tree`] makes the tree again after removals that came between.
 const ATTEMPTS: usize = 10;
 
+/// An open lock file, unlocked when dropped. Closing alone is not enough: a child between fork
+/// and exec holds a copy of the descriptor, and `flock` keeps the lock until the last copy goes.
+pub struct Lock(pub(crate) File);
+
+impl std::ops::Deref for Lock {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// A session's hold on its tree: the tree is not removed while it is kept.
 pub struct TreeLock {
-    _file: File,
+    _file: Lock,
 }
 
 /// `~/.acola/work`.
@@ -96,12 +114,12 @@ enum Step {
 }
 
 /// `<dir>/lock`, made if missing, never through a symlink.
-pub(crate) fn open_lock(dir: &Path) -> io::Result<File> {
+pub(crate) fn open_lock(dir: &Path) -> io::Result<Lock> {
     open_lock_at(&dir.join(LOCK))
 }
 
 /// Opens the lock file `path`, made if missing.
-pub(crate) fn open_lock_at(path: &Path) -> io::Result<File> {
+pub(crate) fn open_lock_at(path: &Path) -> io::Result<Lock> {
     fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -110,6 +128,7 @@ pub(crate) fn open_lock_at(path: &Path) -> io::Result<File> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
+        .map(Lock)
 }
 
 /// `path` names `file` now; false if it names nothing.
@@ -245,14 +264,17 @@ fn remove_below(dir: &Path, dev: u64, keep: Option<&Path>) -> io::Result<bool> {
 mod tests {
     use super::*;
 
-    /// Waits up to 10 s until no lock of the tree `dir` is held: a child another test forks
-    /// holds a copy of a dropped lock's descriptor until its exec.
-    fn free(dir: &Path) {
-        let end = std::time::Instant::now() + Duration::from_secs(10);
-        while open_lock(dir).unwrap().try_lock().is_err() || staging::in_use(dir) {
-            assert!(std::time::Instant::now() < end, "the tree stays locked");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+    #[test]
+    fn a_dropped_lock_is_free_while_a_child_holds_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = open_lock(dir.path()).unwrap();
+        lock.lock().unwrap();
+        // As a child between fork and exec holds it.
+        let _copy = lock.try_clone().unwrap();
+        let other = open_lock(dir.path()).unwrap();
+        assert!(other.try_lock().is_err());
+        drop(lock);
+        other.try_lock().unwrap();
     }
 
     #[test]
@@ -278,7 +300,6 @@ mod tests {
 
         let now = SystemTime::now();
         age(&old_dir, now);
-        free(&old_dir);
         assert_eq!(expire(&root, now, MAX_AGE).unwrap(), ["01".repeat(16)]);
         assert!(!old_dir.exists() && new_dir.exists() && root.join("not-a-tree").exists());
         // A symlink inside is removed, not followed.
@@ -292,7 +313,6 @@ mod tests {
                 .is_empty()
         );
 
-        free(&new_dir);
         assert!(forget(&root, &new).unwrap());
         assert!(!forget(&root, &new).unwrap());
         assert!(!new_dir.exists());
@@ -323,7 +343,6 @@ mod tests {
         assert!(e.to_string().contains("in use by a session"), "{e}");
         assert!(dir.join("staging/s1").exists());
         drop(lock);
-        free(&dir);
         assert_eq!(expire(&root, now, MAX_AGE).unwrap(), ["03".repeat(16)]);
         assert!(!dir.exists());
     }
@@ -345,7 +364,6 @@ mod tests {
         );
         assert!(staging.dir().exists());
         drop(staging);
-        free(&dir);
         assert!(forget(&root, &id).unwrap());
     }
 

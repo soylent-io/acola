@@ -1824,7 +1824,7 @@ pub fn lock_tree(
     paths: &Paths,
     overlay: bool,
     waiting: impl FnOnce(),
-) -> io::Result<(std::fs::File, bool)> {
+) -> io::Result<(crate::workdir::Lock, bool)> {
     use std::fs::{File, TryLockError};
     let got = |r: Result<(), TryLockError>| match r {
         Ok(()) => Ok(true),

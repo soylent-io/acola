@@ -369,8 +369,8 @@ pub fn free_space(dir: &Path) -> u64 {
     statvfs(dir).map_or(0, |st| st.bavail * st.frsize)
 }
 
-/// Held by tests that start processes and by tests of `flock`: a child between fork and exec
-/// holds every descriptor of the test process, and with it the locks of other tests.
+/// Held by tests that start processes: macOS cannot make a pipe close-on-exec at once, so a child
+/// another test starts meanwhile could keep its write end open.
 #[cfg(test)]
 pub(crate) fn spawn_guard() -> std::sync::MutexGuard<'static, ()> {
     static SPAWNS: std::sync::Mutex<()> = std::sync::Mutex::new(());
