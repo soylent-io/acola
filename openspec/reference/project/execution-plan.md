@@ -84,6 +84,7 @@ specs are read, not documents. So the order lives here, in `openspec/reference/`
 | S23 | Delta copy-back: large outputs that replace a client file come back as an rsync delta | delta-copy-back 1.1–4.1 | S6 | the smoke suite with a delta check (2.4) | 3.1 (copy-back over a WAN link) | the decision after 1.1's measurement whether groups 2 and 3 are built |
 | S24 | Separate flows: connections of each session's own, control apart from bulk data, large reads as bulk and paced | separate-flows 1.1–4.1 | S3; 2.3 also ssh-lanes | the smoke suite (2.4) | 3.1 (3 concurrent sessions and a large read over a WAN link) | — |
 | S25 | Git source: a repository's commit built without a local clone, private repositories included | git-source 1.1–4.2 | S6 | the smoke suite with a public commit (2.9) | 3.1 (against a local clone over a WAN link) | — |
+| S26 | Git index: git in a build finds unchanged files unchanged without reading them | git-index 1.1–4.2 | S5 | the smoke suite with a `git status` check (4.1) | 4.2 (no-op builds over a WAN link) | the decision after 1.1's prototype if it misses its target |
 | X | Checks across modes, and the README | project-requirements 1.1–2.1 | at the gates below | below | 1.4 (older profile) | — |
 
 Critical path: S1 → S2 → S3 → S5 → S6 → S7 → S13 → S14 → S15. S4 runs beside S3.
@@ -111,6 +112,7 @@ a task here starts when its environment exists, which the user provides.
 
 | Environment | Tasks |
 |---|---|
+| Any Mac client | git-index 5.1 |
 | Apple Silicon Mac, modern Intel machine | native-protocol 11.1, 11.2; persistent-mode 6.1; tool-integration 5.2, 5.3 |
 | FreeBSD and macOS build hosts | native-protocol 11.3 (FreeBSD: change freebsd-host, S19; macOS: change macos-host, S20); freebsd-host 4.1, 4.2; macos-host 4.1–4.3; persistent-mode 6.2; server-mode 6.1, 6.2; tool-integration 5.1; build-environments 5.2 |
 | Linux arm64 client and build host | native-protocol 11.4; tool-integration 5.3; build-environments 5.1 |

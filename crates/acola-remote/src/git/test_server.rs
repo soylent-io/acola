@@ -31,7 +31,7 @@ pub struct Server {
 }
 
 /// Whether `tool` runs.
-fn has(tool: &str, arg: &str) -> bool {
+pub fn has(tool: &str, arg: &str) -> bool {
     Command::new(tool)
         .arg(arg)
         .stdout(Stdio::null())

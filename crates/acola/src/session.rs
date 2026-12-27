@@ -75,6 +75,8 @@ pub struct Params {
     pub store_size: Option<u64>,
     /// Readers of `/dev/fuse`, from the host's `fuse_queues` setting; none: the agent's default.
     pub fuse_queues: Option<u32>,
+    /// `git_index` in `.acola` (change git-index GI6).
+    pub git_index: Option<bool>,
     /// Bulk lanes beside lane 0, at least 1, when there is a `dial` (D4, separate-flows F2).
     pub lanes: u32,
     /// The client's path for the build (change same-path); none: the host path.
@@ -843,6 +845,7 @@ fn run_with(
             env,
             umask: Some(p.umask),
             log_waits: p.log_waits.then_some(true),
+            git_index: p.git_index,
             same_path: p.same_path.as_ref().map(|s| s.as_os_str().as_bytes()),
             same_path_explicit: p.same_path_explicit.then_some(true),
             host_overlay: p.host_overlay.then_some(true),
@@ -1641,6 +1644,7 @@ mod tests {
             pull_files: Vec::new(),
             store_size: None,
             fuse_queues: None,
+            git_index: None,
             lanes: 1,
             same_path: None,
             same_path_explicit: false,
@@ -1738,6 +1742,7 @@ mod tests {
                 log_waits: true,
                 store_size: Some(1 << 30),
                 fuse_queues: Some(0),
+                git_index: Some(false),
                 same_path: Some("/Users/u/proj".into()),
                 same_path_explicit: true,
                 host_overlay: true,
@@ -1768,8 +1773,18 @@ mod tests {
             (sub, &b"make"[..], &b"LANG"[..], Some(0o027), Some(true))
         );
         assert_eq!(
-            (r.same_path, r.same_path_explicit, r.host_overlay),
-            (Some(&b"/Users/u/proj"[..]), Some(true), Some(true))
+            (
+                r.same_path,
+                r.same_path_explicit,
+                r.host_overlay,
+                r.git_index
+            ),
+            (
+                Some(&b"/Users/u/proj"[..]),
+                Some(true),
+                Some(true),
+                Some(false)
+            )
         );
         assert_eq!((r.overlay, r.overlay_explicit), (Some(true), Some(true)));
 

@@ -20,6 +20,7 @@ use acola_proto::{
     NewSymlink, NodeRef, Read, RemoteMsg, Remove, Rename, SetAttr,
 };
 
+use crate::git_index::{Index, Shown};
 use crate::staging::{Blob, Staging};
 use crate::store::{CHUNK, Refused, Store};
 
@@ -43,8 +44,18 @@ pub const HASH_MIN: u64 = acola_local::delta::MIN;
 pub const DELTA_MAX_RATE: f64 = 185e6;
 /// The sequential readahead window grows up to this many chunks (D1).
 const MAX_WINDOW: u64 = 32;
+/// A git index up to this size is matched with the mount (change git-index).
+const INDEX_MAX: u64 = 64 << 20;
 /// Waits logged for push hints at most (push-hints H1); later ones are only counted.
 pub const WAIT_LOG_MAX: usize = 262_144;
+
+/// A path's directory, empty at the top, and its name.
+fn split_path(path: &[u8]) -> (&[u8], &[u8]) {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(i) => (&path[..i], &path[i + 1..]),
+        None => (b"", path),
+    }
+}
 
 /// ENAMETOOLONG for a name longer than [`NAME_MAX`]: the client could not make it.
 fn check_name(name: &[u8]) -> Result<(), Errno> {
@@ -172,6 +183,12 @@ pub struct Counters {
     pub delta_refetched: u64,
     /// Files sent whole because the link is too fast for deltas.
     pub delta_fast_link: u64,
+    /// Entries of git indexes matched with the mount, and those left as they were; indexes
+    /// served as they are, for a form the agent does not know or for their size.
+    pub git_index_matched: u64,
+    pub git_index_left: u64,
+    pub git_index_unknown: u64,
+    pub git_index_large: u64,
     pub errors: u64,
 }
 
@@ -248,6 +265,10 @@ impl Counters {
             ("delta_saved", self.delta_saved),
             ("delta_refetched", self.delta_refetched),
             ("delta_fast_link", self.delta_fast_link),
+            ("git_index_matched", self.git_index_matched),
+            ("git_index_left", self.git_index_left),
+            ("git_index_unknown", self.git_index_unknown),
+            ("git_index_large", self.git_index_large),
             ("errors", self.errors),
         ];
         list.extend(Dropped::ALL.map(|d| (d.name(), self.dropped(d))));
@@ -362,6 +383,8 @@ struct Node {
     /// The kernel may hold pages of the client's content.
     served: bool,
     torn: Option<Torn>,
+    /// Set once the build reads it as a git index.
+    index: Option<Box<GitIndex>>,
 }
 
 /// A file edited on the client in a way its readers cannot see: they may have taken the old size
@@ -392,10 +415,11 @@ impl Node {
         self.first.map_or(Base::Absent, Base::Present)
     }
 
-    /// Drops the staged content once nothing can reach it: no names, handles or lookups.
+    /// Drops the content kept here once nothing can reach it: no names, handles or lookups.
     fn drop_if_unused(&mut self) {
         if self.names.is_empty() && self.opens == 0 && self.lookups == 0 {
             self.staged = None;
+            self.index = None;
         }
     }
 
@@ -421,6 +445,21 @@ enum Pending {
     Copy(Ino),
     /// The attributes of a file whose content came at another version.
     Attr(Ino),
+    /// The listing of `dir` once more, for the match of a git index; `pages` holds no entries.
+    Recheck {
+        index: Ino,
+        dir: Ino,
+        pages: Listing,
+    },
+}
+
+/// Listings asked for again before a git index is matched (change git-index GI3).
+struct Recheck {
+    /// Replies to come.
+    left: usize,
+    /// The files that are on the client as the mount shows them.
+    same: HashSet<Ino>,
+    then: WithFiles,
 }
 
 /// Chunks `[first, first + count)` of a file being read, or all of it with `whole`.
@@ -611,6 +650,10 @@ impl Work {
 }
 
 type Retry = Box<dyn FnOnce(&mut State, &dyn Upstream) + Send>;
+/// Runs with a set of files, once it is known.
+type WithFiles = Box<dyn FnOnce(&mut State, &dyn Upstream, HashSet<Ino>) + Send>;
+/// Runs once a git index is matched or could not be read.
+type IndexWait = Box<dyn FnOnce(&mut State, &dyn Upstream, Result<(), Errno>) + Send>;
 
 pub struct State {
     nodes: HashMap<Ino, Node>,
@@ -667,6 +710,20 @@ pub struct State {
     /// for them.
     waits: Vec<acola_proto::Wait>,
     wait_cap: usize,
+    /// Git indexes are matched with the mount (change git-index GI6).
+    git_index: bool,
+    /// Reads waiting for the match of a git index.
+    index_wait: HashMap<Ino, Vec<IndexWait>>,
+    /// By index.
+    rechecks: HashMap<Ino, Recheck>,
+}
+
+/// What the build reads of a git index at one version, the same for as long as the kernel may
+/// hold a part (change git-index).
+struct GitIndex {
+    version: u64,
+    /// None: the client's bytes.
+    matched: Option<Vec<u8>>,
 }
 
 /// The remote file system: [`State`] behind a lock, and where its messages go.
@@ -802,6 +859,9 @@ impl Fs {
             born: Instant::now(),
             waits: Vec::new(),
             wait_cap: 0,
+            git_index: false,
+            index_wait: HashMap::new(),
+            rechecks: HashMap::new(),
         };
         let ino = s.learn(root, attr);
         debug_assert_eq!(ino, ROOT);
@@ -844,6 +904,11 @@ impl Fs {
     /// The client takes deltas (HELLO's DELTA, delta-copy-back D3).
     pub fn take_deltas(&self, on: bool) {
         self.lock().delta = on;
+    }
+
+    /// Whether git indexes are matched with the mount (RUN's `git_index`).
+    pub fn match_git_indexes(&self, on: bool) {
+        self.lock().git_index = on;
     }
 
     /// Scans `job` on the delta thread and sends its frames, while it is still wanted.
@@ -1366,16 +1431,20 @@ impl State {
     /// The node at `rel` (`/`-separated, below the root) through the listings held; else
     /// absent where a complete listing lacks a name, unknown where no listing tells.
     fn ino_at(&self, rel: &[u8]) -> Result<Ino, crate::overlay::Base> {
+        self.walk(ROOT, rel).map_err(|(_, base)| base)
+    }
+
+    /// [`State::ino_at`] below `ino`; an error comes with the node it stopped at.
+    fn walk(&self, mut ino: Ino, rel: &[u8]) -> Result<Ino, (Ino, crate::overlay::Base)> {
         use crate::overlay::Base;
-        let mut ino = ROOT;
         for name in rel.split(|&b| b == b'/') {
             let Some(l) = self.nodes.get(&ino).and_then(|n| n.listing.as_ref()) else {
-                return Err(Base::Unknown);
+                return Err((ino, Base::Unknown));
             };
             match l.entries.get(name) {
                 Some(&child) => ino = child,
-                None if l.is_complete() => return Err(Base::Absent),
-                None => return Err(Base::Unknown),
+                None if l.is_complete() => return Err((ino, Base::Absent)),
+                None => return Err((ino, Base::Unknown)),
             }
         }
         Ok(ino)
@@ -1450,6 +1519,7 @@ impl State {
             own: Vec::new(),
             served: false,
             torn: None,
+            index: None,
         }
     }
 
@@ -1515,6 +1585,7 @@ impl State {
         n.version_req = self.next_req;
         n.target = a.target.into();
         if other_version {
+            n.index = None;
             self.store.drop_other_versions(ino, size, version);
         }
         if edited {
@@ -1609,6 +1680,7 @@ impl State {
                 let ino = match d.req {
                     Some(req) => match self.pending.get(&req) {
                         Some(Pending::Dir(ino)) => *ino,
+                        Some(Pending::Recheck { .. }) => return self.recheck_page(up, req, d),
                         _ => return,
                     },
                     None => match self.by_ref.get(&d.dir) {
@@ -1908,6 +1980,8 @@ impl State {
 
     fn failed(&mut self, up: &dyn Upstream, p: Pending, errno: Errno) {
         match p {
+            // Its entries stay as they are: git reads the files.
+            Pending::Recheck { index, .. } => self.rechecked(up, index),
             Pending::Dir(ino) => {
                 if let Some(n) = self.nodes.get_mut(&ino) {
                     // Asked for later, it is not `afresh`: the build may have seen its files
@@ -2430,6 +2504,28 @@ impl State {
         if offset >= end {
             return done(self, Ok(Vec::new()));
         }
+        match &n.index {
+            Some(i) if i.version == version => {
+                // The size can change without the version, within one tick of the clock.
+                if let Some(b) = &i.matched
+                    && let Some(part) = b.get(offset as usize..end as usize)
+                {
+                    let part = part.to_vec();
+                    self.stats.store_hits += 1;
+                    self.nodes.get_mut(&ino).unwrap().served = true;
+                    return done(self, Ok(part));
+                }
+            }
+            _ => {
+                if let Some(top) = self.git_worktree(ino) {
+                    let retry: IndexWait = Box::new(move |s, up, r| match r {
+                        Ok(()) => s.read(up, ino, offset, size, false, done),
+                        Err(e) => done(s, Err(e)),
+                    });
+                    return self.match_index(up, ino, top, retry);
+                }
+            }
+        }
         let (c0, c1) = (offset / CHUNK, (end - 1) / CHUNK);
         // A failed chunk answers its waiters with its errno.
         if let Some(e) = (c0..=c1).find_map(|c| self.inflight.get(&(ino, c)).copied().flatten()) {
@@ -2470,6 +2566,267 @@ impl State {
             }
         }
         done(self, Ok(out))
+    }
+
+    /// The directory whose `.git/index` `ino` is, when it is to be matched with the mount (GI1).
+    fn git_worktree(&self, ino: Ino) -> Option<Ino> {
+        let n = &self.nodes[&ino];
+        // A failed copy-up is read as it is, like any file.
+        if !self.git_index || !State::follows_local(&self.copies, ino, n) {
+            return None;
+        }
+        n.names.iter().find_map(|(dir, name)| {
+            if **name != *b"index" {
+                return None;
+            }
+            let (top, git) = self.nodes.get(dir)?.names.first()?;
+            (**git == *b".git").then_some(*top)
+        })
+    }
+
+    /// Matches the index `ino` with the files below `top`, once for all its readers (GI2, GI3),
+    /// then runs `wait`.
+    fn match_index(&mut self, up: &dyn Upstream, ino: Ino, top: Ino, wait: IndexWait) {
+        if let Some(w) = self.index_wait.get_mut(&ino) {
+            self.stats.coalesced += 1;
+            return w.push(wait);
+        }
+        self.index_wait.insert(ino, vec![wait]);
+        self.index_content(up, ino, top);
+    }
+
+    /// Reads the whole index, then goes on with the listings.
+    fn index_content(&mut self, up: &dyn Upstream, ino: Ino, top: Ino) {
+        if let Some(waiting) = self.attr_wait.get_mut(&ino) {
+            return waiting.push(Box::new(move |s, up| s.index_content(up, ino, top)));
+        }
+        let n = &self.nodes[&ino];
+        let (version, size) = (n.version, n.size);
+        if size == 0 || !State::follows_local(&self.copies, ino, n) {
+            return self.index_done(up, ino, Ok(()));
+        }
+        // The whole file has to stay in the store until it is here.
+        if size > INDEX_MAX.min(self.store.cap() / 2) {
+            self.stats.git_index_large += 1;
+            return self.index_matched(up, ino, version, None);
+        }
+        let chunks = 0..size.div_ceil(CHUNK);
+        let failed = |c| self.inflight.get(&(ino, c)).copied().flatten();
+        if let Some(e) = chunks.clone().find_map(failed) {
+            return self.index_done(up, ino, Err(e));
+        }
+        let missing: Vec<u64> = (chunks.clone())
+            .filter(|&c| !self.store.contains((ino, c), version))
+            .collect();
+        if let Some(&wait) = missing.first() {
+            self.stats.data_misses += 1;
+            self.request_chunks(up, ino, &missing);
+            let retry: Retry = Box::new(move |s, up| s.index_content(up, ino, top));
+            return self.chunk_wait.entry((ino, wait)).or_default().push(retry);
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        for c in chunks {
+            bytes.extend_from_slice(&self.store.get((ino, c), version).expect("in the store"));
+        }
+        match Index::parse(bytes) {
+            Some(index) => self.index_listings(up, ino, top, version, index, HashSet::new()),
+            None => {
+                self.stats.git_index_unknown += 1;
+                self.index_matched(up, ino, version, None);
+            }
+        }
+    }
+
+    /// Matches `index` once the listings of its directories are here, but for the `failed` ones.
+    fn index_listings(
+        &mut self,
+        up: &dyn Upstream,
+        ino: Ino,
+        top: Ino,
+        version: u64,
+        index: Index,
+        mut failed: HashSet<Ino>,
+    ) {
+        // Entries are sorted: those of one directory mostly follow each other.
+        let mut last = None;
+        let (mut listed, mut missing) = (BTreeSet::new(), BTreeSet::new());
+        index.each(|path| {
+            let (dir, _) = split_path(path);
+            if last.as_deref() != Some(dir) {
+                last = Some(dir.to_vec());
+                match self.listed_dir(top, dir) {
+                    Ok(dir) => _ = listed.insert(dir),
+                    Err(needed) => missing.extend(needed),
+                }
+            }
+        });
+        missing.retain(|d| !failed.contains(d));
+        if !missing.is_empty() {
+            return self.wait_listings(up, missing, move |s, up, more| {
+                failed.extend(more);
+                s.index_listings(up, ino, top, version, index, failed);
+            });
+        }
+        // A session keeps a whole listing as it first came: an edit since is only seen here. The
+        // client has no listing of a directory the build made.
+        listed.retain(|d| NodeRef::local(self.nodes[d].r.0).is_some());
+        self.recheck(up, ino, listed, move |s, up, same| {
+            s.index_entries(up, ino, top, version, index, &same);
+        });
+    }
+
+    /// Matches the entries of `index` whose files are the `same` on the client.
+    fn index_entries(
+        &mut self,
+        up: &dyn Upstream,
+        ino: Ino,
+        top: Ino,
+        version: u64,
+        index: Index,
+        same: &HashSet<Ino>,
+    ) {
+        let entries = index.len();
+        let mut last: Option<(Vec<u8>, Option<Ino>)> = None;
+        let (bytes, n) = index.matched(crate::platform::owner(), |path| {
+            let (dir, name) = split_path(path);
+            let at = match &last {
+                Some((d, at)) if d == dir => *at,
+                _ => {
+                    let at = self.listed_dir(top, dir).ok();
+                    last = Some((dir.to_vec(), at));
+                    at
+                }
+            };
+            let file = self.child(at?, name)?;
+            self.shown(file).filter(|_| same.contains(&file))
+        });
+        self.stats.git_index_matched += n as u64;
+        self.stats.git_index_left += (entries - n) as u64;
+        self.index_matched(up, ino, version, Some(bytes));
+    }
+
+    /// Asks for the listings of `dirs` once more, all at once, for the match of `index`, and runs
+    /// `then` with the files that are on the client as the mount shows them.
+    fn recheck(
+        &mut self,
+        up: &dyn Upstream,
+        index: Ino,
+        dirs: BTreeSet<Ino>,
+        then: impl FnOnce(&mut State, &dyn Upstream, HashSet<Ino>) + Send + 'static,
+    ) {
+        if dirs.is_empty() {
+            return then(self, up, HashSet::new());
+        }
+        let r = Recheck {
+            left: dirs.len(),
+            same: HashSet::new(),
+            then: Box::new(then),
+        };
+        self.rechecks.insert(index, r);
+        for dir in dirs {
+            let req = self.new_req();
+            let pages = Listing::default();
+            self.pending
+                .insert(req, Pending::Recheck { index, dir, pages });
+            self.stats.dir_requests += 1;
+            up.send(&RemoteMsg::GetDir(GetDir {
+                req,
+                dir: self.nodes[&dir].r,
+                cached: None,
+                wanted: None,
+                afresh: None,
+            }));
+        }
+    }
+
+    fn recheck_page(&mut self, up: &dyn Upstream, req: u64, d: &acola_proto::Dir<'_>) {
+        self.stats.dir_pages += 1;
+        let Some(Pending::Recheck { index, dir, pages }) = self.pending.get_mut(&req) else {
+            return;
+        };
+        let (index, dir) = (*index, *dir);
+        pages.pages.insert(d.page);
+        if d.last {
+            pages.last = Some(d.page);
+        }
+        let complete = pages.is_complete();
+        for e in &d.entries {
+            let Some(file) = self.child(dir, e.name) else {
+                continue;
+            };
+            let (n, a) = (&self.nodes[&file], &e.attr);
+            if (n.r, n.kind, n.size, n.mtime, n.ctime) == (e.node, a.kind, a.size, a.mtime, a.ctime)
+                && let Some(r) = self.rechecks.get_mut(&index)
+            {
+                r.same.insert(file);
+            }
+        }
+        if complete {
+            self.pending.remove(&req);
+            self.rechecked(up, index);
+        }
+    }
+
+    /// One of `index`'s listings has arrived again, or failed.
+    fn rechecked(&mut self, up: &dyn Upstream, index: Ino) {
+        let Some(r) = self.rechecks.get_mut(&index) else {
+            return;
+        };
+        r.left -= 1;
+        if r.left == 0
+            && let Some(r) = self.rechecks.remove(&index)
+        {
+            (r.then)(self, up, r.same);
+        }
+    }
+
+    /// The build reads `matched` for the index `ino` at `version`, or the client's bytes.
+    fn index_matched(
+        &mut self,
+        up: &dyn Upstream,
+        ino: Ino,
+        version: u64,
+        matched: Option<Vec<u8>>,
+    ) {
+        self.nodes.get_mut(&ino).unwrap().index = Some(Box::new(GitIndex { version, matched }));
+        self.index_done(up, ino, Ok(()));
+    }
+
+    fn index_done(&mut self, up: &dyn Upstream, ino: Ino, r: Result<(), Errno>) {
+        for wait in self.index_wait.remove(&ino).unwrap_or_default() {
+            wait(self, up, r);
+        }
+    }
+
+    /// `ino` for a git index's entry, unless the build wrote it or it is no file of the client's.
+    fn shown(&self, ino: Ino) -> Option<Shown> {
+        let n = &self.nodes[&ino];
+        let theirs = matches!(n.kind, Kind::File | Kind::Symlink)
+            && State::follows_local(&self.copies, ino, n)
+            && NodeRef::local(n.r.0).is_some();
+        theirs.then_some(Shown {
+            client_ino: n.r.0,
+            ino,
+            size: n.size,
+            mtime: n.mtime,
+            ctime: n.ctime,
+        })
+    }
+
+    /// The directory `rel` below `top`, its listing whole; else the directory whose listing is
+    /// needed first, if there is one.
+    fn listed_dir(&self, top: Ino, rel: &[u8]) -> Result<Ino, Option<Ino>> {
+        use crate::overlay::Base;
+        let found = match rel {
+            b"" => Ok(top),
+            _ => self.walk(top, rel),
+        };
+        let needed = match found {
+            Ok(dir) if self.complete(dir) => return Ok(dir),
+            Ok(dir) | Err((dir, Base::Unknown)) => dir,
+            Err(_) => return Err(None),
+        };
+        Err((self.nodes[&needed].kind == Kind::Dir).then_some(needed))
     }
 
     /// Sequential reads grow the window ahead of the reader (D1); others reset it.
@@ -2959,6 +3316,30 @@ impl State {
         self.stats.dir_misses += 1;
         self.fetch_dir(up, ino, wanted);
         self.dir_wait.entry(ino).or_default().push(Box::new(retry));
+    }
+
+    /// Asks for the listings of `dirs`, at least one, and runs `f` once every one has arrived or
+    /// failed, with those that failed.
+    fn wait_listings(
+        &mut self,
+        up: &dyn Upstream,
+        dirs: BTreeSet<Ino>,
+        f: impl FnOnce(&mut State, &dyn Upstream, HashSet<Ino>) + Send + 'static,
+    ) {
+        let left = Arc::new(Mutex::new((HashSet::new(), f)));
+        for dir in dirs {
+            let left = left.clone();
+            self.wait_listing(up, dir, None, move |s, up| {
+                // Known only now: the error clears after the waiters.
+                if s.listable(dir).is_err() {
+                    left.lock().unwrap_or_else(|e| e.into_inner()).0.insert(dir);
+                }
+                if let Some(m) = Arc::into_inner(left) {
+                    let (failed, f) = m.into_inner().unwrap_or_else(|e| e.into_inner());
+                    f(s, up, failed);
+                }
+            });
+        }
     }
 
     #[expect(

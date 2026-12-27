@@ -17,6 +17,7 @@
 //! push = [{ from = "kernel.config", to = "linux/.config" }]
 //! vars = { CFLAGS = "-O2" }
 //! breadth = false                     # no listings pushed ahead (native-protocol D12)
+//! git_index = false                   # git indexes as they are on the client (git-index GI6)
 //! push_files = ["**/Kconfig*", "!scripts/**"]  # contents pushed with their listing (D12)
 //!
 //! [preset.cargo]                       # each key replaces the preset's own; vars merge
@@ -79,6 +80,8 @@ pub struct Config {
     pub env: Option<toml::Table>,
     /// `false`: the client pushes no listings ahead of the build (native-protocol D12).
     pub breadth: Option<bool>,
+    /// `false`: the build reads git indexes as they are on the client (change git-index GI6).
+    pub git_index: Option<bool>,
     /// Files whose contents the client pushes with their listing (D12, source 6): patterns
     /// relative to the tree root, `!` first excluding; one that names a directory names every
     /// file below it.

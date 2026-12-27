@@ -57,6 +57,7 @@ dependencies = [
  "acola-local",
  "acola-proto",
  "acola-tools",
+ "aws-lc-rs",
  "blake3",
  "fuser",
  "globset",

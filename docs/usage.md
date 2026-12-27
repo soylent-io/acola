@@ -334,7 +334,8 @@ idle is taken again by the next session within 10 minutes), round-trip time and 
 build host's clock offset, the
 time the build waited on the network (metadata and data), requests and misses, content-store
 hits, listings and files pushed ahead of the build (and how many pushed files the build read), results sent and skipped, files of
-`pull_files` sent, unchanged, removed, left and failed (a line only when the tree has some), the FUSE options the build host's kernel did not grant (a line
+`pull_files` sent, unchanged, removed, left and failed (a line only when the tree has some), entries of git's index matched with the build's file
+system (a line only when the build read one), the FUSE options the build host's kernel did not grant (a line
 only when there are some), the FUSE requests that reached the agent per opcode with the time to
 their replies, largest first (summed over requests, so parallel requests can exceed the wall time
 printed beside it), and messages and bytes per priority class each way.
@@ -420,6 +421,16 @@ acola suggests `push_files` patterns; `pull_files` you choose yourself.
   at most half the host's RAM. When the store is full, a read evicts pushed files nobody has
   read yet first, oldest first, then the least recently used content; `--stats` gives the store's size and,
   after `never read`, how many pushed files were evicted unread.
+- On a Linux build host, git in a build reads the tree's `.git/index` with the inode numbers and
+  owner the build sees, for each file that is as the index records it, so `git status` does not
+  read every tracked file again over the link. The client's own index does not change. Files edited after the
+  build started are found when git first reads the index; an edit after that may show only once
+  the build reads the file. A split
+  index, a sparse index and one over 64 MiB, or over half the content store, are served as they
+  are; `--stats` says so. An index
+  the build itself writes, as with `git add`, comes back with the host's numbers, and the next
+  `git status` on the client reads the files again. `git_index = false` in `.acola` turns this
+  off.
 - The agent reads FUSE requests on one thread. `fuse_queues = N` in a host's entry of
   `~/.config/acola/config.toml` reads them on N threads, each with its own cloned `/dev/fuse`
   descriptor (0 to 256; 0 means one per CPU of the host; at most one per CPU). One was fastest

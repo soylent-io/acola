@@ -308,6 +308,9 @@ protocol! {
             /// `overlay = true` set in `.acola`, not taken by default (overlay-mode V1); absent:
             /// not set.
             11 => overlay_explicit: bool,
+            /// `git_index` in `.acola`: git indexes are matched with the mount (change git-index
+            /// GI6); absent: they are.
+            12 => git_index: bool,
         }
         Signal {
             signal: SigNum,

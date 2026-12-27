@@ -257,6 +257,7 @@ Tagged fields:
 | 9 | `same_path_explicit` | bool | `same_path` was set in `.acola` or `config.toml`, not taken by default. |
 | 10 | `host_overlay` | bool | `overlay = true` in the host's entry of `config.toml`: the overlay mode may run where the agent needs the host's word for it (change freebsd-overlay G7); absent: not given. |
 | 11 | `overlay_explicit` | bool | `overlay = true` set in `.acola`, not taken by default (overlay-mode V1); absent: not set. |
+| 12 | `git_index` | bool | `git_index` in `.acola`: git indexes are matched with the mount (change git-index GI6); absent: they are. |
 
 ### 0x09 SIGNAL
 

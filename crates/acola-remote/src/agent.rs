@@ -106,6 +106,7 @@ struct RunCmd {
     env: Vec<(OsString, OsString)>,
     umask: Option<u32>,
     log_waits: bool,
+    git_index: bool,
     /// The client's path for the build, and whether the setting was explicit (change
     /// same-path).
     same_path: Option<PathBuf>,
@@ -414,6 +415,7 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
                     .collect(),
                 umask: r.umask,
                 log_waits: r.log_waits == Some(true),
+                git_index: r.git_index != Some(false),
                 same_path: r
                     .same_path
                     .map(|p| PathBuf::from(OsString::from_vec(p.to_vec()))),
@@ -485,6 +487,8 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     if log_waits {
         fs.log_waits(crate::fs::WAIT_LOG_MAX);
     }
+    // Only where the build sees the agent's inodes.
+    fs.match_git_indexes(run.git_index && !platform::UNIONFS && !platform::AGENT_UNION);
     // The working directory, once the listings on its way have arrived (D2).
     let cwd = OnceLock::new();
     let found = s.wait(h, Duration::from_secs(60), || {

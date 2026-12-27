@@ -643,6 +643,7 @@ fn run_build(
         pull_files,
         store_size,
         fuse_queues,
+        git_index: tree_config.git_index,
         lanes,
         same_path,
         same_path_explicit: same_path_set == Some(true),
@@ -760,6 +761,27 @@ fn run_build(
         }
     }
     Ok(outcome.code())
+}
+
+/// The line for git indexes the build read (change git-index GI6); none when it read none.
+fn git_index_line(stat: &dyn Fn(&str) -> u64) -> Option<String> {
+    let names = [
+        "git_index_matched",
+        "git_index_left",
+        "git_index_unknown",
+        "git_index_large",
+    ];
+    let [matched, left, unknown, large] = names.map(stat);
+    let mut parts = Vec::new();
+    if matched + left > 0 {
+        parts.push(format!("{matched} entries matched, {left} left"));
+    }
+    for (n, why) in [(unknown, "unknown form"), (large, "too large")] {
+        if n > 0 {
+            parts.push(format!("{n} served as they are ({why})"));
+        }
+    }
+    (!parts.is_empty()).then(|| format!("git index: {}", parts.join(", ")))
 }
 
 /// The overlay mode's line, for a build that ran in it, settled an earlier one, or was refused it.
@@ -1057,6 +1079,7 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
         stat("delta_fast_link")
     ));
     lines.extend(pull_line(&o.stats));
+    lines.extend(git_index_line(&stat));
     lines.extend(overlay_line(&stat));
     lines.extend(fuse_line(&o.stats));
     lines.push(format!(
@@ -1463,8 +1486,8 @@ mod tests {
     use super::{
         Duration, Instant, agent_candidates, breadth_threads, client_path, clock_line,
         connections_line, drop_outputs_hint, drop_reasons, exit_or_kill, fuse_line, fuse_queues,
-        fuse_requests_line, install_command, overlay_line, pull_line, session, store_size,
-        tree_outputs,
+        fuse_requests_line, git_index_line, install_command, overlay_line, pull_line, session,
+        store_size, tree_outputs,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1606,6 +1629,22 @@ mod tests {
         assert_eq!(drop_outputs_hint(false, 2, "h"), None);
         let hint = drop_outputs_hint(true, 2, "my host").unwrap();
         assert!(hint.ends_with("acola --drop-outputs 'my host'"), "{hint}");
+    }
+
+    #[test]
+    fn the_git_index_line_only_when_one_was_read() {
+        let line = |stats: &[(&str, u64)]| {
+            git_index_line(&|n: &str| stats.iter().find(|s| s.0 == n).map_or(0, |s| s.1))
+        };
+        assert_eq!(line(&[]), None);
+        assert_eq!(
+            line(&[("git_index_matched", 7), ("git_index_left", 1)]).unwrap(),
+            "git index: 7 entries matched, 1 left"
+        );
+        assert_eq!(
+            line(&[("git_index_unknown", 1)]).unwrap(),
+            "git index: 1 served as they are (unknown form)"
+        );
     }
 
     #[test]

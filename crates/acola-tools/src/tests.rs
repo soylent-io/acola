@@ -358,6 +358,7 @@ pull_files = [
 push = [{ from = "kernel.config", to = "linux/.config" }]
 vars = { CFLAGS = "-O2" }
 breadth = false
+git_index = false
 push_files = ["**/Kconfig*"]
 
 [preset.cargo]
@@ -404,6 +405,8 @@ fn config_parses() {
     assert_eq!(c.push[0].to, "linux/.config");
     assert!(c.env.is_some());
     assert_eq!(c.breadth, Some(false));
+    assert_eq!(c.git_index, Some(false));
+    assert_eq!(Config::parse("").unwrap().git_index, None);
     assert_eq!(c.push_files, ["**/Kconfig*"]);
 
     let t = tree(&["Cargo.toml", "Makefile", "crates/a/Cargo.toml"]);

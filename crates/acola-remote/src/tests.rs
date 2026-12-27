@@ -233,15 +233,18 @@ fn dir_reply(fs: &Fs, req: u64, dir: NodeRef, entries: &[(&[u8], u64, Kind, u64)
 
 /// One whole page of `dir`'s listing, answering `req` or pushed.
 fn dir_page(fs: &Fs, req: Option<u64>, dir: NodeRef, entries: &[(&[u8], u64, Kind, u64)]) {
-    let entries = entries
+    dir_entries(fs, req, dir, plain_entries(entries));
+}
+
+fn plain_entries<'a>(entries: &[(&'a [u8], u64, Kind, u64)]) -> Vec<Entry<'a>> {
+    entries
         .iter()
         .map(|&(name, node, kind, size)| Entry {
             name,
             node: NodeRef(node),
             attr: attr(kind, size),
         })
-        .collect();
-    dir_entries(fs, req, dir, entries);
+        .collect()
 }
 
 fn dir_entries(fs: &Fs, req: Option<u64>, dir: NodeRef, entries: Vec<Entry<'_>>) {
@@ -261,11 +264,15 @@ fn lookup(fs: &Fs, parent: u64, name: &str) -> Receiver<Result<Option<Attr>, Err
     rx
 }
 
-/// The root listed with `entries`; returns their inodes by name order.
+/// The root listed with `entries`.
 fn listed(t: &T, entries: &[(&[u8], u64, Kind, u64)]) {
+    listed_entries(t, plain_entries(entries));
+}
+
+fn listed_entries(t: &T, entries: Vec<Entry<'_>>) {
     let rx = lookup(&t.fs, ROOT, "x");
     let req = req_of(&t.up.take(), "GETDIR");
-    dir_reply(&t.fs, req, NodeRef(2), entries);
+    dir_entries(&t.fs, Some(req), NodeRef(2), entries);
     now(&rx).unwrap();
 }
 
@@ -2781,4 +2788,365 @@ fn a_delta_end_before_its_signature_ends_the_upload() {
     sign(&t, cw.content, &new);
     assert!(t.up.take().is_empty());
     assert!(t.fs.results_done());
+}
+
+/// Git indexes read by the build (change git-index).
+mod git_index {
+    use super::*;
+    use crate::git_index::tests::{T as TIME, index};
+    use crate::git_index::{INO, Index, be32};
+
+    fn entry(name: &'static [u8], node: u64, kind: Kind, size: u64, ctime: i64) -> Entry<'static> {
+        Entry {
+            name,
+            node: NodeRef(node),
+            attr: WireAttr {
+                mtime: TIME,
+                ctime,
+                ..attr(kind, size)
+            },
+        }
+    }
+
+    /// A tree of `root`'s entries and a `.git/index` of `size` bytes, whose inode it gives.
+    fn tree(t: &T, size: u64, mut root: Vec<Entry<'_>>) -> u64 {
+        t.fs.match_git_indexes(true);
+        root.push(entry(b".git", 3, Kind::Dir, 0, TIME));
+        listed_entries(t, root);
+        let git = ino(t, ROOT, ".git");
+        let rx = lookup(&t.fs, git, "index");
+        let req = req_of(&t.up.take(), "GETDIR");
+        dir_reply(&t.fs, req, NodeRef(3), &[(b"index", 20, Kind::File, size)]);
+        now(&rx).unwrap().unwrap().ino
+    }
+
+    fn read(t: &T, file: u64, offset: u64, len: u32) -> Receiver<Result<Vec<u8>, Errno>> {
+        let (done, rx) = answer();
+        t.fs.read(file, offset, len, done);
+        rx
+    }
+
+    /// Answers every READ of the index with its part of `bytes`; returns how many.
+    fn feed(t: &T, bytes: &[u8]) -> usize {
+        let asked = reads(t);
+        for r in &asked {
+            for p in parts(r, r.node.0, 1_000, bytes, CHUNK as usize) {
+                send_part(t, r.req, &p);
+            }
+        }
+        asked.len()
+    }
+
+    /// Answers the listings asked for again with `now`'s, an error where it has none; returns how
+    /// many.
+    fn recheck<'a>(t: &T, now: impl Fn(u64) -> Option<Vec<Entry<'a>>>) -> usize {
+        let asked = t.up.take();
+        for (ty, body) in &asked {
+            let RemoteMsg::GetDir(g) = RemoteMsg::decode(*ty, body).unwrap() else {
+                panic!("a GETDIR")
+            };
+            match now(g.dir.0) {
+                Some(entries) => dir_entries(&t.fs, Some(g.req), g.dir, entries),
+                None => t.fs.on_msg(&LocalMsg::Err(ErrReply {
+                    req: g.req,
+                    errno: libc::EACCES as u32,
+                })),
+            }
+        }
+        asked.len()
+    }
+
+    /// The inode the index records for `path`.
+    fn inode(index: &[u8], path: &str) -> u64 {
+        let end = index.windows(path.len() + 1);
+        let at = end
+            .enumerate()
+            .find(|(_, w)| w.strip_suffix(b"\0") == Some(path.as_bytes()));
+        // The path of a version 2, SHA-1 entry follows its 62 bytes.
+        be32(index, at.expect("an entry").0 - 62 + INO).into()
+    }
+
+    /// One round for the index, one for all the missing listings, then the entries of
+    /// unchanged files carry the mount's inodes.
+    #[test]
+    fn served_with_the_mounts_inodes() {
+        let t = setup();
+        let bytes = index(
+            &[("a", 10, 5), ("b", 11, 5), ("bad/x", 12, 5), ("d/c", 13, 5)],
+            b"",
+        );
+        let root = || {
+            vec![
+                entry(b"a", 10, Kind::File, 5, TIME),
+                // Edited since git last looked, its size and mtime kept.
+                entry(b"b", 11, Kind::File, 5, TIME + 1),
+                entry(b"bad", 4, Kind::Dir, 0, TIME),
+                entry(b"d", 5, Kind::Dir, 0, TIME),
+            ]
+        };
+        let file = tree(&t, bytes.len() as u64, root());
+        let (first, second) = (read(&t, file, 0, 16), read(&t, file, 16, 1 << 20));
+        assert_eq!(feed(&t, &bytes), 1);
+        pending(&first);
+        let asked = t.up.take();
+        assert_eq!(names(&asked), ["GETDIR", "GETDIR"]);
+        for (ty, body) in &asked {
+            let RemoteMsg::GetDir(g) = RemoteMsg::decode(*ty, body).unwrap() else {
+                unreachable!()
+            };
+            if g.dir == NodeRef(4) {
+                t.fs.on_msg(&LocalMsg::Err(ErrReply {
+                    req: g.req,
+                    errno: libc::EACCES as u32,
+                }));
+            } else {
+                let c = vec![entry(b"c", 13, Kind::File, 5, TIME)];
+                dir_entries(&t.fs, Some(g.req), NodeRef(5), c);
+            }
+        }
+        pending(&first);
+        let c = || vec![entry(b"c", 13, Kind::File, 5, TIME)];
+        assert_eq!(recheck(&t, |d| Some(if d == 2 { root() } else { c() })), 2);
+        let mut got = now(&first).unwrap();
+        got.extend(now(&second).unwrap());
+        assert!(t.up.take().is_empty());
+        let d = ino(&t, ROOT, "d");
+        assert!(Index::parse(got.clone()).is_some(), "a valid checksum");
+        assert_eq!(inode(&got, "a"), ino(&t, ROOT, "a"));
+        assert_eq!(inode(&got, "d/c"), ino(&t, d, "c"));
+        assert_eq!((inode(&got, "b"), inode(&got, "bad/x")), (11, 12));
+        let stats = t.fs.stats();
+        assert_eq!((stats.git_index_matched, stats.git_index_left), (2, 2));
+    }
+
+    /// Both names of a hard link and a symlink match; a submodule's directory, a file that is
+    /// gone and one the build wrote do not.
+    #[test]
+    fn what_matches() {
+        let t = setup();
+        let bytes = index(
+            &[
+                ("gone", 9, 5),
+                ("link1", 10, 5),
+                ("link2", 10, 5),
+                ("sub", 11, 0),
+                ("sym", 12, 5),
+                ("written", 13, 5),
+            ],
+            b"",
+        );
+        let mut sym = entry(b"sym", 12, Kind::Symlink, 5, TIME);
+        sym.attr.target = b"link1";
+        let root = vec![
+            entry(b"link1", 10, Kind::File, 5, TIME),
+            entry(b"link2", 10, Kind::File, 5, TIME),
+            entry(b"sub", 11, Kind::Dir, 0, TIME),
+            sym,
+            entry(b"written", 13, Kind::File, 5, TIME),
+        ];
+        let file = tree(&t, bytes.len() as u64, root.clone());
+        let written = ino(&t, ROOT, "written");
+        op(|done| open_fh(&t.fs, written, true, true, done)).unwrap();
+        t.up.take();
+        let rx = read(&t, file, 0, 1 << 20);
+        feed(&t, &bytes);
+        recheck(&t, |_| Some(root.clone()));
+        let got = now(&rx).unwrap();
+        let link = ino(&t, ROOT, "link1");
+        assert_eq!((inode(&got, "link1"), inode(&got, "link2")), (link, link));
+        assert_eq!(inode(&got, "sym"), ino(&t, ROOT, "sym"));
+        let left = ["gone", "sub", "written"].map(|p| inode(&got, p));
+        assert_eq!(left, [9, 11, 13]);
+    }
+
+    /// An index of several chunks is matched as a whole, once for its version: a file that
+    /// changes between two reads changes no byte of it, and the same after eviction.
+    #[test]
+    fn one_copy_per_version() {
+        let t = setup();
+        let names: Vec<String> = (0..9_000).map(|i| format!("file{i:04}")).collect();
+        let mut entries: Vec<_> = names.iter().map(|n| (n.as_str(), 9, 5)).collect();
+        entries.push(("z", 10, 5));
+        let bytes = index(&entries, b"");
+        assert!(bytes.len() as u64 > 2 * CHUNK);
+        let z = |ctime| vec![entry(b"z", 10, Kind::File, 5, ctime)];
+        let file = tree(&t, bytes.len() as u64, z(TIME));
+        let half = bytes.len() as u32 / 2;
+        let first = read(&t, file, 0, half);
+        // The first round's replies leave the listing's request behind.
+        assert!(feed(&t, &bytes) > 0);
+        recheck(&t, |_| Some(z(TIME)));
+        let mut got = now(&first).unwrap();
+        let mut root = z(TIME + 1);
+        root.push(entry(b".git", 3, Kind::Dir, 0, TIME));
+        t.fs.on_msg(&LocalMsg::Dir(Dir {
+            req: None,
+            dir: NodeRef(2),
+            version: 2,
+            page: 0,
+            last: true,
+            entries: root,
+        }));
+        t.fs.forget_chunks_for_tests(file);
+        got.extend(now(&read(&t, file, half.into(), 1 << 20)).unwrap());
+        assert!(t.up.take().is_empty());
+        assert_eq!(inode(&got, "z"), ino(&t, ROOT, "z"));
+        assert_eq!(t.fs.stats().git_index_matched, 1);
+    }
+
+    /// Unknown forms, files too large for the store, other files and all with the setting off
+    /// come byte for byte.
+    #[test]
+    fn served_as_it_is() {
+        let good = index(&[("a", 10, 5)], b"");
+        let split = index(&[("a", 10, 5)], b"link\0\0\0\0");
+        for (bytes, on, unknown) in [(&good, false, 0), (&split, true, 1)] {
+            let t = setup();
+            let root = vec![entry(b"a", 10, Kind::File, 5, TIME)];
+            let file = tree(&t, bytes.len() as u64, root);
+            t.fs.match_git_indexes(on);
+            for _ in 0..2 {
+                let rx = read(&t, file, 0, 1 << 20);
+                feed(&t, bytes);
+                assert_eq!(&now(&rx).unwrap(), bytes);
+            }
+            assert_eq!(t.fs.stats().git_index_unknown, unknown);
+            assert_eq!(t.fs.stats().git_index_matched, 0);
+        }
+        let t = setup();
+        let file = tree(&t, (32 << 20) + 1, Vec::new());
+        read(&t, file, 0, 16);
+        // Only the readahead, not the whole file.
+        assert!(t.up.take().len() < 4);
+        read(&t, file, 0, 16);
+        assert_eq!(t.fs.stats().git_index_large, 1);
+    }
+
+    /// A failed read of the index answers every waiting read, and a later one asks again.
+    #[test]
+    fn a_failed_read_reaches_every_reader() {
+        let t = setup();
+        let bytes = index(&[("a", 10, 5)], b"");
+        let root = vec![entry(b"a", 10, Kind::File, 5, TIME)];
+        let file = tree(&t, bytes.len() as u64, root);
+        let (first, second) = (read(&t, file, 0, 16), read(&t, file, 16, 16));
+        t.fs.on_msg(&LocalMsg::Err(ErrReply {
+            req: req_of(&t.up.take(), "READ"),
+            errno: libc::EACCES as u32,
+        }));
+        assert_eq!(now(&first), Err(libc::EACCES));
+        assert_eq!(now(&second), Err(libc::EACCES));
+        let again = read(&t, file, 0, 1 << 20);
+        assert_eq!(feed(&t, &bytes), 1);
+        recheck(&t, |_| Some(vec![entry(b"a", 10, Kind::File, 5, TIME)]));
+        assert_eq!(inode(&now(&again).unwrap(), "a"), ino(&t, ROOT, "a"));
+    }
+
+    /// The content that arrives is newer than the listing: it is what is matched.
+    #[test]
+    fn a_newer_version_is_matched() {
+        let t = setup();
+        let new = index(&[("a", 10, 5), ("b", 11, 5)], b"");
+        let root = vec![entry(b"a", 10, Kind::File, 5, TIME)];
+        let file = tree(&t, new.len() as u64 - 8, root);
+        let rx = read(&t, file, 0, 1 << 20);
+        for r in &reads(&t) {
+            for p in parts(r, 20, 2_000, &new, CHUNK as usize) {
+                send_part(&t, r.req, &p);
+            }
+        }
+        // Matched once the attributes of that version are here.
+        attr_reply(&t, 20, attr_at(Kind::File, new.len() as u64, 2_000));
+        recheck(&t, |_| Some(vec![entry(b"a", 10, Kind::File, 5, TIME)]));
+        // The reader may have taken the old size (native-protocol D10).
+        assert_eq!(now(&rx), Err(libc::EIO));
+        t.fs.invalidated_at(file, Instant::now() - Duration::from_secs(5));
+        let got = now(&read(&t, file, 0, 1 << 20)).unwrap();
+        assert_eq!(
+            (got.len(), inode(&got, "a")),
+            (new.len(), ino(&t, ROOT, "a"))
+        );
+    }
+
+    /// Files edited, replaced or removed on the client since their listing are left to git, and
+    /// so are those of a listing that fails now.
+    #[test]
+    fn an_edit_since_the_listing_is_left() {
+        let bytes = index(
+            &[("a", 10, 5), ("b", 11, 5), ("c", 12, 5), ("d", 13, 5)],
+            b"",
+        );
+        let file = |name, node, ctime| entry(name, node, Kind::File, 5, ctime);
+        let root = || {
+            vec![
+                file(b"a", 10, TIME),
+                file(b"b", 11, TIME),
+                file(b"c", 12, TIME),
+                file(b"d", 13, TIME),
+            ]
+        };
+        let edited = vec![
+            file(b"a", 10, TIME),
+            file(b"b", 11, TIME + 1),
+            file(b"c", 22, TIME),
+        ];
+        for (now_listed, matched) in [(Some(edited), 1), (None, 0)] {
+            let t = setup();
+            let i = tree(&t, bytes.len() as u64, root());
+            let rx = read(&t, i, 0, 1 << 20);
+            feed(&t, &bytes);
+            assert_eq!(recheck(&t, |_| now_listed.clone()), 1);
+            let got = now(&rx).unwrap();
+            assert_eq!(t.fs.stats().git_index_matched, matched);
+            assert_eq!(["b", "c", "d"].map(|p| inode(&got, p)), [11, 12, 13]);
+            // The build still sees the files as listed first.
+            assert_eq!(now(&lookup(&t.fs, ROOT, "b")).unwrap().unwrap().ctime, TIME);
+        }
+    }
+
+    /// The time under the lock to match an index like the Linux kernel's:
+    /// `cargo test --release -p acola-remote -- --ignored --nocapture time_of_a_large`
+    #[test]
+    #[ignore = "a measurement"]
+    fn time_of_a_large_index() {
+        let t = setup();
+        let name = |i: u32| format!("drivers/net/dir{:04}/some_file_name_{i:05}.c", i / 20);
+        let names: Vec<String> = (0..90_000).map(name).collect();
+        let entries: Vec<_> = (names.iter().zip(1_000_000..))
+            .map(|(n, ino)| (n.as_str(), ino, 5))
+            .collect();
+        let bytes = index(&entries, b"");
+        let root = vec![entry(b"drivers", 50, Kind::Dir, 0, TIME)];
+        let file = tree(&t, bytes.len() as u64, root);
+        let net = vec![entry(b"net", 51, Kind::Dir, 0, TIME)];
+        dir_entries(&t.fs, None, NodeRef(50), net);
+        let dirs: Vec<String> = (0..4_500).map(|d| format!("dir{d:04}")).collect();
+        fn list<'a>(names: Vec<&'a [u8]>, first: u64, kind: Kind) -> Vec<Entry<'a>> {
+            let one = |(name, node)| Entry {
+                name,
+                node: NodeRef(node),
+                attr: entry(b"", 0, kind, 5, TIME).attr,
+            };
+            names.into_iter().zip(first..).map(one).collect()
+        }
+        let all = list(dirs.iter().map(|d| d.as_bytes()).collect(), 100, Kind::Dir);
+        dir_entries(&t.fs, None, NodeRef(51), all);
+        for (d, files) in names.chunks(20).enumerate() {
+            let files = files.iter().map(|n| &n.as_bytes()[20..]).collect();
+            let files = list(files, 1_000_000 + d as u64 * 20, Kind::File);
+            dir_entries(&t.fs, None, NodeRef(100 + d as u64), files);
+        }
+        let rx = read(&t, file, 0, 16);
+        let start = std::time::Instant::now();
+        feed(&t, &bytes);
+        let all = &names;
+        recheck(&t, |d| {
+            let d = d as usize - 100;
+            let files = all[d * 20..][..20].iter().map(|n| &n.as_bytes()[20..]);
+            Some(list(files.collect(), 1_000_000 + d as u64 * 20, Kind::File))
+        });
+        now(&rx).unwrap();
+        println!("{} bytes in {:?}", bytes.len(), start.elapsed());
+        assert_eq!(t.fs.stats().git_index_matched, 90_000);
+    }
 }
