@@ -288,10 +288,10 @@ fix. (On macOS the agent's file system is the overlay, and its results come back
 build's end.) Without that
 fix the rename succeeds, but the build sees the directory empty under its new name; the local
 directory stays, with a line on stderr, unless the build listed it first: then it is removed
-here, as after `rm -r`. A file or link the build put in the place of a directory that stays goes
-beside it as `<name>.acola-build-<hex>`. A build that cannot live with this, or that needs
-results before it ends, takes `overlay = false`. Builds of one tree in the mode run one at a time
-on a host.
+here, as after `rm -r`. What the build put in the place of a directory that stays, or of a file in
+one, goes beside it as `<name>.acola-build-<hex>`. A build that cannot live with this, or that
+needs results before it ends, takes `overlay = false`. Builds of one tree in the mode run one at a
+time on a host.
 
 Hard links that were in the tree before the build split in this mode: when the build changes a
 file through one name, or changes its mode or times, its other names keep the old file. Hard links

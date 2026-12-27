@@ -391,7 +391,7 @@ Where the first implementation differs from V1–V12; the decisions above stand 
   opaque one hides the client's entries as well, so a live copy-back removes those there too
   (2026-12-27: until then `rm -rf gen; mkdir -p gen/sub` left the old `gen/sub/x` on the client).
   Below a directory that stays because `unionfs` renamed it (freebsd-overlay G5), nothing the
-  client has is removed.
+  client has is removed or replaced: the build's version goes beside it.
 - Where the build left an upper directory read-only or unreadable, the agent gives it the owner's
   permissions while it lists it or removes an entry, and its mode back after it (2026-12-27:
   until then the confirmation failed, and so did every later start).

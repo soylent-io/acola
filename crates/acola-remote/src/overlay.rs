@@ -532,7 +532,7 @@ fn show(rel: &[u8]) -> std::borrow::Cow<'_, str> {
 impl Report {
     /// Conflicts and client directories kept: what the build changed that did not come back.
     fn conflict_count(&self) -> usize {
-        self.conflicts.len() + self.dirs_kept.len() + self.dirs_replaced.len()
+        self.conflicts.len() + self.dirs_kept.len() + self.stayed.len()
     }
 
     /// What the user is told on stderr.
@@ -557,9 +557,9 @@ impl Report {
                 show(rel)
             )
         });
-        let dirs_replaced = self.dirs_replaced.iter().map(|rel| {
+        let stayed = self.stayed.iter().map(|rel| {
             format!(
-                "acola: {}: the build put a file or link in place of this directory, and it or one above it was renamed or removed without listing it; it stays here, the build's file is beside it",
+                "acola: {}: the build put something else here, but renamed or removed the directory here, or one above, without listing it; what was here stays, the build's version is beside it",
                 show(rel)
             )
         });
@@ -571,7 +571,7 @@ impl Report {
         });
         (conflicts.chain(failed).chain(unsupported))
             .chain(dirs_kept)
-            .chain(dirs_replaced)
+            .chain(stayed)
             .chain(stopped)
             .collect()
     }
@@ -656,9 +656,9 @@ pub struct Report {
     /// Client directories the build renamed or removed without listing them, where a rename
     /// loses a directory's content (unionfs): they stayed (change freebsd-overlay G5).
     pub dirs_kept: Vec<Vec<u8>>,
-    /// Client directories that stayed for the same reason, with the file or symlink the build
-    /// put in their place beside them.
-    pub dirs_replaced: Vec<Vec<u8>>,
+    /// What stayed for the same reason though the build put something else there, which went
+    /// beside it: such directories, and anything the client has below one.
+    pub stayed: Vec<Vec<u8>>,
     /// Stopped by a signal, with `left` results not sent (directories not counted).
     pub stopped: bool,
     pub left: usize,
@@ -802,7 +802,7 @@ impl<'a, D: Disk> Host<'a, D> {
                 d.remove(&self.paths.journal())?;
             } else {
                 let bases = |rel: &[u8]| journal.bases.get(rel).copied();
-                let (pending, aside) = self.set_dirs_aside(client, pending, &bases)?;
+                let (pending, aside) = self.set_dirs_aside(client, pending, false, &bases)?;
                 self.note_reconcile(client, &pending, &journal)?;
                 out.reconciled = self.settle(client, &pending, aside, false, &|| false)?;
                 self.note_dirs(client, &pending)?;
@@ -871,7 +871,7 @@ impl<'a, D: Disk> Host<'a, D> {
     ) -> io::Result<Report> {
         let pending = self.note_pending(bases)?;
         let bases = |rel: &[u8]| self.bases.get(rel).copied();
-        let (pending, aside) = self.set_dirs_aside(client, pending, &bases)?;
+        let (pending, aside) = self.set_dirs_aside(client, pending, true, &bases)?;
         self.settle(client, &pending, aside, true, stop)
     }
 
@@ -1044,58 +1044,70 @@ impl<'a, D: Disk> Host<'a, D> {
     }
 
     /// The pending directories over a file or symlink that `bases` does not know go beside it,
-    /// with all they hold, as [`Self::set_aside`] does with a file: the user put it there.
-    /// Returns what is pending then, and their paths.
+    /// with all they hold, as [`Self::set_aside`] does with a file: the user put it there. So do,
+    /// with `live`, those over any below a directory that stays (G5).
+    /// Returns what is pending then, and a report of what stayed.
     fn set_dirs_aside(
         &self,
         client: &mut dyn Client,
         mut pending: Vec<Pending>,
+        live: bool,
         bases: &dyn Fn(&[u8]) -> Option<Bases>,
-    ) -> io::Result<(Vec<Pending>, Vec<Vec<u8>>)> {
-        let mut moved: Vec<Vec<u8>> = Vec::new();
+    ) -> io::Result<(Vec<Pending>, Report)> {
+        let mut r = Report::default();
+        let mut moved: Option<&[u8]> = None;
+        let mut kept: Option<&[u8]> = None;
         for p in pending.iter().filter(|p| p.meta.kind == Kind::Dir) {
-            if self.was_sent(p)
-                || self.keep.above_kept_dir(&p.rel)
-                || moved.last().is_some_and(|m| is_below(&p.rel, m))
-            {
+            if self.was_sent(p) || moved.is_some_and(|m| is_below(&p.rel, m)) {
                 continue;
             }
             let now = client.stat(&p.rel)?;
+            let below_kept = kept.is_some_and(|dir| is_below(&p.rel, dir));
             if now.is_none_or(|n| n.is_dir()) {
+                // As `settle` decides it.
+                if live && p.meta.opaque && !below_kept && self.keeps_dir(&p.rel, now.as_ref()) {
+                    kept = Some(&p.rel);
+                }
+                continue;
+            }
+            if self.keep.above_kept_dir(&p.rel) {
                 continue;
             }
             let target = target_of(client, &p.rel, now)?;
             let bases = bases(&p.rel).unwrap_or(Base::Unknown.into());
-            if !bases.still(now, target.as_deref()) {
+            let still = bases.still(now, target.as_deref());
+            if !still || below_kept {
                 let aside = self.paths.in_upper(&aside_name(&p.rel));
                 self.disk.rename(&self.paths.in_upper(&p.rel), &aside)?;
-                moved.push(p.rel.clone());
+                moved = Some(&p.rel);
+                let list = if still {
+                    &mut r.stayed
+                } else {
+                    &mut r.conflicts
+                };
+                list.push(p.rel.clone());
             }
         }
-        if !moved.is_empty() {
+        if moved.is_some() {
             // What moved has no records: new entries.
             pending = self.scan()?;
         }
-        Ok((pending, moved))
+        Ok((pending, r))
     }
 
-    /// Each pending entry by V6's table, parents first, with `aside` the conflicts found before
-    /// ([`Self::set_dirs_aside`]). With `live`, an opaque directory removes
+    /// Each pending entry by V6's table, parents first, with `r` the report of
+    /// [`Self::set_dirs_aside`] before it. With `live`, an opaque directory removes
     /// the local entries it hides; a reconcile has no bases for them, keeps them and takes the
     /// mark off, so the build sees them as the client has them.
     fn settle(
         &mut self,
         client: &mut dyn Client,
         pending: &[Pending],
-        aside: Vec<Vec<u8>>,
+        mut r: Report,
         live: bool,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Report> {
         let d = self.disk;
-        let mut r = Report {
-            conflicts: aside,
-            ..Report::default()
-        };
         // Hard links: the first name sent, by inode.
         let mut first: HashMap<(u64, u64), Vec<u8>> = HashMap::new();
         for (i, p) in pending.iter().enumerate() {
@@ -1161,13 +1173,9 @@ impl<'a, D: Disk> Host<'a, D> {
                     let bases = self.bases.get(&p.rel).copied();
                     let j = self.judge(client, p, bases.unwrap_or(Base::Unknown.into()))?;
                     let now = j.now.as_ref();
-                    let dir_stays = self.keeps_dir(&p.rel, now)
-                        || (below_kept && now.is_some_and(Seen::is_dir));
-                    let verdict = if dir_stays {
-                        Verdict::Conflict
-                    } else {
-                        j.verdict
-                    };
+                    let stays =
+                        !j.same && (self.keeps_dir(&p.rel, now) || (below_kept && now.is_some()));
+                    let verdict = if stays { Verdict::Conflict } else { j.verdict };
                     match verdict {
                         Verdict::Drop => {
                             r.dropped += 1;
@@ -1192,8 +1200,8 @@ impl<'a, D: Disk> Host<'a, D> {
                             put
                         }
                         Verdict::Conflict => {
-                            if dir_stays {
-                                r.dirs_replaced.push(p.rel.clone());
+                            if stays {
+                                r.stayed.push(p.rel.clone());
                             } else {
                                 r.conflicts.push(p.rel.clone());
                             }

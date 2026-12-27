@@ -132,8 +132,9 @@ Linux.
 ### Requirement: Directories renamed under unionfs
 On a FreeBSD build host a build's removal of a directory the client has SHALL come back only
 where the build listed that directory in the session; otherwise the local directory SHALL stay,
-with a line on stderr that names it. A file or symlink the build put in the place of a directory
-that stays SHALL go beside it as `<name>.acola-build-<hex>`.
+with a line on stderr that names it. What the build put in the place of a directory that
+stays, or in a session that was not interrupted in the place of a file in one, SHALL go beside it
+as `<name>.acola-build-<hex>`.
 
 #### Scenario: Renamed directory
 - **WHEN** a build in the mode on a FreeBSD host renames a directory of the client's tree without
@@ -145,6 +146,11 @@ that stays SHALL go beside it as `<name>.acola-build-<hex>`.
   listing it, and writes a file under its old name
 - **THEN** the local directory stays with its files, the build's file is beside it, and stderr
   names the directory
+
+#### Scenario: File in a renamed directory made again
+- **WHEN** a build in the mode on a FreeBSD host renames a directory of the client's tree without
+  listing it, makes it again, and writes a file in it that the local directory has too
+- **THEN** the local file stays, the build's file is beside it, and stderr names the file
 
 #### Scenario: Removed directory
 - **WHEN** a build in the mode on a FreeBSD host runs `rm -r` on a directory of the client's tree

@@ -1818,9 +1818,9 @@ fn a_file_over_a_renamed_directory_goes_beside_it() {
         }
         assert_eq!(c.get("gone"), Some(&b"new"[..]), "{kind:?}");
         assert_eq!(c.get("gone/g"), None, "{kind:?}");
-        assert_eq!(r.dirs_replaced, [b"keepme/sub".to_vec(), b"ld".to_vec()]);
+        assert_eq!(r.stayed, [b"keepme/sub".to_vec(), b"ld".to_vec()]);
         assert!(r.conflicts.is_empty(), "{kind:?}: {r:?}");
-        let said = "ld: the build put a file or link in place of this directory";
+        let said = "ld: the build put something else here";
         assert!(r.lines().iter().any(|l| l.contains(said)), "{kind:?}");
         c.bye();
         h.confirm().unwrap();
@@ -1841,9 +1841,54 @@ fn a_reconciled_file_over_a_renamed_directory_goes_beside_it() {
         let r = h.start(&mut c, true, true).unwrap().reconciled;
         assert_eq!(c.get("ld/sub/l"), Some(&b"l"[..]), "{kind:?}: {r:?}");
         assert_eq!(set_aside(&c, "ld"), [(String::new(), &b"new"[..])]);
-        assert_eq!(r.dirs_replaced, [b"ld".to_vec()], "{kind:?}");
+        assert_eq!(r.stayed, [b"ld".to_vec()], "{kind:?}");
         assert!(r.conflicts.is_empty(), "{kind:?}: {r:?}");
     }
+}
+
+/// Below a renamed directory the build made again, a client file stays where the build put
+/// something else; its version, a whole directory too, goes beside it.
+#[test]
+fn files_in_a_renamed_directory_stay() {
+    let d = FakeDisk::default();
+    let old: &[(&str, &[u8])] = &[
+        ("ld/f", b"mine"),
+        ("ld/g", b"mine"),
+        ("ld/s", b"mine"),
+        ("other/f", b"old"),
+    ];
+    let mut c = FakeClient::with(&d, old);
+    c.edit("ld/same", b"same");
+    let first = c.files.clone();
+    let none = |_: &[u8]| false;
+    let mut h = Host::new(&d, paths(), keep());
+    h.guard_dirs(&none);
+    h.start(&mut c, true, true).unwrap();
+    // mv ld x; mkdir ld; echo new > ld/f; mkdir -p ld/g/t; echo x > ld/g/t/x; ln -s new ld/s
+    d.build_entry(&up("ld"), Kind::Dir, true);
+    d.build_write(&up("ld/f"), b"new");
+    d.build_write(&up("ld/g/t/x"), b"x");
+    d.build_link(&up("ld/s"), b"new");
+    d.build_write(&up("ld/new"), b"new");
+    // A directory that was not renamed takes the build's file.
+    d.build_write(&up("other/f"), b"new");
+    let r = h.copy_back(&mut c, &|rel| tree_base(&first, rel)).unwrap();
+    for f in ["ld/f", "ld/g", "ld/s"] {
+        assert_eq!(c.get(f), Some(&b"mine"[..]), "{f}: {r:?}");
+    }
+    assert_eq!(set_aside(&c, "ld/f"), [(String::new(), &b"new"[..])]);
+    assert_eq!(set_aside(&c, "ld/g"), [("/t/x".into(), &b"x"[..])]);
+    assert_eq!(set_aside(&c, "ld/s"), [(String::new(), &b"new"[..])]);
+    assert_eq!(c.get("ld/new"), Some(&b"new"[..]));
+    assert_eq!(c.get("ld/same"), Some(&b"same"[..]));
+    assert_eq!(c.get("other/f"), Some(&b"new"[..]));
+    assert_eq!(r.dirs_kept, [b"ld".to_vec()]);
+    let stayed = [&b"ld/g"[..], b"ld/f", b"ld/s"].map(<[u8]>::to_vec);
+    assert_eq!(r.stayed, stayed, "{r:?}");
+    assert!(r.conflicts.is_empty() && r.failed.is_empty(), "{r:?}");
+    c.bye();
+    h.confirm().unwrap();
+    assert!(!d.exists(&up("ld")), "nothing left in the upper layer");
 }
 
 /// A reconcile has no listings of the dead session: every such directory stays.
