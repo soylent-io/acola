@@ -40,6 +40,15 @@ fn errno(e: Errno) -> io::Error {
     io::Error::from_raw_os_error(e)
 }
 
+fn seen(a: &Attr) -> overlay::Seen {
+    overlay::Seen {
+        kind: a.kind,
+        mode: a.mode,
+        size: a.size,
+        mtime: a.mtime,
+    }
+}
+
 /// Where `rel` is: its parent directory, its name, and what is there now.
 struct Place<'r> {
     parent: Ino,
@@ -149,7 +158,7 @@ impl<'a> Replay<'a> {
         let dir = attr.kind == Kind::Dir;
         if dir {
             for (child, a) in self.children(attr.ino)? {
-                self.remove_tree(attr.ino, &[rel, b"/", &child].concat(), &a)?;
+                self.remove_tree(attr.ino, &overlay::join(rel, &child), &a)?;
             }
             self.dirs.remove(rel);
         }
@@ -308,12 +317,13 @@ impl overlay::Client for Replay<'_> {
     }
 
     fn stat(&mut self, rel: &[u8]) -> io::Result<Option<overlay::Seen>> {
-        Ok(self.attr(rel)?.map(|a| overlay::Seen {
-            kind: a.kind,
-            mode: a.mode,
-            size: a.size,
-            mtime: a.mtime,
-        }))
+        Ok(self.attr(rel)?.map(|a| seen(&a)))
+    }
+
+    fn list(&mut self, rel: &[u8]) -> io::Result<Vec<(Vec<u8>, overlay::Seen)>> {
+        let dir = self.dir(rel, false)?.ok_or_else(|| errno(libc::ENOTDIR))?;
+        let entries = self.children(dir)?.into_iter();
+        Ok(entries.map(|(name, a)| (name, seen(&a))).collect())
     }
 
     fn put(&mut self, rel: &[u8], upper: &Path, meta: &overlay::Meta) -> io::Result<()> {
@@ -384,9 +394,10 @@ impl overlay::Client for Replay<'_> {
         };
         self.dirs.insert(rel.to_vec(), ino);
         if let Some(only) = only {
+            let only: HashSet<&[u8]> = only.iter().map(|n| &n[..]).collect();
             for (child, a) in self.children(ino)? {
-                if !only.contains(&child) {
-                    self.remove_tree(ino, &[rel, b"/", &child].concat(), &a)?;
+                if !only.contains(&child[..]) {
+                    self.remove_tree(ino, &overlay::join(rel, &child), &a)?;
                 }
             }
         }

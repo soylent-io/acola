@@ -353,6 +353,11 @@ struct Node {
 }
 
 impl Node {
+    fn base(&self) -> crate::overlay::Base {
+        use crate::overlay::Base;
+        self.first.map_or(Base::Absent, Base::Present)
+    }
+
     /// Drops the staged content once nothing can reach it: no names, handles or lookups.
     fn drop_if_unused(&mut self) {
         if self.names.is_empty() && self.opens == 0 && self.lookups == 0 {
@@ -1102,14 +1107,33 @@ impl Fs {
     pub fn base_of(&self, rel: &[u8]) -> crate::overlay::Base {
         use crate::overlay::Base;
         let s = self.lock();
-        match s
-            .ino_at(rel)
-            .map(|ino| s.nodes.get(&ino).and_then(|n| n.first))
-        {
-            Ok(Some(seen)) => Base::Present(seen),
-            Ok(None) => Base::Absent,
+        match s.ino_at(rel) {
+            Ok(ino) => s.nodes.get(&ino).map_or(Base::Absent, Node::base),
             Err(base) => base,
         }
+    }
+
+    /// The entries below the directory `rel` that the listings held name, each with its base as
+    /// [`Fs::base_of`] has it.
+    pub fn known_below(&self, rel: &[u8]) -> Vec<(Vec<u8>, crate::overlay::Base)> {
+        let s = self.lock();
+        let Ok(top) = s.ino_at(rel) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut dirs = vec![(rel.to_vec(), top)];
+        while let Some((dir, ino)) = dirs.pop() {
+            let listing = s.nodes.get(&ino).and_then(|n| n.listing.as_ref());
+            for (name, child) in listing.iter().flat_map(|l| &l.entries) {
+                let path = crate::overlay::join(&dir, name);
+                let node = &s.nodes[child];
+                if node.kind == Kind::Dir {
+                    dirs.push((path.clone(), *child));
+                }
+                out.push((path, node.base()));
+            }
+        }
+        out
     }
 
     /// Whether the kernel opened the client's directory at `rel` in this session, as every

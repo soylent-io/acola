@@ -3,7 +3,7 @@
 //! scan of the upper layer with its verdicts (V3, V6), and the removal after a confirmed
 //! copy-back. Disk access goes through [`Disk`], so tests can drop unsynced writes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -100,10 +100,7 @@ impl Keep {
 
     /// Whether an output directory is below `rel`.
     fn above_kept_dir(&self, rel: &[u8]) -> bool {
-        self.dirs.iter().any(|d| {
-            d.strip_prefix(rel)
-                .is_some_and(|r| r.first() == Some(&b'/'))
-        })
+        self.dirs.iter().any(|d| is_below(d, rel))
     }
 
     /// Whether `rel` is in an output directory (not a file glob).
@@ -113,7 +110,7 @@ impl Keep {
 }
 
 /// `a`, `a/b`, `a/b/c` for `a/b/c`.
-fn prefixes(rel: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn prefixes(rel: &[u8]) -> impl Iterator<Item = &[u8]> {
     rel.iter()
         .enumerate()
         .filter(|&(_, &b)| b == b'/')
@@ -121,7 +118,14 @@ fn prefixes(rel: &[u8]) -> impl Iterator<Item = &[u8]> {
         .chain(std::iter::once(rel))
 }
 
-fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
+/// Whether `rel` is below the directory `dir`.
+pub(crate) fn is_below(rel: &[u8], dir: &[u8]) -> bool {
+    rel.strip_prefix(dir)
+        .is_some_and(|r| r.first() == Some(&b'/'))
+}
+
+/// `name` in the directory `dir`, both from the tree root.
+pub fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
     if dir.is_empty() {
         name.to_vec()
     } else {
@@ -153,7 +157,8 @@ pub struct Meta {
     /// Device and inode, for hard links.
     pub id: (u64, u64),
     pub nlink: u64,
-    /// A directory with `user.overlay.opaque` (overlayfs) or `UF_OPAQUE` (unionfs).
+    /// A directory with `user.overlay.opaque` (overlayfs) or `UF_OPAQUE` (unionfs). In a scan
+    /// also one below it, which has no mark of its own but hides the client's entries too.
     pub opaque: bool,
 }
 
@@ -210,6 +215,12 @@ impl PartialEq for Seen {
 
 impl Eq for Seen {}
 
+impl Seen {
+    fn is_dir(&self) -> bool {
+        self.kind == acola_proto::Kind::Dir
+    }
+}
+
 /// What the client had at a path when the build changed it (V4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Base {
@@ -254,7 +265,25 @@ impl From<Base> for Bases {
 
 impl Bases {
     fn still(self, now: Option<Seen>, target: Option<&[u8]>) -> bool {
-        self.base.still(now, target) || self.sent.is_some_and(|b| b.still(now, target))
+        self.any(|b| b.still(now, target))
+    }
+
+    fn any(self, f: impl Fn(Base) -> bool) -> bool {
+        f(self.base) || self.sent.is_some_and(f)
+    }
+
+    /// Whether the client may have a directory there.
+    fn has_dir(self) -> bool {
+        self.any(|b| matches!(b, Base::Present(s) if s.is_dir()))
+    }
+
+    /// Whether it may have something else there: a file or a symlink.
+    fn has_other(self) -> bool {
+        self.any(|b| match b {
+            Base::Present(s) => !s.is_dir(),
+            Base::Link(_) => true,
+            Base::Absent | Base::Unknown => false,
+        })
     }
 }
 
@@ -330,6 +359,8 @@ pub trait Client {
     fn stat(&mut self, rel: &[u8]) -> io::Result<Option<Seen>>;
     /// The target of the client's symlink at `rel`.
     fn link_target(&mut self, rel: &[u8]) -> io::Result<Vec<u8>>;
+    /// The entries of the client's directory at `rel`.
+    fn list(&mut self, rel: &[u8]) -> io::Result<Vec<(Vec<u8>, Seen)>>;
     /// Copies the upper entry at `upper` (a file, a symlink or a whiteout) back to `rel`.
     fn put(&mut self, rel: &[u8], upper: &Path, meta: &Meta) -> io::Result<()>;
     /// Gives the client's file at `rel` the permission bits `mode`.
@@ -343,9 +374,18 @@ pub trait Client {
 
 /// Whether the client has a directory at `rel`.
 fn client_dir(client: &mut dyn Client, rel: &[u8]) -> io::Result<bool> {
-    Ok(client
-        .stat(rel)?
-        .is_some_and(|s| s.kind == acola_proto::Kind::Dir))
+    Ok(client.stat(rel)?.is_some_and(|s| s.is_dir()))
+}
+
+/// The target of the client's symlink at `rel`, where `now` is one.
+fn target_of(
+    client: &mut dyn Client,
+    rel: &[u8],
+    now: Option<Seen>,
+) -> io::Result<Option<Vec<u8>>> {
+    now.filter(|n| n.kind == acola_proto::Kind::Symlink)
+        .map(|_| client.link_target(rel))
+        .transpose()
 }
 
 /// An upper entry outside host outputs: a result not yet back on the client.
@@ -410,6 +450,14 @@ fn put_version(p: &mut Vec<u8>, base: Base) {
 }
 
 impl Journal {
+    /// The records of what is below the directory `dir`.
+    fn below(&self, dir: &[u8]) -> impl Iterator<Item = (&Vec<u8>, &Bases)> {
+        let prefix = join(dir, b"");
+        self.bases
+            .range(prefix.clone()..)
+            .take_while(move |(rel, _)| rel.starts_with(&prefix))
+    }
+
     /// Reads records up to the first torn or corrupt one, which a power loss may leave last.
     pub fn parse(mut b: &[u8]) -> Journal {
         let mut j = Journal::default();
@@ -626,6 +674,9 @@ pub struct Started {
 /// Whether the kernel listed the client's directory at a path in this session.
 pub type Listed<'a> = &'a dyn Fn(&[u8]) -> bool;
 
+/// What this session knows of the client's entries below a directory, each with its base.
+pub type Below<'a> = &'a dyn Fn(&[u8]) -> Vec<(Vec<u8>, Base)>;
+
 /// The mode's host state for one session.
 pub struct Host<'a, D: Disk> {
     disk: &'a D,
@@ -641,6 +692,7 @@ pub struct Host<'a, D: Disk> {
     /// Where a rename loses a directory's content (unionfs): whether the kernel listed a
     /// directory in this session. None where every removal of a directory is one (overlayfs).
     listed: Option<Listed<'a>>,
+    below: Below<'a>,
 }
 
 impl<'a, D: Disk> Host<'a, D> {
@@ -653,7 +705,14 @@ impl<'a, D: Disk> Host<'a, D> {
             sent: HashMap::new(),
             bases: HashMap::new(),
             listed: None,
+            below: &|_| Vec::new(),
         }
+    }
+
+    /// Where the bases of what a removed directory held come from: without records of them, it
+    /// stays after an interrupt.
+    pub fn bases_below(&mut self, below: Below<'a>) {
+        self.below = below;
     }
 
     /// A whiteout or an opaque directory over a client directory comes back only where
@@ -666,8 +725,7 @@ impl<'a, D: Disk> Host<'a, D> {
     /// Whether a whiteout or an opaque directory at `rel` must leave the client's directory
     /// there as it is: unionfs renamed it, unlisted, without its entries (G5).
     fn keeps_dir(&self, rel: &[u8], now: Option<&Seen>) -> bool {
-        now.is_some_and(|s| s.kind == acola_proto::Kind::Dir)
-            && self.listed.is_some_and(|listed| !listed(rel))
+        now.is_some_and(Seen::is_dir) && self.listed.is_some_and(|listed| !listed(rel))
     }
 
     /// G3: whiteouts in directory host outputs hide nothing.
@@ -733,8 +791,10 @@ impl<'a, D: Disk> Host<'a, D> {
                 d.sync(&self.paths.upper())?;
                 d.remove(&self.paths.journal())?;
             } else {
+                let bases = |rel: &[u8]| journal.bases.get(rel).copied();
+                let (pending, aside) = self.set_dirs_aside(client, pending, &bases)?;
                 self.note_reconcile(client, &pending, &journal)?;
-                out.reconciled = self.settle(client, &pending, false, &|| false)?;
+                out.reconciled = self.settle(client, &pending, aside, false, &|| false)?;
                 self.note_dirs(client, &pending)?;
             }
         }
@@ -800,7 +860,9 @@ impl<'a, D: Disk> Host<'a, D> {
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Report> {
         let pending = self.note_pending(bases)?;
-        self.settle(client, &pending, true, stop)
+        let bases = |rel: &[u8]| self.bases.get(rel).copied();
+        let (pending, aside) = self.set_dirs_aside(client, pending, &bases)?;
+        self.settle(client, &pending, aside, true, stop)
     }
 
     /// Base records for every pending entry, for the next session's reconcile (V4).
@@ -813,12 +875,23 @@ impl<'a, D: Disk> Host<'a, D> {
         let pending = self.scan()?;
         let mut records = Vec::new();
         for p in &pending {
-            if p.meta.kind == Kind::Dir || self.was_sent(p) {
+            if self.was_sent(p) {
                 continue;
             }
             let known = self.bases.entry(p.rel.clone());
-            let known = known.or_insert_with(|| bases(&p.rel).into());
-            records.extend(base_record(&p.rel, *known));
+            let known = *known.or_insert_with(|| bases(&p.rel).into());
+            let dir = p.meta.kind == Kind::Dir;
+            if dir && !known.has_other() {
+                // It replaces nothing.
+                continue;
+            }
+            records.extend(base_record(&p.rel, known));
+            if !dir && known.has_dir() {
+                for (rel, base) in (self.below)(&p.rel) {
+                    let bases = self.bases.get(&rel).copied().unwrap_or(base.into());
+                    records.extend(base_record(&rel, bases));
+                }
+            }
         }
         if !records.is_empty() {
             self.disk.append(&self.paths.journal(), &records)?;
@@ -829,7 +902,8 @@ impl<'a, D: Disk> Host<'a, D> {
     /// Before a reconcile sends anything: the bases of each pending entry from here on, in a
     /// journal that replaces the earlier one, whose other records are of entries settled since.
     /// For an entry it sends or drops, what the client has now and the entry itself; for a
-    /// conflict, the bases the journal had, so that the client's change stays one.
+    /// conflict, the bases the journal had, so that the client's change stays one. The records
+    /// of what a removed directory held stay as they are.
     fn note_reconcile(
         &mut self,
         client: &mut dyn Client,
@@ -838,21 +912,40 @@ impl<'a, D: Disk> Host<'a, D> {
     ) -> io::Result<()> {
         let mut records = Vec::new();
         for p in pending {
-            if matches!(p.meta.kind, Kind::Dir | Kind::Other) {
-                continue;
-            }
             let old = journal.bases.get(&p.rel).copied();
-            let old = old.unwrap_or(Base::Unknown.into());
-            let j = self.judge(client, p, old)?;
-            let bases = match j.verdict {
-                Verdict::Conflict => old,
-                Verdict::Send | Verdict::Drop => Bases {
-                    base: j.now.map_or(Base::Absent, Base::Present),
-                    sent: Some(j.sent),
-                },
+            let (noted, known) = match (p.meta.kind, old) {
+                (Kind::Other, _) | (Kind::Dir, None) => continue,
+                (Kind::Dir, Some(old)) => (old, old),
+                (_, old) => {
+                    let old = old.unwrap_or(Base::Unknown.into());
+                    let j = self.judge(client, p, old)?;
+                    let taken = Bases {
+                        base: j.now.map_or(Base::Absent, Base::Present),
+                        sent: Some(j.sent),
+                    };
+                    if j.now.is_some_and(|n| n.is_dir()) {
+                        for (rel, bases) in journal.below(&p.rel) {
+                            records.extend(base_record(rel, *bases));
+                        }
+                        // The directory's own times do not count: they tell nothing of an edit
+                        // deeper in it, and change as acola removes what it holds.
+                        let same = !self.keeps_dir(&p.rel, j.now.as_ref())
+                            && old.has_dir()
+                            && unchanged_below(client, &p.rel, journal)?;
+                        // With an unknown base, `settle` finds the conflict too.
+                        match same {
+                            true => (taken, taken),
+                            false => (old, Base::Unknown.into()),
+                        }
+                    } else if j.verdict == Verdict::Conflict {
+                        (old, old)
+                    } else {
+                        (taken, taken)
+                    }
+                }
             };
-            records.extend(base_record(&p.rel, bases));
-            self.bases.insert(p.rel.clone(), bases);
+            records.extend(base_record(&p.rel, noted));
+            self.bases.insert(p.rel.clone(), known);
         }
         if !records.is_empty() {
             self.disk.put(&self.paths.journal(), &records)?;
@@ -861,11 +954,14 @@ impl<'a, D: Disk> Host<'a, D> {
     }
 
     /// After a reconcile: the directories it made or wrote into, as it left them, for a build
-    /// that removes one. Not in the journal: their times on the client are its own.
+    /// that removes one. What was there before stays the base, should the client not get them.
     fn note_dirs(&mut self, client: &mut dyn Client, pending: &[Pending]) -> io::Result<()> {
         for p in pending.iter().filter(|p| p.meta.kind == Kind::Dir) {
             if let Some(now) = client.stat(&p.rel)? {
-                self.bases.insert(p.rel.clone(), Base::Present(now).into());
+                let now = Base::Present(now);
+                (self.bases.entry(p.rel.clone()))
+                    .and_modify(|b| b.sent = Some(now))
+                    .or_insert(now.into());
             }
         }
         Ok(())
@@ -874,10 +970,7 @@ impl<'a, D: Disk> Host<'a, D> {
     /// V6's verdict on the pending file, symlink or whiteout `p`.
     fn judge(&self, client: &mut dyn Client, p: &Pending, bases: Bases) -> io::Result<Judged> {
         let now = client.stat(&p.rel)?;
-        let target = match now {
-            Some(n) if n.kind == acola_proto::Kind::Symlink => Some(client.link_target(&p.rel)?),
-            _ => None,
-        };
+        let target = target_of(client, &p.rel, now)?;
         let upper = match p.meta.kind {
             Kind::Symlink => self.disk.read_link(&self.paths.in_upper(&p.rel))?,
             _ => Vec::new(),
@@ -940,18 +1033,59 @@ impl<'a, D: Disk> Host<'a, D> {
         self.tidy()
     }
 
-    /// Each pending entry by V6's table, parents first. With `live`, an opaque directory removes
+    /// The pending directories over a file or symlink that `bases` does not know go beside it,
+    /// with all they hold, as [`Self::set_aside`] does with a file: the user put it there.
+    /// Returns what is pending then, and their paths.
+    fn set_dirs_aside(
+        &self,
+        client: &mut dyn Client,
+        mut pending: Vec<Pending>,
+        bases: &dyn Fn(&[u8]) -> Option<Bases>,
+    ) -> io::Result<(Vec<Pending>, Vec<Vec<u8>>)> {
+        let mut moved: Vec<Vec<u8>> = Vec::new();
+        for p in pending.iter().filter(|p| p.meta.kind == Kind::Dir) {
+            if self.was_sent(p)
+                || self.keep.above_kept_dir(&p.rel)
+                || moved.last().is_some_and(|m| is_below(&p.rel, m))
+            {
+                continue;
+            }
+            let now = client.stat(&p.rel)?;
+            if now.is_none_or(|n| n.is_dir()) {
+                continue;
+            }
+            let target = target_of(client, &p.rel, now)?;
+            let bases = bases(&p.rel).unwrap_or(Base::Unknown.into());
+            if !bases.still(now, target.as_deref()) {
+                let aside = self.paths.in_upper(&aside_name(&p.rel));
+                self.disk.rename(&self.paths.in_upper(&p.rel), &aside)?;
+                moved.push(p.rel.clone());
+            }
+        }
+        if !moved.is_empty() {
+            // What moved has no records: new entries.
+            pending = self.scan()?;
+        }
+        Ok((pending, moved))
+    }
+
+    /// Each pending entry by V6's table, parents first, with `aside` the conflicts found before
+    /// ([`Self::set_dirs_aside`]). With `live`, an opaque directory removes
     /// the local entries it hides; a reconcile has no bases for them, keeps them and takes the
     /// mark off, so the build sees them as the client has them.
     fn settle(
         &mut self,
         client: &mut dyn Client,
         pending: &[Pending],
+        aside: Vec<Vec<u8>>,
         live: bool,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Report> {
         let d = self.disk;
-        let mut r = Report::default();
+        let mut r = Report {
+            conflicts: aside,
+            ..Report::default()
+        };
         // Hard links: the first name sent, by inode.
         let mut first: HashMap<(u64, u64), Vec<u8>> = HashMap::new();
         for (i, p) in pending.iter().enumerate() {
@@ -967,19 +1101,28 @@ impl<'a, D: Disk> Host<'a, D> {
                 r.stopped = true;
                 break;
             }
+            // Then nothing the client has there goes (G5).
+            let below_kept = (r.dirs_kept.last()).is_some_and(|dir| is_below(&p.rel, dir));
             // What the client has afterwards, unless it kept its own.
             let mut sent = Some(p.meta.clone());
             let res = match p.meta.kind {
                 Kind::Dir => {
+                    let now = client.stat(&p.rel)?;
+                    let here = now.is_some_and(|n| n.is_dir());
                     let mut only = None;
-                    if live && p.meta.opaque {
-                        if self.keeps_dir(&p.rel, client.stat(&p.rel)?.as_ref()) {
+                    if live && p.meta.opaque && here && !below_kept {
+                        if self.keeps_dir(&p.rel, now.as_ref()) {
                             r.dirs_kept.push(p.rel.clone());
                         } else {
                             only = Some(d.names(&upper)?);
                         }
                     }
-                    let made = client.dir(&p.rel, p.meta.mode, only.as_deref());
+                    let made = if now.is_some() && !here && self.keep.above_kept_dir(&p.rel) {
+                        // acola made the output directory's parent, so it replaces nothing.
+                        Err(io::Error::from_raw_os_error(libc::ENOTDIR))
+                    } else {
+                        client.dir(&p.rel, p.meta.mode, only.as_deref())
+                    };
                     if made.is_ok()
                         && !live
                         && p.meta.opaque
@@ -994,8 +1137,12 @@ impl<'a, D: Disk> Host<'a, D> {
                     r.unsupported.push(p.rel.clone());
                     d.remove(&upper)
                 }
-                Kind::Whiteout if self.keeps_dir(&p.rel, client.stat(&p.rel)?.as_ref()) => {
-                    r.dirs_kept.push(p.rel.clone());
+                Kind::Whiteout
+                    if below_kept || self.keeps_dir(&p.rel, client.stat(&p.rel)?.as_ref()) =>
+                {
+                    if !below_kept {
+                        r.dirs_kept.push(p.rel.clone());
+                    }
                     self.bases.remove(&p.rel);
                     sent = None;
                     d.remove(&upper)
@@ -1054,14 +1201,7 @@ impl<'a, D: Disk> Host<'a, D> {
         if p.meta.kind == Kind::Whiteout {
             return d.remove(&upper);
         }
-        let mut r = [0u8; 6];
-        crate::staging::random(&mut r);
-        let aside = [
-            &p.rel[..],
-            b".acola-build-",
-            acola_proto::hex(&r).as_bytes(),
-        ]
-        .concat();
+        let aside = aside_name(&p.rel);
         let moved = self.paths.in_upper(&aside);
         d.rename(&upper, &moved)?;
         let bases = Bases {
@@ -1163,11 +1303,12 @@ impl<'a, D: Disk> Host<'a, D> {
     /// as a host output, unless an output directory holds it.
     fn scan(&self) -> io::Result<Vec<Pending>> {
         let mut out = Vec::new();
-        self.scan_dir(b"", &mut out)?;
+        self.scan_dir(b"", false, &mut out)?;
         Ok(out)
     }
 
-    fn scan_dir(&self, dir: &[u8], out: &mut Vec<Pending>) -> io::Result<()> {
+    /// `opaque` says whether `dir` hides what the client has in it.
+    fn scan_dir(&self, dir: &[u8], opaque: bool, out: &mut Vec<Pending>) -> io::Result<()> {
         let mut entries = self.disk.list(&self.paths.in_upper(dir))?;
         entries.sort();
         for e in entries {
@@ -1177,7 +1318,7 @@ impl<'a, D: Disk> Host<'a, D> {
                 self.disk.remove(&self.paths.in_upper(&rel))?;
                 continue;
             }
-            let Some(meta) = self.disk.entry_meta(&self.paths.in_upper(&rel), &e)? else {
+            let Some(mut meta) = self.disk.entry_meta(&self.paths.in_upper(&rel), &e)? else {
                 continue;
             };
             let kept = match meta.kind {
@@ -1188,12 +1329,14 @@ impl<'a, D: Disk> Host<'a, D> {
                 continue;
             }
             let is_dir = meta.kind == Kind::Dir;
+            meta.opaque |= is_dir && opaque;
+            let opaque = meta.opaque;
             out.push(Pending {
                 rel: rel.clone(),
                 meta,
             });
             if is_dir {
-                self.scan_dir(&rel, out)?;
+                self.scan_dir(&rel, opaque, out)?;
             }
         }
         Ok(())
@@ -1231,6 +1374,47 @@ impl<'a, D: Disk> Host<'a, D> {
     }
 }
 
+/// Whether each entry below the client's directory `dir` is as `journal` has it. The listings
+/// are those its removal needs, the upper ones first: each may take a round trip.
+fn unchanged_below(client: &mut dyn Client, dir: &[u8], journal: &Journal) -> io::Result<bool> {
+    let mut dirs = VecDeque::from([dir.to_vec()]);
+    while let Some(dir) = dirs.pop_front() {
+        for (name, now) in client.list(&dir)? {
+            let rel = join(&dir, &name);
+            let Some(bases) = journal.bases.get(&rel) else {
+                return Ok(false);
+            };
+            let still = if now.is_dir() {
+                bases.has_dir()
+            } else {
+                let target = target_of(client, &rel, Some(now))?;
+                bases.still(Some(now), target.as_deref())
+            };
+            if !still {
+                return Ok(false);
+            }
+            if now.is_dir() {
+                dirs.push_back(rel);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Where the build's version of `rel` goes when the client keeps its own: beside it, with the
+/// end of a long name cut off, at a UTF-8 character, as a name has at most 255 bytes.
+pub(crate) fn aside_name(rel: &[u8]) -> Vec<u8> {
+    let mut r = [0u8; 6];
+    crate::staging::random(&mut r);
+    let id = [&b".acola-build-"[..], acola_proto::hex(&r).as_bytes()].concat();
+    let name = rel.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    let mut end = rel.len().min(name + 255 - id.len());
+    while end > name && rel.get(end).is_some_and(|b| b & 0xc0 == 0x80) {
+        end -= 1;
+    }
+    [&rel[..end], &id].concat()
+}
+
 /// The names of the agent's union's temporary files in the upper layer.
 pub const UNION_TEMP: &[u8] = b".acola-union-";
 
@@ -1242,6 +1426,28 @@ fn not_found_ok<T: Default>(r: io::Result<T>) -> io::Result<T> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
         r => r,
     }
+}
+
+/// Runs `op`, which reads or changes the directory `dir` or its entries: where the build took
+/// the owner's permissions for that, with them, and takes them again after it.
+fn accessible<T>(dir: &Path, op: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    use std::os::unix::fs::PermissionsExt;
+    match op() {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let old = std::fs::symlink_metadata(dir)?.permissions();
+            let mode = std::fs::Permissions::from_mode(old.mode() | 0o700);
+            std::fs::set_permissions(dir, mode)?;
+            let done = op();
+            std::fs::set_permissions(dir, old)?;
+            done
+        }
+        r => r,
+    }
+}
+
+/// The directory that holds `p`.
+fn dir_of(p: &Path) -> &Path {
+    p.parent().unwrap_or(Path::new("."))
 }
 
 /// Whether the directory `p`, with `m` its metadata, is opaque.
@@ -1343,9 +1549,11 @@ mod unionfs {
             return Ok(false);
         };
         let name = name.as_bytes();
-        Ok(super::not_found_ok(entries(dir))?
-            .iter()
-            .any(|(n, t)| n == name && *t == DT_WHT))
+        Ok(
+            super::not_found_ok(super::accessible(dir, || entries(dir)))?
+                .iter()
+                .any(|(n, t)| n == name && *t == DT_WHT),
+        )
     }
 
     /// Removes the whiteout `p`.
@@ -1357,10 +1565,10 @@ mod unionfs {
 
     /// Removes every whiteout below `dir`.
     pub fn clear(dir: &Path) -> io::Result<()> {
-        for (name, t) in entries(dir)? {
+        for (name, t) in super::accessible(dir, || entries(dir))? {
             let p = dir.join(OsStr::from_bytes(&name));
             match t {
-                DT_WHT => remove(&p)?,
+                DT_WHT => super::accessible(dir, || remove(&p))?,
                 libc::DT_DIR => clear(&p)?,
                 _ => {}
             }
@@ -1392,7 +1600,7 @@ impl Disk for RealDisk {
         f.write_all(data)?;
         f.sync_all()?;
         std::fs::rename(&tmp, p)?;
-        sync_dir(p.parent().unwrap_or(Path::new(".")))
+        sync_dir(dir_of(p))
     }
 
     fn append(&self, p: &Path, data: &[u8]) -> io::Result<()> {
@@ -1406,18 +1614,19 @@ impl Disk for RealDisk {
     }
 
     fn remove(&self, p: &Path) -> io::Result<()> {
-        let r = match std::fs::symlink_metadata(p) {
-            Ok(m) if m.is_dir() => std::fs::remove_dir(p),
-            Ok(_) => std::fs::remove_file(p),
-            #[cfg(target_os = "freebsd")]
-            Err(e) if e.kind() == io::ErrorKind::NotFound => unionfs::remove(p),
-            Err(e) => Err(e),
-        };
-        not_found_ok(r)
+        not_found_ok(accessible(dir_of(p), || {
+            match std::fs::symlink_metadata(p) {
+                Ok(m) if m.is_dir() => std::fs::remove_dir(p),
+                Ok(_) => std::fs::remove_file(p),
+                #[cfg(target_os = "freebsd")]
+                Err(e) if e.kind() == io::ErrorKind::NotFound => unionfs::remove(p),
+                Err(e) => Err(e),
+            }
+        }))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        std::fs::rename(from, to)
+        accessible(dir_of(from), || std::fs::rename(from, to))
     }
 
     fn mkdir_all(&self, p: &Path) -> io::Result<()> {
@@ -1439,19 +1648,19 @@ impl Disk for RealDisk {
             return self.remove(p);
         };
         if !m.is_dir() {
-            return std::fs::remove_file(p);
+            return accessible(dir_of(p), || std::fs::remove_file(p));
         }
         // The overlay leaves `work/work` with mode 000.
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
         for name in self.names(p)? {
             self.remove_all(&p.join(OsStr::from_bytes(&name)))?;
         }
-        std::fs::remove_dir(p)
+        accessible(dir_of(p), || std::fs::remove_dir(p))
     }
 
     fn list(&self, dir: &Path) -> io::Result<Vec<Entry>> {
         #[cfg(target_os = "freebsd")]
-        let entries = unionfs::entries(dir).map(|v| {
+        let entries = accessible(dir, || unionfs::entries(dir)).map(|v| {
             v.into_iter()
                 .map(|(name, t)| Entry {
                     name,
@@ -1461,7 +1670,7 @@ impl Disk for RealDisk {
         });
         // An overlayfs whiteout is a device: only its `rdev` tells, and `meta` reads that.
         #[cfg(not(target_os = "freebsd"))]
-        let entries = std::fs::read_dir(dir).and_then(|r| {
+        let entries = accessible(dir, || std::fs::read_dir(dir)).and_then(|r| {
             r.map(|e| {
                 Ok(Entry {
                     name: e?.file_name().into_vec(),
@@ -1475,7 +1684,8 @@ impl Disk for RealDisk {
 
     fn meta(&self, p: &Path) -> io::Result<Option<Meta>> {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
-        let Some(m) = not_found_ok(std::fs::symlink_metadata(p).map(Some))? else {
+        let m = accessible(dir_of(p), || std::fs::symlink_metadata(p));
+        let Some(m) = not_found_ok(m.map(Some))? else {
             #[cfg(target_os = "freebsd")]
             if unionfs::is_whiteout(p)? {
                 return Ok(Some(Meta::WHITEOUT));
@@ -1511,20 +1721,9 @@ impl Disk for RealDisk {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::fd::AsFd;
-            use std::os::unix::fs::PermissionsExt;
-            let f = std::fs::File::open(dir)?;
-            match crate::xattr::set_opaque(f.as_fd(), on) {
-                // The build may leave a directory read-only.
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    let old = f.metadata()?.permissions();
-                    let mode = old.mode() | 0o200;
-                    f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-                    let set = crate::xattr::set_opaque(f.as_fd(), on);
-                    f.set_permissions(old)?;
-                    set
-                }
-                r => r,
-            }
+            accessible(dir, || {
+                crate::xattr::set_opaque(std::fs::File::open(dir)?.as_fd(), on)
+            })
         }
         #[cfg(target_os = "freebsd")]
         {

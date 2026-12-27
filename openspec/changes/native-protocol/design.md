@@ -1021,7 +1021,8 @@ Scheduling:
   destroys content or touches it (placing a file over a name, a rewrite in place, an UNLINK, a
   RENAME over a name, a SETATTR with a size or times), the file at the name must be the same object
   (file id and birth time, D3) with the recorded mtime and size; ctime is not compared, as the
-  applier's own renames and links change it. A file the agent was never shown counts as changed:
+  applier's own renames and links change it. A symlink there must be an object the agent was
+  shown or the applier made. A file the agent was never shown counts as changed:
   the build reaches a file only through a listing or a lookup, while an editor that saves to a new
   file and renames it leaves one. This relies on the agent listing every directory it serves in the
   session; the M2 metadata cache (`GetDir.cached`) must revisit it. A changed file stays; the

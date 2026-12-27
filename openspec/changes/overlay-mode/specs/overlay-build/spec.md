@@ -50,6 +50,15 @@ local tree is what the next build sees.
   name
 - **THEN** locally the file is gone and the directory holds only what the build put there
 
+#### Scenario: A directory made again with directories in it
+- **WHEN** the tree has `gen/sub/x`, and the build runs `rm -rf gen; mkdir -p gen/sub`
+- **THEN** locally `gen/sub` is there and empty
+
+#### Scenario: A read-only directory
+- **WHEN** the build leaves a new directory with files in it at mode 0555
+- **THEN** it comes back with its files and mode, nothing of it stays in the upper layer, and the
+  next build starts
+
 #### Scenario: A local edit after the build is seen
 - **WHEN** the build rewrites `gen.h`, the user then edits `gen.h` locally, and builds again
 - **THEN** the second build reads the user's `gen.h`
@@ -89,6 +98,18 @@ repeatable.
   builds again
 - **THEN** the local edit stays, the build's file is set aside beside it, and acola reports a
   conflict
+
+#### Scenario: Local change in a directory the build removed
+- **WHEN** a build is interrupted after it removed the directory `d`, the user edits `d/sub/f` in
+  place or makes a file in `d`, and builds again
+- **THEN** `d` stays as the user has it, and acola reports a conflict
+
+#### Scenario: Local change where the build made a directory
+- **WHEN** a build is interrupted after it replaced the file `gen` with a directory, or wrote into
+  the directory `gen`, and the user edits the file or replaces the directory with a symlink, and
+  builds again
+- **THEN** the local `gen` stays, the build's directory is set aside beside it, and acola reports
+  a conflict
 
 #### Scenario: Results changed again after a reconcile
 - **WHEN** a build is interrupted, and the next build changes the same files again and is

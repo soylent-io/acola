@@ -104,6 +104,13 @@ struct Nodes {
     mounts: HashMap<Link, NodeRef>,
 }
 
+impl Nodes {
+    /// The record of the object `st` (file id and birth time, D3).
+    fn object(&self, st: &Stat) -> Option<&Node> {
+        (self.map.get(&NodeRef(st.ino))).filter(|n| same_birth(n.birth, st.birth))
+    }
+}
+
 /// The local tree: its root and the node table.
 pub struct Tree {
     root: OwnedFd,
@@ -309,12 +316,14 @@ impl Tree {
     /// False for an object never recorded: the build cannot have seen it.
     pub fn unchanged(&self, st: &Stat) -> bool {
         let nodes = self.nodes.read().unwrap();
-        nodes.map.get(&NodeRef(st.ino)).is_some_and(|n| {
-            same_birth(n.birth, st.birth)
-                && n.seen
-                    .zip(seen_of(st))
-                    .is_some_and(|(a, b)| a.same_content(&b))
-        })
+        let seen = nodes.object(st).and_then(|n| n.seen);
+        seen.zip(seen_of(st))
+            .is_some_and(|(a, b)| a.same_content(&b))
+    }
+
+    /// Whether a listing, a lookup or the applier recorded the object `st` (D3's identity).
+    pub fn known(&self, st: &Stat) -> bool {
+        self.nodes.read().unwrap().object(st).is_some()
     }
 
     /// Forgets that `name` in `parent` names `node`, after an unlink or a rename.

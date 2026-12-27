@@ -2306,6 +2306,54 @@ fn an_unlink_of_a_file_changed_here_is_refused() {
     assert_ne!(st.mtime, MTIME);
 }
 
+/// `rm` of a file or symlink that is another symlink here by now: refused; of the symlink the
+/// build saw, or made: not.
+#[test]
+fn an_unlink_of_a_symlink_put_here_is_refused() {
+    use std::os::unix::fs::symlink;
+    let t = TempDir::new();
+    let p = t.path();
+    write(&p.join("file"), "old");
+    symlink("old", p.join("link")).unwrap();
+    symlink("old", p.join("same")).unwrap();
+    let (tree, mut a) = applier(&t);
+    let root = tree.root();
+    // Lists them all.
+    node(&tree, root, "same");
+    for n in ["file", "link"] {
+        // Moved, not removed: its file id is not reused.
+        fs::rename(p.join(n), p.join(format!("{n}.old"))).unwrap();
+        symlink("mine", p.join(n)).unwrap();
+    }
+    a.journal(unlink(1, root, "file"));
+    a.journal(unlink(2, root, "link"));
+    a.journal(unlink(3, root, "same"));
+    a.journal(Op {
+        seq: 4,
+        kind: OpKind::Symlink {
+            parent: root,
+            name: b"made".to_vec(),
+            object: NodeRef::remote(1),
+            target: b"x".to_vec(),
+        },
+    });
+    a.journal(unlink(5, root, "made"));
+    let failures = a.finish().to_vec();
+    let got: Vec<_> = failures.iter().map(|f| &f.detail[..]).collect();
+    assert_eq!(
+        got,
+        [
+            "file: changed here during the build; kept",
+            "link: changed here during the build; kept"
+        ]
+    );
+    for n in ["file", "link"] {
+        assert_eq!(fs::read_link(p.join(n)).unwrap(), Path::new("mine"));
+    }
+    assert!(fs::symlink_metadata(p.join("same")).is_err());
+    assert!(fs::symlink_metadata(p.join("made")).is_err());
+}
+
 /// A rewrite in place of a hard-linked file edited here: refused before anything is written;
 /// the build's version goes beside it.
 #[test]

@@ -205,11 +205,19 @@ impl Disk for FakeDisk {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let mut s = self.op()?;
         touch_parent(&mut s, from);
-        let n = s
-            .cur
-            .remove(from)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        s.cur.insert(to.into(), n);
+        if !s.cur.contains_key(from) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let moved: Vec<_> = s.cur.extract_if(.., |k, _| k.starts_with(from)).collect();
+        for (k, n) in moved {
+            let rest = k.strip_prefix(from).unwrap();
+            // Joining an empty path would add a slash.
+            let k = match rest.as_os_str().is_empty() {
+                true => to.to_path_buf(),
+                false => to.join(rest),
+            };
+            s.cur.insert(k, n);
+        }
         Ok(())
     }
 
@@ -386,6 +394,18 @@ impl Client for FakeClient {
         Ok(self.files[rel].data.clone())
     }
 
+    fn list(&mut self, rel: &[u8]) -> io::Result<Vec<(Vec<u8>, Seen)>> {
+        let prefix = [rel, b"/"].concat();
+        let below =
+            (self.files.keys().chain(&self.dirs)).filter_map(|k| k.strip_prefix(&prefix[..]));
+        let names: std::collections::BTreeSet<Vec<u8>> = below
+            .map(|k| k.split(|&b| b == b'/').next().unwrap().to_vec())
+            .collect();
+        (names.into_iter())
+            .map(|n| Ok((n.clone(), self.stat(&[&prefix, &n[..]].concat())?.unwrap())))
+            .collect()
+    }
+
     fn put(&mut self, rel: &[u8], upper: &Path, meta: &Meta) -> io::Result<()> {
         if let Some(n) = &mut self.puts_left {
             if *n == 0 {
@@ -399,7 +419,8 @@ impl Client for FakeClient {
                 self.remove_tree(rel);
             }
             Kind::File | Kind::Symlink => {
-                let data = self.disk.data(upper).expect("upper file");
+                let data = (self.disk.data(upper)).or_else(|| std::fs::read(upper).ok());
+                let data = data.expect("upper file");
                 let kind = if meta.kind == Kind::File {
                     K::File
                 } else {
@@ -418,6 +439,7 @@ impl Client for FakeClient {
                     },
                     data,
                 };
+                self.remove_tree(rel);
                 self.files.insert(rel.to_vec(), f);
             }
             _ => unreachable!(),
@@ -442,16 +464,19 @@ impl Client for FakeClient {
     }
 
     fn dir(&mut self, rel: &[u8], _mode: u32, only: Option<&[Vec<u8>]>) -> io::Result<()> {
+        self.files.remove(rel);
         self.dirs.insert(rel.to_vec());
         if let Some(only) = only {
             let prefix = [rel, b"/"].concat();
-            self.files.retain(|k, _| {
+            let stays = |k: &Vec<u8>| {
                 let Some(rest) = k.strip_prefix(&prefix[..]) else {
                     return true;
                 };
                 let first = rest.split(|&b| b == b'/').next().unwrap();
                 only.iter().any(|o| o == first)
-            });
+            };
+            self.files.retain(|k, _| stays(k));
+            self.dirs.retain(stays);
         }
         Ok(())
     }
@@ -717,13 +742,8 @@ fn an_interrupted_copy_back_is_reconciled() {
     assert_eq!(c.get("same"), Some(&b"same by the build"[..]));
     assert_eq!(c.get("new"), Some(&b"new by the build"[..]));
     assert_eq!(c.get("edited"), Some(&b"the user's edit"[..]));
-    let aside: Vec<_> = c
-        .files
-        .iter()
-        .filter(|(k, _)| k.starts_with(b"edited.acola-build-"))
-        .map(|(_, f)| f.data.clone())
-        .collect();
-    assert_eq!(aside, [b"edited by the build".to_vec()]);
+    let aside = set_aside(&c, "edited");
+    assert_eq!(aside, [(String::new(), &b"edited by the build"[..])]);
     assert!(!d.exists(&up("edited")), "no longer hides the edit");
     c.bye();
     h.confirm().unwrap();
@@ -737,16 +757,13 @@ fn an_interrupted_copy_back_is_reconciled() {
 /// client's files as it saw them: what the bases come from.
 fn interrupted_build(d: &FakeDisk, c: &mut FakeClient) -> BTreeMap<Vec<u8>, File> {
     let first = c.files.clone();
-    let mut h = Host::new(d, paths(), keep());
-    h.start(c, true, true).unwrap();
-    d.build_write(&up("old"), b"old 1");
-    d.build_write(&up("new"), b"new 1");
-    d.build_write(&up("extra"), b"extra 1");
-    d.build_link(&up("ln"), b"v1");
-    d.build_entry(&up("gone"), Kind::Whiteout, false);
-    h.note_bases(&|rel| base_in(&first, rel)).unwrap();
-    drop(h);
-    d.restart();
+    interrupted(d, c, |d| {
+        d.build_write(&up("old"), b"old 1");
+        d.build_write(&up("new"), b"new 1");
+        d.build_write(&up("extra"), b"extra 1");
+        d.build_link(&up("ln"), b"v1");
+        d.build_entry(&up("gone"), Kind::Whiteout, false);
+    });
     first
 }
 
@@ -1743,6 +1760,28 @@ fn a_directory_renamed_under_unionfs_stays() {
     assert!(!d.exists(&up("ld")), "the whiteout went");
 }
 
+/// What is in a renamed directory stays too, though the build made a directory of the same name
+/// in the new one, or removed a file of its own there.
+#[test]
+fn what_a_renamed_directory_held_stays() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[("ld/sub/l", b"l"), ("ld/tmp", b"t")]);
+    let first = c.files.clone();
+    // The build listed `sub` before it renamed `ld`.
+    let listed = |rel: &[u8]| rel == b"ld/sub";
+    let mut h = Host::new(&d, paths(), keep());
+    h.guard_dirs(&listed);
+    h.start(&mut c, true, true).unwrap();
+    // mv ld x; mkdir -p ld/sub; touch ld/sub/new ld/tmp; rm ld/tmp
+    d.build_entry(&up("ld"), Kind::Dir, true);
+    d.build_write(&up("ld/sub/new"), b"new");
+    d.build_entry(&up("ld/tmp"), Kind::Whiteout, false);
+    let r = h.copy_back(&mut c, &|rel| tree_base(&first, rel)).unwrap();
+    assert_eq!(r.dirs_kept, [b"ld".to_vec()], "{r:?}");
+    let have: Vec<_> = c.files.keys().map(|k| String::from_utf8_lossy(k)).collect();
+    assert_eq!(have, ["ld/sub/l", "ld/sub/new", "ld/tmp"]);
+}
+
 /// A reconcile has no listings of the dead session: every such directory stays.
 #[test]
 fn a_reconcile_keeps_directories_under_unionfs() {
@@ -1784,6 +1823,328 @@ fn without_the_guard_removed_directories_go() {
     for f in ["ld/sub/l", "keepme/f", "gone/g", "fresh/h"] {
         assert!(c.get(f).is_none(), "{f}");
     }
+}
+
+/// The base of `rel`, a directory where files are below it.
+fn tree_base(files: &BTreeMap<Vec<u8>, File>, rel: &[u8]) -> Base {
+    let prefix = [rel, b"/"].concat();
+    match base_in(files, rel) {
+        Base::Absent if files.keys().any(|k| k.starts_with(&prefix)) => dir_base(rel),
+        base => base,
+    }
+}
+
+/// What is below `dir` in `files`, directories too, as [`Host::bases_below`] wants it.
+fn known_in(files: &BTreeMap<Vec<u8>, File>, dir: &[u8]) -> Vec<(Vec<u8>, Base)> {
+    let paths = files.keys().flat_map(|k| prefixes(k));
+    let mut out: Vec<_> = paths
+        .filter(|p| is_below(p, dir))
+        .map(|p| (p.to_vec(), tree_base(files, p)))
+        .collect();
+    out.dedup_by(|a, b| a.0 == b.0);
+    out
+}
+
+/// A session of the mode interrupted after `build`, with the client's versions as it saw them.
+fn interrupted(d: &FakeDisk, c: &mut FakeClient, build: impl FnOnce(&FakeDisk)) {
+    let first = c.files.clone();
+    let below = |rel: &[u8]| known_in(&first, rel);
+    let mut h = Host::new(d, paths(), keep());
+    h.bases_below(&below);
+    h.start(c, true, true).unwrap();
+    build(d);
+    h.note_bases(&|rel| tree_base(&first, rel)).unwrap();
+    drop(h);
+    d.restart();
+}
+
+/// The build's versions set aside beside `rel` and below them, by the path after the id.
+fn set_aside<'a>(c: &'a FakeClient, rel: &str) -> Vec<(String, &'a [u8])> {
+    let prefix = format!("{rel}.acola-build-");
+    (c.files.iter())
+        .filter_map(|(k, f)| {
+            let rest = std::str::from_utf8(k).unwrap().strip_prefix(&prefix)?;
+            Some((rest[12..].to_string(), &f.data[..]))
+        })
+        .collect()
+}
+
+/// A build replaced a file, or a directory's entry, with a directory: it comes back over the
+/// file the build saw; a file or symlink the user put there since stays, the directory beside it.
+#[test]
+fn a_directory_over_a_local_change_is_set_aside() {
+    for (was_dir, edit) in [
+        (false, None),
+        (false, Some(K::File)),
+        (true, Some(K::Symlink)),
+    ] {
+        let case = format!("was_dir={was_dir} edit={edit:?}");
+        let d = FakeDisk::default();
+        let old: &[(&str, &[u8])] = if was_dir {
+            &[("gen/old", b"old")]
+        } else {
+            &[("gen", b"old")]
+        };
+        let mut c = FakeClient::with(&d, old);
+        interrupted(&d, &mut c, |d| {
+            d.build_entry(&up("gen"), Kind::Dir, !was_dir);
+            d.build_write(&up("gen/sub/x"), b"x");
+        });
+        match edit {
+            Some(K::File) => c.edit("gen", b"the user's edit"),
+            Some(_) => {
+                c.remove_tree(b"gen");
+                c.files.insert(b"gen".to_vec(), link(b"elsewhere", 999_999));
+            }
+            None => {}
+        }
+        let mine = c.get("gen").map(<[u8]>::to_vec);
+        let mut h = Host::new(&d, paths(), keep());
+        let st = h.start(&mut c, true, true).unwrap();
+        let r = &st.reconciled;
+        assert!(r.failed.is_empty(), "{case}: {r:?}");
+        if edit.is_none() {
+            assert!(r.conflicts.is_empty(), "{case}: {r:?}");
+            assert_eq!(c.get("gen"), None, "{case}");
+            assert_eq!(c.get("gen/sub/x"), Some(&b"x"[..]), "{case}");
+        } else {
+            assert_eq!(c.get("gen"), mine.as_deref(), "{case}");
+            assert_eq!(r.conflicts, [b"gen".to_vec()], "{case}");
+            assert_eq!(
+                set_aside(&c, "gen"),
+                [("/sub/x".into(), &b"x"[..])],
+                "{case}"
+            );
+            assert!(!d.exists(&up("gen")), "{case}: no longer hides the edit");
+        }
+        c.bye();
+        h.confirm().unwrap();
+        assert_eq!(
+            d.names(Path::new(&format!("{WORK}/upper"))).unwrap(),
+            [b"target".to_vec()],
+            "{case}"
+        );
+    }
+}
+
+/// A build removed a directory, or put a file in its place: a file the user edited, made or
+/// replaced below it since keeps it.
+#[test]
+fn a_removed_directory_with_a_local_change_stays() {
+    for kind in [Kind::Whiteout, Kind::File] {
+        for edit in ["", "d/sub/f", "d/sub/new", "d/g"] {
+            let case = format!("{kind:?} edit={edit:?}");
+            let d = FakeDisk::default();
+            let mut c = FakeClient::with(&d, &[("d/sub/f", b"f"), ("d/g", b"g")]);
+            interrupted(&d, &mut c, |d| match kind {
+                Kind::File => d.build_write(&up("d"), b"file"),
+                _ => d.build_entry(&up("d"), kind, false),
+            });
+            if !edit.is_empty() {
+                c.edit(edit, b"the user's edit");
+            }
+            let mut h = Host::new(&d, paths(), keep());
+            let st = h.start(&mut c, true, true).unwrap();
+            let r = &st.reconciled;
+            if edit.is_empty() {
+                assert!(r.conflicts.is_empty(), "{case}: {r:?}");
+                assert_eq!(c.get("d/sub/f"), None, "{case}");
+                assert_eq!(c.get("d").is_some(), kind == Kind::File, "{case}");
+                continue;
+            }
+            assert_eq!(c.get(edit), Some(&b"the user's edit"[..]), "{case}");
+            assert_eq!(r.conflicts, [b"d".to_vec()], "{case}");
+            assert!(!d.exists(&up("d")), "{case}: no longer hides the edit");
+            assert_eq!(set_aside(&c, "d").len(), (kind == Kind::File) as usize);
+        }
+    }
+}
+
+/// A removed directory whose removal the client applied in part or not at all, with the agent
+/// killed after the start that sent it: the next start removes the rest, or keeps an edit.
+#[test]
+fn a_removed_directory_goes_after_two_interruptions() {
+    for (part, edit) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("part={part} edit={edit}");
+        let d = FakeDisk::default();
+        let mut c = FakeClient::with(&d, &[("d/sub/f", b"f"), ("d/sub/e", b"e"), ("d/g", b"g")]);
+        interrupted(&d, &mut c, |d| {
+            d.build_entry(&up("d"), Kind::Whiteout, false)
+        });
+        let before = c.files.clone();
+        let mut h = Host::new(&d, paths(), keep());
+        h.start(&mut c, true, true).unwrap();
+        assert!(c.files.is_empty(), "{case}");
+        drop(h);
+        c.files = before;
+        if part {
+            c.remove_tree(b"d/sub/e");
+        }
+        if edit {
+            c.edit("d/sub/f", b"the user's edit");
+        }
+        let mut h = Host::new(&d, paths(), keep());
+        let st = h.start(&mut c, true, true).unwrap();
+        assert_eq!(st.reconciled.conflicts.len(), edit as usize, "{case}");
+        assert_eq!(c.get("d/sub/f").is_some(), edit, "{case}");
+        assert_eq!(c.files.is_empty(), !edit, "{case}");
+    }
+}
+
+/// The name of a version set aside fits in the 255 bytes a file system allows, cut at a
+/// character.
+#[test]
+fn a_long_name_set_aside_is_cut() {
+    let id = |aside: &[u8], kept: &[u8]| {
+        let rest = aside.strip_prefix(kept).unwrap();
+        assert!(rest.starts_with(b".acola-build-") && rest.len() == 25);
+    };
+    id(&aside_name(b"d/f"), b"d/f");
+    let long = [b"d/", &[b'n'; 255][..]].concat();
+    id(&aside_name(&long), &long[..2 + 230]);
+    let fits = [b'n'; 230];
+    id(&aside_name(&fits), &fits);
+    let two_bytes = format!("d/n{}", "\u{e9}".repeat(127));
+    id(
+        &aside_name(two_bytes.as_bytes()),
+        &two_bytes.as_bytes()[..2 + 229],
+    );
+}
+
+/// A build puts a directory where its session's start sent a file, and is interrupted too:
+/// neither version of the file is a local change.
+#[test]
+fn a_directory_over_a_reconciled_file_is_no_conflict() {
+    for applied in [true, false] {
+        let d = FakeDisk::default();
+        let mut c = FakeClient::with(&d, &[("gen", b"old")]);
+        interrupted(&d, &mut c, |d| d.build_write(&up("gen"), b"new"));
+        let before = c.files.clone();
+        let mut h = Host::new(&d, paths(), keep());
+        h.start(&mut c, true, true).unwrap();
+        d.remove(Path::new(&up("gen"))).unwrap();
+        d.build_entry(&up("gen"), Kind::Dir, true);
+        d.build_write(&up("gen/x"), b"x");
+        h.note_bases(&|rel| base_in(&before, rel)).unwrap();
+        drop(h);
+        if !applied {
+            c.files = before;
+        }
+        let mut h = Host::new(&d, paths(), keep());
+        let r = h.start(&mut c, true, true).unwrap().reconciled;
+        assert!(r.conflicts.is_empty(), "applied={applied}: {r:?}");
+        assert_eq!(c.get("gen/x"), Some(&b"x"[..]), "applied={applied}");
+    }
+}
+
+/// The agent dies at every step of a start that keeps an edit under a build's directory: the
+/// edit stays, and the directory comes back beside it once.
+#[test]
+fn a_crash_while_a_directory_is_set_aside_keeps_the_edit() {
+    for crash_at in 1.. {
+        let d = FakeDisk::default();
+        let mut c = FakeClient::with(&d, &[("gen", b"old")]);
+        interrupted(&d, &mut c, |d| {
+            d.build_entry(&up("gen"), Kind::Dir, true);
+            d.build_write(&up("gen/sub/x"), b"x");
+        });
+        c.edit("gen", b"the user's edit");
+        let at = d.st().ops + crash_at;
+        d.st().crash_at = Some(at);
+        let done = Host::new(&d, paths(), keep())
+            .start(&mut c, true, true)
+            .is_ok();
+        d.restart();
+        let mut h = Host::new(&d, paths(), keep());
+        h.start(&mut c, true, true).unwrap();
+        let case = format!("crash_at={crash_at}");
+        assert_eq!(c.get("gen"), Some(&b"the user's edit"[..]), "{case}");
+        assert_eq!(
+            set_aside(&c, "gen"),
+            [("/sub/x".into(), &b"x"[..])],
+            "{case}"
+        );
+        if done {
+            assert!(crash_at > 5, "too few crash points: {crash_at}");
+            return;
+        }
+    }
+}
+
+/// A file or symlink where an output directory's parent goes stays: the build did not make the
+/// directory.
+#[test]
+fn a_parent_of_an_output_directory_replaces_nothing() {
+    let d = FakeDisk::default();
+    let keep = || Keep::new(&[b"build/out".to_vec()], &[]).unwrap();
+    let mut c = FakeClient::with(&d, &[]);
+    c.files.insert(b"build".to_vec(), link(b"elsewhere", 1));
+    let first = c.files.clone();
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_write(&up("build/out/app"), b"elf");
+    let r = h.copy_back(&mut c, &|rel| base_in(&first, rel)).unwrap();
+    assert_eq!(r.failed.len(), 1, "{r:?}");
+    assert_eq!(c.files, first);
+    assert!(d.exists(&up("build/out/app")));
+}
+
+/// Below a directory the build made again, its directories hold only what the build put there:
+/// the overlay marks the top one alone.
+#[test]
+fn a_directory_made_again_empties_those_below_it() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(
+        &d,
+        &[
+            ("gen/sub/x", b"x"),
+            ("gen/sub/deep/z", b"z"),
+            ("gen/y", b"y"),
+        ],
+    );
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_entry(&up("gen"), Kind::Dir, true);
+    d.build_write(&up("gen/sub/deep/new"), b"new");
+    let first = c.files.clone();
+    let r = h.copy_back(&mut c, &|rel| tree_base(&first, rel)).unwrap();
+    assert!(r.conflicts.is_empty() && r.failed.is_empty(), "{r:?}");
+    let have: Vec<_> = c.files.keys().map(|k| String::from_utf8_lossy(k)).collect();
+    assert_eq!(have, ["gen/sub/deep/new"]);
+    c.bye();
+    h.confirm().unwrap();
+    assert!(!d.exists(&up("gen")));
+}
+
+/// Entries leave a directory the build made read-only, and one nobody may read comes back too.
+#[cfg(unix)]
+#[test]
+fn results_leave_a_read_only_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let paths = || Paths {
+        work: t.path().to_path_buf(),
+    };
+    let mut c = FakeClient::default();
+    let mut h = Host::new(&RealDisk, paths(), Keep::none());
+    h.start(&mut c, true, true).unwrap();
+    let ro = paths().upper().join("ro");
+    std::fs::create_dir_all(ro.join("sub")).unwrap();
+    std::fs::write(ro.join("sub/f"), b"f").unwrap();
+    std::fs::write(ro.join("g"), b"g").unwrap();
+    let shut = paths().upper().join("shut");
+    std::fs::create_dir(&shut).unwrap();
+    for (dir, mode) in [(ro.join("sub"), 0o555), (ro, 0o555), (shut, 0)] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let r = h.copy_back(&mut c, &|_| Base::Absent).unwrap();
+    assert!(r.failed.is_empty(), "{r:?}");
+    let done = h.confirm();
+    let left = RealDisk.names(&paths().upper()).unwrap();
+    // The temporary directory's own removal needs it.
+    RealDisk.remove_all(&paths().upper()).unwrap();
+    done.unwrap();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 /// `RealDisk` on a unionfs upper layer (freebsd-overlay G2, task 1.1): needs `unionfs` loaded,

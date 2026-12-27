@@ -532,7 +532,9 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     }
     let disk = RealDisk;
     let opened = |rel: &[u8]| fs.opened_dir(rel);
+    let below = |rel: &[u8]| fs.known_below(rel);
     let mut host = Host::new(&disk, paths.clone(), keep);
+    host.bases_below(&below);
     if platform::UNIONFS {
         host.guard_dirs(&opened);
     }

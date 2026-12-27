@@ -1958,6 +1958,37 @@ fn a_copy_back_leaves_other_hard_links_alone() {
     assert_ne!(at("b").ino, b);
 }
 
+/// The bases of what a removed directory held come from the listings held, at any depth, and
+/// asking for them sends nothing.
+#[test]
+fn what_is_known_below_a_directory_has_its_base() {
+    use crate::overlay::{Base, Client as _};
+    let t = setup();
+    listed(&t, &[(b"d", 10, Kind::Dir, 0), (b"e", 11, Kind::File, 1)]);
+    let below = [(&b"sub"[..], 12, Kind::Dir, 0), (b"f", 13, Kind::File, 4)];
+    dir_page(&t.fs, None, NodeRef(10), &below);
+    dir_page(&t.fs, None, NodeRef(12), &[(b"g", 14, Kind::File, 5)]);
+    t.up.take();
+    let mut got = t.fs.known_below(b"d");
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    let names: Vec<_> = got.iter().map(|(rel, _)| &rel[..]).collect();
+    assert_eq!(names, [&b"d/f"[..], b"d/sub", b"d/sub/g"]);
+    for (rel, base) in &got {
+        assert_eq!(*base, t.fs.base_of(rel));
+        assert!(matches!(base, Base::Present(_)));
+    }
+    assert!(t.fs.known_below(b"e").is_empty() && t.fs.known_below(b"none").is_empty());
+    // The replay lists the same.
+    let stopped = || false;
+    let mut c = crate::replay::Replay::new(&t.fs, &stopped);
+    let list = c.list(b"d/sub").unwrap();
+    assert_eq!(
+        (list.len(), &list[0].0[..], list[0].1.size),
+        (1, &b"g"[..], 5)
+    );
+    assert!(t.up.take().is_empty());
+}
+
 /// Only the kernel's OPENDIR marks a directory listed by the build: a listing the client
 /// pushed does not (freebsd-overlay G5).
 #[test]

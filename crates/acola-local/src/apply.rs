@@ -803,10 +803,14 @@ impl Applier {
         });
     }
 
-    /// Whether `st`, a file about to be replaced, removed or truncated, is not the file the build
-    /// saw: changed here during the build, or put there (D13).
+    /// Whether `st`, a file or symlink about to be replaced, removed or truncated, is not the one
+    /// the build saw: changed here during the build, or put there (D13).
     fn changed_here(&self, st: &Stat) -> bool {
-        st.kind == Kind::File && !self.tree.unchanged(st)
+        match st.kind {
+            Kind::File => !self.tree.unchanged(st),
+            Kind::Symlink => !self.tree.known(st),
+            _ => false,
+        }
     }
 
     /// The failure for a file changed here, kept as it is; `then` says what became of the

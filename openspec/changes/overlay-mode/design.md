@@ -368,8 +368,33 @@ Where the first implementation differs from V1–V12; the decisions above stand 
   until then the base stayed what the session first saw, and a build after an interrupted one
   had its results set aside.)
 - A directory the start made or wrote into is known within the session as the start left it, so
-  a build can remove it. After an interrupt its times on the client are not known, and removing
-  it stays a conflict: it may hold a new local file.
+  a build can remove it.
+- For a directory the build removed, or replaced with a file, the journal also holds the base of
+  every entry the session's listings named below it: an edit deep in it does not change its own
+  mtime. The next start removes the client's directory only when every entry it now holds has a
+  record and is as recorded, whatever the directories' own times; missing ones are no change, as
+  the client may have applied part of the removal. Otherwise the whole directory stays, as a
+  conflict; so it does without records (a killed agent, one before this). The check reads the
+  listings the removal needs anyway, so a removal takes no more round trips. (2026-12-27: until then only the
+  directory's own mtime was compared, and an edit in it was removed with it.)
+- A directory of the build comes back over a file or symlink only when that is a version the
+  journal has for the path: a directory that replaces one has a base record too. Else the user
+  put it there: it stays, and the whole directory goes beside it as
+  `<name>.acola-build-<12 hex>`, as a file does; a name too long for that is cut. It is renamed in the upper layer before the new
+  journal is written; its entries need no records, being new under that name. A directory made on
+  the host only as the parent of an output directory replaces nothing: a file or symlink in its
+  place is reported, and stays. (2026-12-27: until then it was removed without a word.)
+- During a live copy-back the client itself keeps what changed since the build saw it (D13): an
+  edited file, a directory with new entries, an object of another kind, and a symlink put in
+  the place of a file or of another symlink (2026-12-27: until then such a symlink was removed).
+- overlayfs marks only the top directory of a new tree opaque. Every upper directory below an
+  opaque one hides the client's entries as well, so a live copy-back removes those there too
+  (2026-12-27: until then `rm -rf gen; mkdir -p gen/sub` left the old `gen/sub/x` on the client).
+  Below a directory that stays because `unionfs` renamed it (freebsd-overlay G5), nothing the
+  client has is removed.
+- Where the build left an upper directory read-only or unreadable, the agent gives it the owner's
+  permissions while it lists it or removes an entry, and its mode back after it (2026-12-27:
+  until then the confirmation failed, and so did every later start).
 - A file copied back over one that has other hard links on the client takes the name by a
   rename: the other names keep their content, as in the upper layer (2026-12-26: until then
   every name got the new content).

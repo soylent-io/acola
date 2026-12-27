@@ -293,7 +293,8 @@ ends, takes `overlay = false`. Builds of one tree in the mode run one at a time 
 
 The results of a build that was interrupted (Ctrl-C, a lost connection) are copied back at the
 next build's start. A file you changed meanwhile stays; the build's version goes beside it as
-`<name>.acola-build-<hex>`. After the build host lost power, the lost build's results are
+`<name>.acola-build-<hex>`. A directory the build removed stays whole if you changed anything in
+it. After the build host lost power, the lost build's results are
 dropped and listed, never sent. If the next build fails, acola prints how to drop the tree's
 host outputs, which may be torn (with any results an interrupted build left unsent):
 
