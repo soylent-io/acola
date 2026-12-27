@@ -141,6 +141,7 @@ impl RunCmd {
 
 #[derive(Default)]
 struct Shared {
+    /// Set once the rest of HELLO's state is.
     fs: OnceLock<Arc<Fs>>,
     work: OnceLock<PathBuf>,
     /// Keeps the tree from removal while the session runs (D24).
@@ -360,7 +361,6 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
                 Arc::new(CopyThread::new("acola-delta")?),
             );
             fs.take_deltas(agreed.has(caps::DELTA));
-            let _ = s.fs.set(fs);
             let cpus = thread::available_parallelism().map_or(1, |n| n.get());
             let _ = s.fuse_queues.set(fuse_queues(hello.fuse_queues, cpus));
             let _ = s.work.set(work);
@@ -374,6 +374,8 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
                 None
             };
             let (lane_socket, lane_token) = lanes.unzip();
+            // Last: RUN may come before HELLO, and the session starts once both are here.
+            let _ = s.fs.set(fs);
             h.send(Job::message(&RemoteMsg::Hello(RemoteHello {
                 head: HelloHead::ours(offer()),
                 system: std::env::consts::OS.as_bytes(),
