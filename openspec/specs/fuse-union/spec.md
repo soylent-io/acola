@@ -13,7 +13,7 @@ On a build host whose platform has no union mount for an unprivileged user, a bu
 the client's tree and the tree's upper directory on the host's disk.
 
 #### Scenario: Objects stay on a macOS host
-- **WHEN** a client with `overlay = true` and `outputs = ["**/*.o"]` builds a C project against a
+- **WHEN** a client with `overlay = true` and `pull_files = ["!**/*.o"]` builds a C project against a
   macOS build host
 - **THEN** `--stats` says `overlay: on`, the object files stay on the host, and the other results
   come back to the client after the build

@@ -53,7 +53,7 @@ until the first has ended.
 Output directories named in `.acola` SHALL stay on a FreeBSD build host's disk, as on Linux.
 
 #### Scenario: Cargo target
-- **WHEN** a Cargo tree with `output_dirs = ["target"]` is built on a FreeBSD host
+- **WHEN** a Cargo tree with `pull_files = ["!target/"]` is built on a FreeBSD host
 - **THEN** the local `target/` holds only what `pull_files` names, and the second build compiles
   nothing
 
@@ -124,7 +124,7 @@ Linux.
   running
 
 #### Scenario: Host outputs
-- **WHEN** a build in the mode with `outputs = ["obj"]` compiles into `obj/` and removes files
+- **WHEN** a build in the mode with `pull_files = ["!obj/"]` compiles into `obj/` and removes files
   there
 - **THEN** the local `obj/` stays empty, and a later plain build can remove the directories the
   overlay build emptied
