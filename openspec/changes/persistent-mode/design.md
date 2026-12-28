@@ -5,7 +5,8 @@ Numbers marked "est." are estimates to be replaced by measurements.
 
 ## Context
 
-This change follows native-protocol (M1–M6) and reuses its protocol, link and agent.
+This change follows native-protocol (M1–M6) and change reconnect, and reuses their protocol, link
+and agent.
 
 One-shot costs per build over a WAN link, measured on a 2-CPU build host at 121 ms (native-protocol
 design.md Context):
@@ -39,7 +40,6 @@ several clients from one server (server-mode).
 | Tool daemons (Gradle, Kotlin, sccache) start cold | kept between builds when `keep_processes` is on | seconds per build [?] task 1.1 |
 | Link estimates (RTT, rate, window) and codec rates start from defaults | kept | the first seconds of each build |
 | Builds of two trees use separate ssh sessions and compete | one connection per host, one priority order | demand latency under another tree's push |
-| A dropped connection kills the build | the session pauses and resumes (sleep, network change) | a whole build |
 | A reverted file, or the same file in another worktree, is sent again | content ids: not sent | per file |
 
 What it costs: memory on the build host between builds; a longer time in which tree content sits in
@@ -81,7 +81,7 @@ side; and tool daemons that may miss changes (D3).
 |---|---|---|
 | RUN | C0 | build id, argv, environment variables, working directory (NodeRef), last watcher event sent, flags |
 | SIGNAL | C0 | build id, signal (INT, TERM, HUP) |
-| ATTACH | C0 | session token, last frame processed per direction |
+| ATTACH | C0 | session token: a restarted daemon joins the session over new lanes (D8) |
 | END | C0 | end the session |
 | REF | C2 or C4 | NodeRef, version, content id: content the host holds already |
 | IO | U1 | build id, stream (stdout or stderr), bytes |
@@ -142,7 +142,7 @@ side; and tool daemons that may miss changes (D3).
 
 | Method | How | When |
 |---|---|---|
-| Persistent ssh connection (default) | the daemon keeps native-protocol's ssh master and a session running `acola-agent --attach`, which hands its stdin/stdout to the agent (SCM_RIGHTS, as lanes do) | works wherever one-shot works, hosts that open only port 22 included |
+| Persistent ssh connection (default) | the daemon keeps native-protocol's ssh master and a session running `acola-agent lane <socket>`, which hands its stdin/stdout to the agent (SCM_RIGHTS), as change reconnect E3 does | works wherever one-shot works, hosts that open only port 22 included |
 | ssh forwarding | `ssh -N -o ExitOnForwardFailure=yes -L <local socket>:~/.acola/run/agent.sock`; the agent runs detached or as a systemd user unit | the agent should outlive acola's ssh sessions; each new connection is a new channel, no new ssh session |
 | Direct socket | native-protocol D16–D19, no ssh: the persistent agent is the listener, with the keys added once (native-protocol D17) | a reconnect after a network change costs one TCP and TLS handshake |
 
@@ -158,17 +158,25 @@ side; and tool daemons that may miss changes (D3).
 
 ### D8. Reconnect
 
-- When the connection drops, builds keep running; requests for data they do not have wait. The
-  agent buffers IO and journal operations up to 64 MiB (est.); beyond that, a build writing to
-  stdout blocks.
-- The daemon reconnects at once on a network change and otherwise after 1, 2, 4 … 30 s. It sends
-  ATTACH with the session's token and the last frame it processed in each direction; each side
-  resends what the other has not processed from a replay buffer. Predicted pushes are not resent
-  but planned again.
-- The client in the terminal prints one line when the connection drops and one when it is back.
-- The session waits `linger` (default 10 minutes) for the daemon. Then it ends as a one-shot
-  session ends on a lost connection: its processes are killed, and the client exits with 255.
-- The daemon keeps session tokens in a state file (mode 0600), so a restarted daemon reattaches.
+**Work in progress, not decided**: this section follows change reconnect, whose plan is not accepted
+yet.
+
+- A dropped connection is change reconnect's (E1 to E6 there): the lanes outlive it, the builds go
+  on, and the daemon dials as the one-shot client does, with the same waiting time
+  (`reconnect_minutes`, 60 by default) and the same bounds on memory. Lanes belong to the
+  connection of a host (D7), so all its sessions pause and resume together.
+- The agent waits that long also when no build runs; the idle limit (D9) may end a session
+  earlier.
+- The client in the terminal prints reconnect's lines (E10), which the daemon passes to it.
+- A restarted daemon is this change's own. The lanes' state died with the old process, so it cannot
+  resume them. The daemon keeps session tokens in a state file (mode 0600), opens new lanes and
+  joins its sessions there with ATTACH:
+  - an idle session goes on after the check of D3 for a gap in the watcher's history;
+  - a build that was running cannot be taken over, since requests and results may be half
+    done: it ends as a lost connection ends it, its results are settled by the next build
+    (overlay-mode V6), and its client exits with 255.
+  Rejected: repeating unanswered requests and unconfirmed results to a new daemon. Each message
+  type needs a rule, for a daemon crash during a build.
 
 ### D9. Idle end and limits
 
@@ -222,8 +230,8 @@ side; and tool daemons that may miss changes (D3).
   `~/.acola/run/`; task 1.3 checks a Linux build host.
 - [Version skew between client, daemon and agent] → a version check at each hop; an older daemon is
   replaced when the client starts, an older agent when it holds no session.
-- [Daemon crash] → sessions linger on the host, and the restarted daemon reattaches from its state
-  file.
+- [Daemon crash] → idle sessions wait on the host, and the restarted daemon joins them from its state
+  file; running builds end (D8).
 
 ## Migration Plan
 
@@ -231,7 +239,7 @@ side; and tool daemons that may miss changes (D3).
    process to manage connections.
 2. Persistent remote sessions and the barrier (D2–D4, D9).
 3. Push on save and content ids (D4, D5).
-4. Reconnect, ssh forwarding and direct reconnects (D6, D8).
+4. Reattaching after a daemon restart, ssh forwarding and direct reconnects (D6, D8).
 5. The gate (task 5.2); then persistent mode can become the default for configured hosts.
 
 ## Open Questions

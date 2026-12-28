@@ -1,6 +1,6 @@
 # Tasks
 
-Starts after native-protocol's M6. Steps follow design.md, Migration Plan. Gates run now from an
+Starts after native-protocol's M6 and change reconnect. Steps follow design.md, Migration Plan. Gates run now from an
 older Intel Mac client to a Linux build host over a WAN link (`openspec/config.yaml` maps these kinds to what is available); group 6 repeats them in other environments and blocks no step.
 
 ## 1. Groundwork
@@ -29,11 +29,11 @@ older Intel Mac client to a Linux build host over a WAN link (`openspec/config.y
 
 ## 4. Connections
 
-- [ ] 4.1 Persistent ssh connection: `acola-agent --attach` with descriptor hand-off, ATTACH with replay, reconnect on network change and with backoff, session tokens in the daemon's state file; verify the "ssh killed during a build" and "Laptop asleep" scenarios, and that a restarted daemon reattaches to a running build
+- [ ] 4.1 Persistent ssh connection through change reconnect's lanes, for running builds and idle sessions, and session tokens in the daemon's state file (design.md D8); verify the "Connection lost in persistent mode", "Drop between builds" and "Daemon restarted" scenarios
 - [ ] 4.2 ssh forwarding of the agent socket to a detached agent; verify the "ssh forwarding" scenario and the native smoke suite through it
 - [ ] 4.3 The persistent agent as native-protocol's listener (D17), and direct reconnects; verify the "Direct reconnect" scenario through an ssh-forwarded port to a Linux build host (an open port: task 4.6)
 - [ ] 4.4 One connection per host for all sessions, sessions taking turns within a class; verify the "Two trees" scenario on a Linux build host
-- [ ] 4.5 Linger: verify the "Linger over" scenario with a 1-minute linger
+- [ ] 4.5 The waiting time for sessions with and without a running build; verify the "Client away too long" scenario with `reconnect_minutes = 1`
 - [ ] 4.6 On a host with an open port: verify the "Direct reconnect" scenario without ssh
 
 ## 5. Statistics, metrics and gate

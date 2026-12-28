@@ -77,22 +77,32 @@ and SHALL be dropped when the host is short of memory and when its sessions end.
   without a limit
 
 ### Requirement: Reconnect
-When the connection drops, the session SHALL keep its builds running, wait for the daemon for the
-linger time (default 10 minutes), and resume when the daemon reattaches with the session's token,
-losing no output or result. After the linger time it SHALL end, and acola SHALL exit with 255.
+When the daemon's connection drops, its sessions SHALL be resumed as session-resume states for a
+one-shot session, whether or not a build runs in them, with the same waiting time. After it, the
+sessions SHALL end, and the clients of their builds SHALL exit with 255.
 
-#### Scenario: ssh killed during a build
-- **WHEN** the local ssh process is killed during a build
-- **THEN** the daemon reconnects, the build finishes, and the local tree and the exit code are the
-  same as without the drop
+#### Scenario: Connection lost in persistent mode
+- **WHEN** the local ssh process is killed while builds run in two sessions on one host
+- **THEN** the daemon reconnects, both builds finish, and the trees and exit codes are the same as
+  without the drop
 
-#### Scenario: Laptop asleep
-- **WHEN** the local Mac sleeps for 5 minutes during a build
-- **THEN** the build finishes after the Mac wakes, with the same results
+#### Scenario: Drop between builds
+- **WHEN** the connection drops and comes back while no build runs
+- **THEN** the next build starts in the same warm session
 
-#### Scenario: Linger over
-- **WHEN** the daemon stays away longer than the linger time
-- **THEN** no process of the session runs on the build host, and acola exits with 255
+#### Scenario: Client away too long
+- **WHEN** the daemon stays away longer than the waiting time
+- **THEN** no process of its sessions runs on the build host, and a client waiting for a build exits
+  with 255
+
+### Requirement: Daemon restart
+A restarted daemon SHALL join the sessions the earlier one left on build hosts, check their trees
+for changes made meanwhile, and use them for the next builds. A build that ran when the earlier
+daemon stopped unexpectedly SHALL end as with a lost connection.
+
+#### Scenario: Daemon restarted
+- **WHEN** the daemon is killed while a session is idle, and a build starts with a new daemon
+- **THEN** the build runs in the same warm session and sees every edit made meanwhile
 
 ### Requirement: Ways to reach the build host
 The daemon SHALL reach the build host over a persistent ssh connection by default, over ssh

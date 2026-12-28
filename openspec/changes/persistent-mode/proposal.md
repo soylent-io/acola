@@ -20,8 +20,10 @@ these costs.
 - Builds within a session get ids, so several terminals can build in one tree at once.
 - The daemon watches the tree and pushes changes on save. A barrier at each build's start makes
   sure the build sees every change made before it started.
-- Ways to reach the build host: a persistent ssh connection that reattaches after a drop (the
-  default), ssh forwarding of the remote agent's Unix socket, or native-protocol's direct sockets.
+- A dropped connection is replaced by change reconnect's mechanism (a plan not decided yet), here also between builds and
+  after a restart of the daemon.
+- Ways to reach the build host: a persistent ssh connection (the default), ssh forwarding of the
+  remote agent's Unix socket, or native-protocol's direct sockets.
 - One connection per host carries all sessions to that host, in one priority order.
 - Content ids: content the host already holds is not sent again (reverts, other worktrees).
 - `acola --status` and `acola --end`. `--stats` names the session and whether it was warm, and
@@ -32,19 +34,19 @@ these costs.
 ### New Capabilities
 
 - `local-daemon`: the daemon, the thin client, command forms, watching and push on save, status.
-- `persistent-session`: long-lived remote sessions, builds within them, reconnects and limits.
+- `persistent-session`: long-lived remote sessions, builds within them, reattaching and limits.
 
 ### Modified Capabilities
 
-None yet. Once native-protocol is archived, remote-build's "The build ends with the client"
-becomes a modified requirement: in persistent mode a lost connection pauses the session instead
-of ending it (persistent-session, "Reconnect").
+None yet. That a lost connection does not end the session is change reconnect's (session-resume),
+in every mode.
 
 ## Impact
 
 - Code: the daemon and the thin client in the `acola` binary; a persistent mode in the remote
   agent. Protocol: session ids, build ids on native-protocol's RUN, SIGNAL, IO and EXIT, and the
-  ATTACH, END, REF and DROP messages, under a new protocol version.
+  ATTACH, END, REF and DROP messages, under a new protocol version. Reconnecting uses change
+  reconnect's messages.
 - Build host: memory held between builds, within limits; a control socket under `~/.acola/run/`.
   Still no root.
 - Local machine: one background process per user, a socket in the user's temporary directory, and

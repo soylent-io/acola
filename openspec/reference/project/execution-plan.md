@@ -71,7 +71,7 @@ specs are read, not documents. So the order lives here, in `openspec/reference/`
 | S10 | Integration: native by default, the future of `sshfs/` | native-protocol 10.1–10.3 | S7 | the smoke suite with native acola as the default | 10.3, then native-protocol is archived | — |
 | S11 | Tool integration: presets, shims, `cargo acola` and crates.io, persistent output directories, output stores, checks and scans, unit tests, kernel and FreeBSD builds | tool-integration 1.1–4.5 | S5; 3.4 also S12's task 4.1; group 4 also S7 and S12's task 2.2 | every example builds through acola and its shim, and every test example runs its tests (3.5) | 3.5's timing of the corpus's checks; 4.2 and 4.3 for large trees | a Linux kernel and a FreeBSD src checkout on a case-sensitive local volume |
 | S12 | Build environments: images, packages, toolchains, cross targets | build-environments 1.1–4.6 | S5; 4.4 also S14 | every cross example builds through acola (4.6) | — | — |
-| S13 | Persistent mode | persistent-mode 1.1–5.2 | S7; 4.3 also S8 | the smoke suite through the daemon | 5.2 | the JVM build tool and project (1.1) |
+| S13 | Persistent mode | persistent-mode 1.1–5.2 | S7, S27; 4.3 also S8 | the smoke suite through the daemon | 5.2 | the JVM build tool and project (1.1) |
 | S14 | Server mode: several isolated clients of one user (Linux backend) | server-mode 1.1–5.3 | S13; 3.2 also S8 | 5.1 (isolation), the smoke suite through the server | 5.2 and 5.3 (load) | lingering and cgroup delegation on the Linux build host, if task 1.1 finds them missing |
 | S15 | Cluster mode | cluster-mode 1.1–4.2 | S14 | the smoke suite through the coordinator, on two servers on one Linux build host | 4.2 | — |
 | S16 | Container hosts: Docker, Podman and Kubernetes builders on demand | container-hosts 1.1–4.2 | S5; 4.1 also S12's E1 | the smoke suite through each launcher (4.2) | — | a cluster and namespace for group 3, and whether its pods can get `/dev/fuse` |
@@ -85,9 +85,10 @@ specs are read, not documents. So the order lives here, in `openspec/reference/`
 | S24 | Separate flows: connections of each session's own, control apart from bulk data, large reads as bulk and paced | separate-flows 1.1–4.1 | S3; 2.3 also ssh-lanes | the smoke suite (2.4) | 3.1 (3 concurrent sessions and a large read over a WAN link) | — |
 | S25 | Git source: a repository's commit built without a local clone, private repositories included | git-source 1.1–4.2 | S6 | the smoke suite with a public commit (2.9) | 3.1 (against a local clone over a WAN link) | — |
 | S26 | Git index: git in a build finds unchanged files unchanged without reading them | git-index 1.1–5.1 (archive 2026-12-28-git-index) | S5 | the smoke suite with a `git status` check (4.1) | 4.2 (no-op builds over a WAN link) | the decision after 1.1's prototype if it misses its target |
+| S27 | (Work in progress, not decided) A build survives a lost connection: the same client resumes it, without a daemon | reconnect 1.1–5.2 | S5; S24's groups 1 and 2 | the smoke suite with connections killed during builds (3.7, 4.3) | 5.2 (outages over a slow link) | — |
 | X | Checks across modes, and the README | project-requirements 1.1–2.1 | at the gates below | below | 1.4 (older profile) | — |
 
-Critical path: S1 → S2 → S3 → S5 → S6 → S7 → S13 → S14 → S15. S4 runs beside S3.
+Critical path: S1 → S2 → S3 → S5 → S6 → S7 (and S24 → S27) → S13 → S14 → S15. S4 runs beside S3.
 
 ## Running side by side
 
@@ -112,7 +113,7 @@ a task here starts when its environment exists, which the user provides.
 
 | Environment | Tasks |
 |---|---|
-| Apple Silicon Mac, modern Intel machine | native-protocol 11.1, 11.2; persistent-mode 6.1; tool-integration 5.2, 5.3 |
+| Apple Silicon Mac, modern Intel machine | native-protocol 11.1, 11.2; persistent-mode 6.1; reconnect 6.1; tool-integration 5.2, 5.3 |
 | FreeBSD and macOS build hosts | native-protocol 11.3 (FreeBSD: change freebsd-host, S19; macOS: change macos-host, S20); freebsd-host 4.1, 4.2; macos-host 4.1–4.3; persistent-mode 6.2; server-mode 6.1, 6.2; tool-integration 5.1; build-environments 5.2 |
 | Linux arm64 client and build host | native-protocol 11.4; tool-integration 5.3; build-environments 5.1 |
 | x86-64 Linux build host with qemu-user for arm64, registered by its administrator | tool-integration 5.3 |

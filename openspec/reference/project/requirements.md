@@ -45,6 +45,7 @@ MacBook included, and teams that share build hosts.
 | R22 | Unit tests run on the build host as builds do (Cargo, Go, Maven, Gradle, npm, Bun, Python, .NET, CTest, SwiftPM, Make), with output, exit code and reports as the same command gives directly on the host (local paths in reports), for the host's own arch by default; tests that need the client run locally, are skipped or fail, with a message | build-tool-integration | tool-integration (T11) |
 | R23 | Wire compatibility both ways, a hard requirement: an older client works with a newer agent, and a newer client with an older agent, for every pair of releases within the support window (12 months, and at least the two previous protocol versions); the same holds between every acola component in every mode | tree-transport, operating-modes | native-protocol (D5), project-requirements P8, each mode's change |
 | R24 | A repository's commit, private ones included, builds without a local clone: the build host fetches it, and the credential for it never rests there | git-source | git-source |
+| R25 | (Work in progress, not decided) A running build survives a lost connection and a sleeping client machine while its `acola` still runs, with the same results | session-resume | reconnect, persistent-mode (daemon) |
 
 Where the rest is:
 
