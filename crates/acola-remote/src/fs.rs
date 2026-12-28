@@ -16,8 +16,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use acola_proto::{
-    Class, CloseWrite, GetDir, ItemKind, Kind, LocalMsg, NAME_MAX, NewLink, NewNode, NewSymlink,
-    NodeRef, Read, RemoteMsg, Remove, Rename, SetAttr,
+    Class, CloseWrite, GetAttr, GetDir, ItemKind, Kind, LocalMsg, NAME_MAX, NewLink, NewNode,
+    NewSymlink, NodeRef, Read, RemoteMsg, Remove, Rename, SetAttr,
 };
 
 use crate::staging::{Blob, Staging};
@@ -353,6 +353,37 @@ struct Node {
     first: Option<crate::overlay::Seen>,
     /// The kernel opened it as a directory in this session (freebsd-overlay G5).
     opened: bool,
+    /// Asked for again by [`Fs::relist`]: a push may be older than the answer.
+    relisting: bool,
+    /// The mode and mtime the client last gave; `mode` and `mtime` may be the build's.
+    client: (u32, i64),
+    /// The mode and mtime after each of the build's SETATTRs the client may not have applied yet.
+    own: Vec<(u32, i64)>,
+    /// The kernel may hold pages of the client's content.
+    served: bool,
+    torn: Option<Torn>,
+}
+
+/// A file edited on the client in a way its readers cannot see: they may have taken the old size
+/// or pages, so reads fail with EIO.
+#[derive(Clone, Copy)]
+enum Torn {
+    /// Until the kernel has dropped its attributes and pages.
+    Cached,
+    /// The kernel has, but a reader may have looked before it did.
+    Until(Instant),
+}
+
+/// How long reads of a torn file go on failing once the kernel dropped what it held: longer than
+/// a program takes from its `fstat` to its last read.
+const TORN: Duration = Duration::from_secs(1);
+
+/// A file whose attributes and pages the kernel is to drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Inval {
+    pub ino: Ino,
+    /// Its reads fail meanwhile.
+    pub torn: bool,
 }
 
 impl Node {
@@ -388,6 +419,8 @@ enum Pending {
     Chunks(Chunks),
     /// The whole file, into a staging file.
     Copy(Ino),
+    /// The attributes of a file whose content came at another version.
+    Attr(Ino),
 }
 
 /// Chunks `[first, first + count)` of a file being read, or all of it with `whole`.
@@ -591,6 +624,9 @@ pub struct State {
     pending: HashMap<u64, Pending>,
     dir_wait: HashMap<Ino, Vec<Retry>>,
     chunk_wait: HashMap<(Ino, u64), Vec<Retry>>,
+    /// Files whose content came at another version than their attributes: a GETATTR is in
+    /// flight, and reads wait for it (native-protocol D10).
+    attr_wait: HashMap<Ino, Vec<Retry>>,
     /// Chunks requested and not arrived; a failed one holds its errno until its waiters ran.
     inflight: HashMap<(Ino, u64), Option<Errno>>,
     copies: HashMap<Ino, Copy>,
@@ -606,7 +642,7 @@ pub struct State {
     appends: HashSet<u64>,
     dir_snapshots: HashMap<u64, Arc<Vec<DirItem>>>,
     /// Files whose attributes and pages the kernel is to drop, outside the request (N5).
-    inval: Option<std::sync::mpsc::Sender<Ino>>,
+    inval: Option<std::sync::mpsc::Sender<Inval>>,
     /// The kernel opens files itself and releases no handle (fuse-no-open N1).
     no_open: bool,
     uploads: VecDeque<Upload>,
@@ -651,6 +687,19 @@ pub struct Fs {
     /// Where the tests make a copy panic: [`Fault`].
     #[cfg(test)]
     fault: std::sync::atomic::AtomicU8,
+}
+
+/// Whether the client may have applied the build's `mode` as `got`: it may drop the set-id bits.
+fn applied_as(mode: u32, got: u32) -> bool {
+    got & !mode == 0 && mode & !got & !0o6000 == 0
+}
+
+/// Whether a file system may show the mtime `set` as `got`: some keep only 100 ns, 1 us, 10 ms,
+/// 1 s or 2 s.
+fn stored_as(set: i64, got: i64) -> bool {
+    [1, 100, 1_000, 10_000_000, 1_000_000_000, 2_000_000_000]
+        .iter()
+        .any(|unit| set - set.rem_euclid(*unit) == got)
 }
 
 fn now_ns() -> i64 {
@@ -730,6 +779,7 @@ impl Fs {
             pending: HashMap::new(),
             dir_wait: HashMap::new(),
             chunk_wait: HashMap::new(),
+            attr_wait: HashMap::new(),
             inflight: HashMap::new(),
             copies: HashMap::new(),
             copy_wait: HashMap::new(),
@@ -932,8 +982,24 @@ impl Fs {
     }
 
     /// Where to send the files whose attributes and pages the kernel is to drop (N5).
-    pub fn set_inval(&self, tx: std::sync::mpsc::Sender<Ino>) {
+    pub fn set_inval(&self, tx: std::sync::mpsc::Sender<Inval>) {
         self.lock().inval = Some(tx);
+    }
+
+    /// The kernel dropped the attributes and pages of `ino`, as asked through
+    /// [`Fs::set_inval`]'s channel.
+    pub fn invalidated(&self, ino: Ino) {
+        self.invalidated_at(ino, Instant::now());
+    }
+
+    pub(crate) fn invalidated_at(&self, ino: Ino, now: Instant) {
+        self.lock().invalidated(ino, now);
+    }
+
+    /// Forgets the attributes learned so far and asks for the listings again: they may be older
+    /// than the client's tree after a wait. Only before the kernel sees the file system.
+    pub fn relist(&self) {
+        self.with(|s, up| s.relist(up));
     }
 
     pub fn getattr(&self, ino: Ino) -> Result<Attr, Errno> {
@@ -1379,28 +1445,33 @@ impl State {
             ra_window: 1,
             first: None,
             opened: false,
+            relisting: false,
+            client: (mode, t),
+            own: Vec::new(),
+            served: false,
+            torn: None,
         }
     }
 
     /// The inode of local object `r`, made or updated from `a`. Objects the build changed keep
     /// what the build gave them.
     fn learn(&mut self, r: NodeRef, a: &acola_proto::Attr<'_>) -> Ino {
+        let seen = crate::overlay::Seen {
+            kind: a.kind,
+            mode: a.mode,
+            size: a.size,
+            mtime: a.mtime,
+        };
         if let Some(&ino) = self.by_ref.get(&r) {
             let n = self.nodes.get_mut(&ino).unwrap();
+            let again = n.first.is_none() && !n.r.is_remote();
+            if again {
+                (n.first, n.nlink) = (Some(seen), a.nlink);
+            }
             if State::follows_local(&self.copies, ino, n)
-                && n.listing.as_ref().is_none_or(|l| !l.is_complete())
+                && (again || n.listing.as_ref().is_none_or(|l| !l.is_complete()))
             {
-                if n.version != a.ctime as u64 {
-                    for c in 0..n.size.div_ceil(CHUNK).max(1) {
-                        self.store.remove((ino, c));
-                    }
-                }
-                n.diverged |= n.size != a.size;
-                (n.kind, n.mode, n.size, n.mtime, n.ctime) =
-                    (a.kind, a.mode, a.size, a.mtime, a.ctime);
-                n.version = a.ctime as u64;
-                n.version_req = self.next_req;
-                n.target = a.target.into();
+                self.refresh(ino, a);
             }
             return ino;
         }
@@ -1409,19 +1480,131 @@ impl State {
         (n.size, n.mtime, n.ctime, n.version) = (a.size, a.mtime, a.ctime, a.ctime as u64);
         n.nlink = a.nlink;
         n.target = a.target.into();
-        n.first = Some(crate::overlay::Seen {
-            kind: a.kind,
-            mode: a.mode,
-            size: a.size,
-            mtime: a.mtime,
-        });
+        n.client = (a.mode, a.mtime);
+        n.first = Some(seen);
         self.nodes.insert(ino, n);
         self.by_ref.insert(r, ino);
         ino
     }
 
+    /// Takes the client's current attributes of `ino`, which follows the local side. If its
+    /// content changed, the kernel drops what it holds of it; a reader that may have taken
+    /// another size, or a part of the old content, fails.
+    fn refresh(&mut self, ino: Ino, a: &acola_proto::Attr<'_>) {
+        let n = self.nodes.get_mut(&ino).unwrap();
+        let (version, size) = (a.ctime as u64, n.size.max(a.size));
+        let other_version = n.version != version;
+        // The version also moves when the client applies the build's own `chmod`s and `touch`es,
+        // one by one; the build's last stay.
+        let (mode, mtime) = std::mem::replace(&mut n.client, (a.mode, a.mtime));
+        let own_mode = a.mode == mode || n.own.iter().any(|o| applied_as(o.0, a.mode));
+        let own_mtime = a.mtime == mtime || n.own.iter().any(|o| stored_as(o.1, a.mtime));
+        if (a.mode, a.mtime) != (mode, mtime)
+            && let Some(applied) =
+                (n.own.iter()).position(|o| applied_as(o.0, a.mode) && stored_as(o.1, a.mtime))
+        {
+            n.own.drain(..=applied);
+        }
+        let mode = if own_mode { n.mode } else { a.mode };
+        let mtime = if own_mtime { n.mtime } else { a.mtime };
+        let edited = n.kind == Kind::File && (n.size, n.mtime) != (a.size, mtime);
+        let torn = a.size != n.size || n.served;
+        n.diverged |= n.size != a.size;
+        (n.kind, n.mode, n.size, n.mtime, n.ctime) = (a.kind, mode, a.size, mtime, a.ctime);
+        n.version = version;
+        n.version_req = self.next_req;
+        n.target = a.target.into();
+        if other_version {
+            self.store.drop_other_versions(ino, size, version);
+        }
+        if edited {
+            self.invalidate(ino, torn);
+        }
+    }
+
+    /// Has the kernel drop the attributes and pages of `ino`, if it knows it; with `torn`, reads
+    /// fail until it has.
+    fn invalidate(&mut self, ino: Ino, torn: bool) {
+        let n = self.nodes.get_mut(&ino).unwrap();
+        if n.lookups == 0 {
+            return;
+        }
+        n.served = false;
+        if torn {
+            n.torn = Some(Torn::Cached);
+        }
+        let sent = (self.inval.as_ref()).is_some_and(|tx| tx.send(Inval { ino, torn }).is_ok());
+        if !sent {
+            self.invalidated(ino, Instant::now());
+        }
+    }
+
+    fn invalidated(&mut self, ino: Ino, now: Instant) {
+        if let Some(n) = self.nodes.get_mut(&ino) {
+            n.torn = n.torn.map(|_| Torn::Until(now + TORN));
+        }
+    }
+
+    /// Asks for the attributes of `ino`, whose content came at another version than those known.
+    fn check(&mut self, up: &dyn Upstream, ino: Ino) {
+        if self.attr_wait.contains_key(&ino) {
+            return;
+        }
+        self.attr_wait.insert(ino, Vec::new());
+        let req = self.new_req();
+        self.pending.insert(req, Pending::Attr(ino));
+        let node = self.nodes[&ino].r;
+        up.send(&RemoteMsg::GetAttr(GetAttr { req, node }));
+    }
+
+    /// The answer to [`State::check`], or none if it failed.
+    fn checked(&mut self, up: &dyn Upstream, ino: Ino, a: Option<&acola_proto::Attr<'_>>) {
+        let waiting = self.attr_wait.remove(&ino).unwrap_or_default();
+        if let Some(n) = self.nodes.get(&ino)
+            && State::follows_local(&self.copies, ino, n)
+        {
+            match a {
+                Some(a) => self.refresh(ino, a),
+                // The size of the content that came is not known.
+                None => self.invalidate(ino, true),
+            }
+        }
+        for retry in waiting {
+            retry(self, up);
+        }
+    }
+
+    fn relist(&mut self, up: &dyn Upstream) {
+        self.pending.clear();
+        self.inflight.clear();
+        self.attr_wait.clear();
+        let mut dirs = Vec::new();
+        for (&ino, n) in &mut self.nodes {
+            // What a listing gives, the base of a copy-back included, comes with the new ones.
+            n.names.clear();
+            n.first = n.first.filter(|_| ino == ROOT);
+            n.relisting = n.fetching || n.listing.is_some();
+            (n.listing, n.fetching) = (None, false);
+            if n.relisting {
+                dirs.push(ino);
+            }
+        }
+        self.check(up, ROOT);
+        // As they were learned: from the root down.
+        dirs.sort_unstable();
+        for ino in dirs {
+            self.fetch_dir(up, ino, None);
+        }
+    }
+
     fn on_msg(&mut self, up: &dyn Upstream, msg: &LocalMsg<'_>) {
         match msg {
+            LocalMsg::Attr(a) => {
+                if let Some(&Pending::Attr(ino)) = self.pending.get(&a.req) {
+                    self.pending.remove(&a.req);
+                    self.checked(up, ino, Some(&a.attr));
+                }
+            }
             LocalMsg::Dir(d) => {
                 let ino = match d.req {
                     Some(req) => match self.pending.get(&req) {
@@ -1505,6 +1688,9 @@ impl State {
 
     fn dir_page(&mut self, up: &dyn Upstream, ino: Ino, d: &acola_proto::Dir<'_>) {
         let pushed = d.req.is_none();
+        if pushed && self.nodes[&ino].relisting {
+            return;
+        }
         // Pages of one listing are of one version: a push and an answer of the same directory
         // may cross a local change. The answer's version wins.
         if let Some(l) = &mut self.nodes.get_mut(&ino).unwrap().listing
@@ -1554,7 +1740,7 @@ impl State {
         }
         if l.is_complete() {
             self.stats.dir_ahead += u64::from(pushed && !n.fetching);
-            n.fetching = false;
+            (n.fetching, n.relisting) = (false, false);
         }
         self.wake_dir(up, ino);
     }
@@ -1614,7 +1800,7 @@ impl State {
         match self.pending.get_mut(&req) {
             Some(Pending::Chunks(p)) => {
                 let ino = p.ino;
-                let Some(n) = self.nodes.get_mut(&ino) else {
+                let Some(n) = self.nodes.get(&ino) else {
                     self.pending.remove(&req);
                     return;
                 };
@@ -1626,24 +1812,16 @@ impl State {
                 // request sent after that version was learned (separate-flows F5).
                 let older = d.version < n.version;
                 let stale = !keep && older && req < n.version_req;
-                if !keep && !stale && n.version != d.version {
-                    if older {
-                        // The local clock went back: the store keeps no chunk of the old one.
-                        for c in 0..n.size.div_ceil(CHUNK).max(1) {
-                            self.store.remove((ino, c));
-                        }
-                    }
-                    // The file changed locally: these bytes are its new version.
-                    n.version = d.version;
-                    n.version_req = self.next_req;
-                    n.ctime = d.version as i64;
+                let size = d.eof.then(|| d.offset + d.bytes.len() as u64);
+                let newer = n.version != d.version || size.is_some_and(|s| s != n.size);
+                // The file changed locally: these bytes are its new version, whose size and
+                // times come with its attributes.
+                let changed = !keep && !stale && newer;
+                if changed && older {
+                    // The local clock went back: the store keeps no chunk of the old one.
+                    self.store.drop_other_versions(ino, n.size, d.version);
                 }
-                if d.eof {
-                    let size = d.offset + d.bytes.len() as u64;
-                    if !keep && !stale {
-                        n.diverged |= n.size != size;
-                        n.size = size;
-                    }
+                if let Some(size) = size {
                     p.end = Some(size.div_ceil(CHUNK));
                 }
                 let piece = p.piece(d);
@@ -1662,6 +1840,9 @@ impl State {
                     Piece::Dropped(c) => Some(c),
                     Piece::Pending => None,
                 };
+                if changed {
+                    self.check(up, ino);
+                }
                 if let Some(c) = c {
                     self.inflight.remove(&(ino, c));
                     self.wake_chunk(up, (ino, c));
@@ -1729,7 +1910,9 @@ impl State {
         match p {
             Pending::Dir(ino) => {
                 if let Some(n) = self.nodes.get_mut(&ino) {
-                    n.fetching = false;
+                    // Asked for later, it is not `afresh`: the build may have seen its files
+                    // under other names by then.
+                    (n.fetching, n.relisting) = (false, false);
                     n.dir_error = Some(errno);
                 }
                 self.wake_dir(up, ino);
@@ -1754,6 +1937,7 @@ impl State {
                 }
                 self.copied(up, ino, None);
             }
+            Pending::Attr(ino) => self.checked(up, ino, None),
         }
     }
 
@@ -1764,7 +1948,7 @@ impl State {
             self.stats.coalesced += 1;
             return;
         }
-        let r = n.r;
+        let (r, afresh) = (n.r, n.relisting);
         let req = self.new_req();
         self.nodes.get_mut(&ino).unwrap().fetching = true;
         self.pending.insert(req, Pending::Dir(ino));
@@ -1774,6 +1958,7 @@ impl State {
             dir: r,
             cached: None,
             wanted,
+            afresh: afresh.then_some(true),
         }));
     }
 
@@ -2056,9 +2241,13 @@ impl State {
     /// Stages a copy of `size` bytes as `ino`'s content.
     fn stage_copy(&mut self, ino: Ino, blob: Arc<Blob>, size: u64) {
         let n = self.nodes.get_mut(&ino).unwrap();
-        n.diverged |= n.size != size;
+        let moved = n.size != size;
+        n.diverged |= moved;
         n.size = size;
         self.stage(ino, blob);
+        if moved {
+            self.invalidate(ino, false);
+        }
     }
 
     /// The size and version of `ino` follow the local side: it is neither staged nor being
@@ -2122,6 +2311,11 @@ impl State {
         };
         match (c.failed, size) {
             (None, Some(size)) if self.nodes.contains_key(&ino) => {
+                let n = &self.nodes[&ino];
+                // Edited at the same size: the kernel's pages may be of the old version.
+                if c.version.is_some_and(|v| v != n.version) && n.size == size {
+                    self.invalidate(ino, false);
+                }
                 self.stage_copy(ino, c.blob, size)
             }
             (failed, _) => {
@@ -2172,6 +2366,8 @@ impl State {
     fn forgotten(&mut self, ino: Ino, by: u64) {
         if let Some(n) = self.nodes.get_mut(&ino) {
             n.lookups = n.lookups.saturating_sub(by);
+            // Its pages went with the last.
+            n.served &= n.lookups > 0;
             n.drop_if_unused();
         }
     }
@@ -2216,6 +2412,19 @@ impl State {
                 Box::new(move |s, up| s.read(up, ino, offset, size, first, done)),
             );
         }
+        match n.torn {
+            Some(Torn::Until(t)) if Instant::now() >= t => {
+                self.nodes.get_mut(&ino).unwrap().torn = None;
+            }
+            Some(_) => return done(self, Err(libc::EIO)),
+            None => {}
+        }
+        if let Some(waiting) = self.attr_wait.get_mut(&ino) {
+            return waiting.push(Box::new(move |s: &mut State, up| {
+                s.read(up, ino, offset, size, first, done)
+            }));
+        }
+        let n = &self.nodes[&ino];
         let (version, file_size) = (n.version, n.size);
         let end = offset.saturating_add(size).min(file_size);
         if offset >= end {
@@ -2250,6 +2459,7 @@ impl State {
                 }));
         }
         self.stats.store_hits += 1;
+        self.nodes.get_mut(&ino).unwrap().served = true;
         let mut out = Vec::with_capacity((end - offset) as usize);
         for c in c0..=c1 {
             let bytes = self.store.get((ino, c), version).unwrap();
@@ -2379,8 +2589,8 @@ impl State {
         let st = self.nodes.get_mut(&ino).unwrap().staged.as_mut().unwrap();
         st.idle(Instant::now());
         done(self, Ok(data.len() as u32));
-        if stale && let Some(tx) = &self.inval {
-            let _ = tx.send(ino);
+        if stale {
+            self.invalidate(ino, false);
         }
     }
 
@@ -2940,6 +3150,7 @@ impl State {
         let (mode, mtime) = (set.mode.map(|m| m & 0o7777), set.mtime.filter(|_| !later));
         if mode.is_some() || mtime.is_some() {
             let r = n.r;
+            n.own.push((n.mode, n.mtime));
             self.journal(up, |seq| {
                 RemoteMsg::SetAttr(SetAttr {
                     seq,

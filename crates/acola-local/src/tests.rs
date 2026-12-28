@@ -88,6 +88,7 @@ fn getdir(tree: &Tree, dir: NodeRef) -> Vec<(Vec<u8>, NodeRef, Kind)> {
             req: 1,
             dir,
             wanted: None,
+            afresh: false,
         },
     );
     let mut out = Vec::new();
@@ -207,6 +208,7 @@ fn names_never_leave_the_tree() {
                 req: 1,
                 dir: link,
                 wanted: None,
+                afresh: false,
             },
         );
         assert!(errno_of(&frames).is_some());
@@ -277,6 +279,7 @@ fn directory_swapped_for_a_symlink_is_not_followed() {
             req: 1,
             dir: a,
             wanted: None,
+            afresh: false,
         },
     );
     assert!(errno_of(&frames).is_some());
@@ -328,6 +331,7 @@ fn mount_points_are_empty_directories() {
             req: 1,
             dir: dev.1,
             wanted: None,
+            afresh: false,
         },
     );
     match decode(&frames[0]) {
@@ -509,6 +513,7 @@ fn large_directories_are_paged_with_the_wanted_name_first() {
             req: 3,
             dir: tree.root(),
             wanted: Some(wanted.clone()),
+            afresh: false,
         },
     );
     assert_eq!(frames.len(), 3);
@@ -922,13 +927,15 @@ fn messages_become_requests() {
         dir: NodeRef(2),
         cached: None,
         wanted: Some(b"x"),
+        afresh: None,
     });
     assert_eq!(
         Request::from_msg(&m),
         Some(Request::GetDir {
             req: 1,
             dir: NodeRef(2),
-            wanted: Some(b"x".to_vec())
+            wanted: Some(b"x".to_vec()),
+            afresh: false,
         })
     );
     let m = RemoteMsg::Read(Read {
@@ -971,6 +978,7 @@ fn pool_answers_every_request() {
             req: i as u64,
             dir: *d,
             wanted: None,
+            afresh: false,
         });
         pool.submit(Request::Lookup {
             req: 1000 + i as u64,
@@ -1151,6 +1159,7 @@ fn breadth_puts_what_the_build_asks_for_first_and_pauses_for_requests() {
         req: 1,
         dir: a,
         wanted: None,
+        afresh: false,
     });
     pool.submit(Request::Lookup {
         req: 2,
@@ -2085,6 +2094,31 @@ fn a_file_shown_again_after_it_was_changed_here_is_kept() {
     assert_eq!(fs::read(p.join("f.acola-build-1")).unwrap(), b"new");
 }
 
+/// f was edited here while the session waited for another build, and the remote listed it again
+/// before its build began: the build saw the edit, so its content for f is applied.
+#[test]
+fn a_file_listed_afresh_after_an_edit_is_the_one_the_build_saw() {
+    let t = TempDir::new();
+    let p = t.path();
+    write(&p.join("f"), "old");
+    let (tree, mut a) = applier(&t);
+    let root = tree.root();
+    let f = node(&tree, root, "f");
+    write(&p.join("f"), "edited");
+    let again = Request::GetDir {
+        req: 1,
+        dir: root,
+        wanted: None,
+        afresh: true,
+    };
+    ask(&tree, again);
+    a.journal(close(1, f, 1, 3));
+    a.data(1, 0, b"new");
+    a.finish();
+    assert_eq!(fs::read(p.join("f")).unwrap(), b"new");
+    assert_eq!(names(p), ["f"]);
+}
+
 /// What the node table keeps of a file, from stats alone: a record shown to the remote is set
 /// where none is, and only refreshed while mtime and size stay; a new birth time under the same
 /// file id is no exception; only the applier's own object replaces the record.
@@ -2173,7 +2207,7 @@ fn a_listing_older_than_the_applier_change_is_not_recorded() {
     std::thread::sleep(std::time::Duration::from_millis(30));
     a.journal(close(1, f, 1, 3));
     a.data(1, 0, b"one");
-    tree.learn_all(d, &stale).unwrap();
+    tree.learn_all(d, &stale, false).unwrap();
     a.journal(close(2, f, 2, 3));
     a.data(2, 0, b"two");
     assert!(a.finish().is_empty(), "{:?}", a.failures());

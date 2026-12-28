@@ -587,6 +587,12 @@ Class U1, body `GetDir`.
 | `cached` | option of u64 | Version of the listing the remote already has. |
 | `wanted` | option of bytes | The name being looked up: its page goes first. |
 
+Tagged fields:
+
+| Tag | Field | Encoding | Notes |
+|---|---|---|---|
+| 1 | `afresh` | bool | The build has seen nothing of the directory yet: what this shows replaces what earlier listings did as the files the build saw. Absent: false. |
+
 ### 0x12 LOOKUP
 
 Class U1, body `Lookup`.

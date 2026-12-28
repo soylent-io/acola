@@ -628,6 +628,14 @@ impl Union {
         self.handle(fh).filter(|h| matches!(**h, Handle::Upper(_)))
     }
 
+    /// The nodes that show the lower layer's `lower`.
+    pub fn nodes_of(&self, lower: Ino) -> Vec<Ino> {
+        (self.lock().nodes.iter())
+            .filter(|(_, n)| n.lower == Some(lower))
+            .map(|(&ino, _)| ino)
+            .collect()
+    }
+
     pub fn getattr(&self, ino: Ino, fh: Option<u64>) -> Result<Attr, Errno> {
         if let Some(h) = fh.and_then(|fh| self.upper_file(fh))
             && let Handle::Upper(f) = &*h

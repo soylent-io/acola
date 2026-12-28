@@ -564,9 +564,33 @@ Remote → local:
 - Validated entries and attributes get kernel timeouts of an hour, renewed while the session runs;
   local changes are to invalidate them with FUSE notify inval entry/inode. The kernel side works
   (task 1.2) [v]; acola sends them from task 6.3 (M2) [?], and until then a file changed locally
-  during a session keeps the attributes it was listed with on the build host. Missing names in
-  a complete listing are answered as negative entries (node id 0) with the same timeout; the
-  kernel caches them, and a plain ENOENT is not cached [v].
+  during a session keeps the attributes it was listed with on the build host until its content is
+  read (below). Missing names in a complete listing are answered as negative entries (node id 0)
+  with the same timeout; the kernel caches them, and a plain ENOENT is not cached [v].
+- Size and content are of one version. DATA at another version than the attributes known, or
+  with another end, makes the agent ask for the attributes (GETATTR); reads of the file wait for
+  them. If size or mtime differ, the kernel drops the file's attributes and pages. A program may
+  have taken the old size just before, or the kernel old pages: if the size changed, or some of
+  the old content was read, its reads fail with EIO until 1 s after the kernel dropped them, and
+  acola says so. An unread file edited at the same size is read at once. A copy-up of an edited
+  file, for a build that writes it, only has the kernel drop them. An edit of a file whose content
+  the build host holds, or that was listed empty, stays unseen until 6.3.
+  - Rejected: only correcting the kernel's size (a zero-length notify store raises it). A program
+    that reads up to the size `fstat` gave, as C compilers and Node.js do, still gets a cut file.
+  - [v] Fixed 2026-12-27: a file that grew after it was listed was read cut at its old size once;
+    the same content then read whole, as the kernel asks for the attributes again after a read.
+    Test: a grown small and large file, a shrunk one, one edited at the same size, a partly read
+    one, a `chmod` (`acola-remote` tests); a Linux and a macOS build host in both modes, where
+    macOS's kernel had read a shrunk file with zeros after its end.
+- A session that waited for another build of the tree drops the listings it got before the wait
+  and asks for all of them again at once: the user may have edited, added or removed files
+  meanwhile. Contents pushed before stay, by version. These GETDIRs are marked (`afresh`), and
+  the client takes what they show as what the build saw: the build may rewrite an edited file.
+  A GETDIR sent later is not marked, as the build may have seen the files under other names: a
+  file edited and moved during the wait into a directory not listed before is still refused.
+  - [v] Fixed 2026-12-27: such a session showed the tree as it was when it started. Test: a file
+    grown and one added and removed during the wait (`acola-remote` tests); a Linux and a macOS
+    build host.
 - `open` never goes over the network: acola answers it locally, or the kernel does not send it
   (`NO_OPEN_SUPPORT`, below). FLUSH is answered ENOSYS, so the kernel sends it once per
   session (fuse-dispatch F4); dirty pages are still written back at close. FOPEN_KEEP_CACHE

@@ -34,7 +34,8 @@ ones, and a local edit must never stay hidden behind the host's copy.
 - Blackouts: a session marker with the host's boot id tells a host power loss from an
   interrupt; that session's pending copy-back is dropped, never sent, and reported. The client
   applies by temp file, fsync and rename, and removes leftover temp files at start.
-- FUSE invalidations of the lower layer are held while the overlay is mounted.
+- FUSE invalidations of the lower layer are held while the overlay is mounted, but for a file
+  whose content the kernel asks for after an edit.
 - One host state for both modes: host outputs live at their tree paths in one upper directory,
   bind-mounted in plain mode and the overlay's `upperdir` in the mode, so a tree can switch
   modes from one build to the next without conversion; recovery runs before either mode mounts.

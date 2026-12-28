@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use acola_proto::{
-    Applied, Attr as WireAttr, Class, Data, Dir, Entry, ErrReply, HashAnswer, ItemKind, Kind,
-    LocalMsg, Message, NAME_MAX, NodeRef, RemoteMsg,
+    Applied, Attr as WireAttr, AttrReply, Class, Data, Dir, Entry, ErrReply, HashAnswer, ItemKind,
+    Kind, LocalMsg, Message, NAME_MAX, NodeRef, RemoteMsg,
 };
 
-use crate::fs::{Attr, Done, Dropped, Errno, Fs, Job, ROOT, SetAttrs, Spawn, Upstream};
+use crate::fs::{Attr, Done, Dropped, Errno, Fs, Inval, Job, ROOT, SetAttrs, Spawn, Upstream};
 use crate::staging::Staging;
 use crate::store::CHUNK;
 
@@ -222,6 +222,7 @@ fn req_of(msgs: &[(u8, Vec<u8>)], name: &str) -> u64 {
     match RemoteMsg::decode(msgs[0].0, &msgs[0].1).unwrap() {
         RemoteMsg::GetDir(g) => g.req,
         RemoteMsg::Read(r) => r.req,
+        RemoteMsg::GetAttr(g) => g.req,
         m => panic!("{}", m.name()),
     }
 }
@@ -1805,7 +1806,12 @@ fn an_append_at_a_stale_size_goes_to_the_end_and_invalidates() {
     let rx = write_ino(&t, f, 0, true, b"x");
     data(&t, req_of(&t.up.take(), "READ"), 12, 0, true, b"abcde");
     assert_eq!(now(&rx), Ok(1));
-    assert_eq!(invals.try_recv(), Ok(f));
+    // Once for the size the copy-up found, once for the append.
+    let drop = Inval {
+        ino: f,
+        torn: false,
+    };
+    assert_eq!(invals.try_iter().collect::<Vec<_>>(), [drop, drop]);
     // At the right size: nothing to drop.
     assert_eq!(now(&write_ino(&t, f, 6, true, b"y")), Ok(1));
     assert!(invals.try_recv().is_err());
@@ -2163,6 +2169,7 @@ fn an_older_reply_after_a_newer_one_keeps_the_newer_version() {
     for p in parts(&r2, 23, 2_000, &new, 64 << 10) {
         send_part(&t, r2.req, &p);
     }
+    attr_reply(&t, 23, attr_at(Kind::File, size, 2_000));
     assert_eq!(now(&far).unwrap(), &new[..10]);
     for p in parts(&r1, 23, 1_000, &old, 64 << 10) {
         send_part(&t, r1.req, &p);
@@ -2209,6 +2216,7 @@ fn a_lower_version_asked_for_later_is_taken() {
     t.fs.read(f, 0, 10, done);
     let r = reads(&t).remove(0);
     data_at(&t, r.req, 25, 2_000, 0, true, b"hello");
+    attr_reply(&t, 25, attr_at(Kind::File, 5, 2_000));
     assert_eq!(now(&first).unwrap(), b"hello");
     // Gone from the store (a test can't evict): the next read asks at the lower version.
     t.fs.forget_chunks_for_tests(f);
@@ -2216,8 +2224,342 @@ fn a_lower_version_asked_for_later_is_taken() {
     t.fs.read(f, 0, 10, done);
     let r = reads(&t).remove(0);
     data_at(&t, r.req, 25, 1_500, 0, true, b"world");
+    // The same mtime: an edit would fail the read, as the kernel may hold the old content.
+    let back = WireAttr {
+        ctime: 1_500,
+        ..attr_at(Kind::File, 5, 2_000)
+    };
+    attr_reply(&t, 25, back);
     assert_eq!(now(&rx).unwrap(), b"world");
     assert_eq!(t.fs.getattr(f).unwrap().ctime, 1_500);
+}
+
+// ---- files edited on the client during the session (native-protocol D10) ----
+
+/// The attributes of an object of `size` bytes, last changed at `version`.
+fn attr_at(kind: Kind, size: u64, version: u64) -> WireAttr<'static> {
+    WireAttr {
+        mtime: version as i64,
+        ctime: version as i64,
+        ..attr(kind, size)
+    }
+}
+
+/// Answers the GETATTR sent, perhaps among other messages.
+fn attr_reply(t: &T, node: u64, attr: WireAttr<'_>) {
+    let mut sent = t.up.take();
+    sent.retain(|m| names(std::slice::from_ref(m)) == ["GETATTR"]);
+    let req = req_of(&sent, "GETATTR");
+    t.fs.on_msg(&LocalMsg::Attr(AttrReply {
+        req,
+        node: NodeRef(node),
+        attr,
+    }));
+}
+
+fn read_at(t: &T, ino: u64, offset: u64, size: u32) -> Receiver<Result<Vec<u8>, Errno>> {
+    let (done, rx) = answer();
+    t.fs.read(ino, offset, size, done);
+    rx
+}
+
+/// A listed file `f` of `size` bytes the kernel has looked up, and what is to be dropped.
+fn looked_up(t: &T, size: u64) -> (u64, Receiver<Inval>) {
+    let (tx, invals) = channel();
+    t.fs.set_inval(tx);
+    listed(t, &[(b"f", 30, Kind::File, size)]);
+    (ino(t, ROOT, "f"), invals)
+}
+
+#[test]
+fn a_file_that_grew_since_it_was_listed_is_not_read_cut_at_its_old_size() {
+    let t = setup();
+    let (f, invals) = looked_up(&t, 5);
+    let first = read_at(&t, f, 0, 4096);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 30, 2_000, 0, true, b"hello world");
+    // The new content waits for the attributes it belongs to.
+    pending(&first);
+    attr_reply(&t, 30, attr_at(Kind::File, 11, 2_000));
+    // The kernel, and perhaps the reader, took the old size: no content rather than a cut one.
+    assert_eq!(now(&first), Err(libc::EIO));
+    let a = t.fs.getattr(f).unwrap();
+    assert_eq!((a.size, a.mtime), (11, 2_000));
+    assert_eq!(invals.try_recv(), Ok(Inval { ino: f, torn: true }));
+    // Another try of the same reader fails too, also just after the kernel dropped the size.
+    assert_eq!(now(&read_at(&t, f, 0, 4096)), Err(libc::EIO));
+    t.fs.invalidated(f);
+    assert_eq!(now(&read_at(&t, f, 0, 4096)), Err(libc::EIO));
+    let long_ago = Instant::now() - Duration::from_secs(5);
+    t.fs.invalidated_at(f, long_ago);
+    assert_eq!(now(&read_at(&t, f, 0, 4096)).unwrap(), b"hello world");
+    assert!(t.up.take().is_empty());
+}
+
+/// A large file's first chunk says nothing of the new size.
+#[test]
+fn a_large_file_that_grew_gets_its_size_before_its_content_is_read() {
+    let t = setup();
+    let (f, invals) = looked_up(&t, 2 * CHUNK);
+    let first = read_at(&t, f, 0, 10);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 30, 2_000, 0, false, &vec![2; CHUNK as usize]);
+    attr_reply(&t, 30, attr_at(Kind::File, 3 * CHUNK, 2_000));
+    assert_eq!(now(&first), Err(libc::EIO));
+    assert_eq!(t.fs.getattr(f).unwrap().size, 3 * CHUNK);
+    assert_eq!(invals.try_recv(), Ok(Inval { ino: f, torn: true }));
+}
+
+/// The size the kernel holds is right, and it has none of the old content.
+#[test]
+fn an_unread_file_edited_at_the_same_size_is_read_at_once() {
+    let t = setup();
+    let (f, invals) = looked_up(&t, 5);
+    let rx = read_at(&t, f, 0, 4096);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 30, 2_000, 0, true, b"newer");
+    attr_reply(&t, 30, attr_at(Kind::File, 5, 2_000));
+    assert_eq!(now(&rx).unwrap(), b"newer");
+    let torn = false;
+    assert_eq!(invals.try_recv(), Ok(Inval { ino: f, torn }));
+}
+
+/// macOS's kernel fills the read up with zeros.
+#[test]
+fn a_file_that_shrank_is_not_read_at_its_old_size() {
+    let t = setup();
+    let (f, invals) = looked_up(&t, 5);
+    let rx = read_at(&t, f, 0, 4096);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 30, 2_000, 0, true, b"new");
+    attr_reply(&t, 30, attr_at(Kind::File, 3, 2_000));
+    assert_eq!(now(&rx), Err(libc::EIO));
+    assert_eq!(invals.try_recv(), Ok(Inval { ino: f, torn: true }));
+}
+
+#[test]
+fn old_and_new_content_of_a_file_are_not_mixed() {
+    let t = setup();
+    let (f, invals) = looked_up(&t, 8 * CHUNK);
+    let rx = read_at(&t, f, 0, 10);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 30, 1_000, 0, false, &vec![1; CHUNK as usize]);
+    assert_eq!(now(&rx).unwrap(), [1; 10]);
+    t.up.take();
+    let rx = read_at(&t, f, 6 * CHUNK, 10);
+    let r = reads(&t).remove(0);
+    let new = vec![2; CHUNK as usize];
+    data_at(&t, r.req, 30, 2_000, 6 * CHUNK, false, &new);
+    attr_reply(&t, 30, attr_at(Kind::File, 8 * CHUNK, 2_000));
+    assert_eq!(now(&rx), Err(libc::EIO));
+    assert_eq!(invals.try_recv(), Ok(Inval { ino: f, torn: true }));
+}
+
+/// A `chmod` moves the version, not the content.
+#[test]
+fn a_new_version_with_the_same_content_fails_no_read() {
+    let t = setup();
+    let (f, invals) = looked_up(&t, 5);
+    let rx = read_at(&t, f, 0, 4096);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 30, 1_000, 0, true, b"hello");
+    assert_eq!(now(&rx).unwrap(), b"hello");
+    t.fs.forget_chunks_for_tests(f);
+    let rx = read_at(&t, f, 0, 4096);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 30, 2_000, 0, true, b"hello");
+    let same = WireAttr {
+        mtime: 1_000,
+        ..attr_at(Kind::File, 5, 2_000)
+    };
+    attr_reply(&t, 30, same);
+    assert_eq!(now(&rx).unwrap(), b"hello");
+    assert!(invals.try_recv().is_err());
+}
+
+/// The client applying the build's `chmod` and `touch` moves the version too.
+#[test]
+fn the_builds_own_mode_and_time_are_no_edit() {
+    let t = setup();
+    let (f, invals) = looked_up(&t, 5);
+    let rx = read_at(&t, f, 0, 4096);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 30, 1_000, 0, true, b"hello");
+    now(&rx).unwrap();
+    let set = SetAttrs {
+        mode: Some(0o755),
+        size: None,
+        atime: None,
+        mtime: Some(5_000),
+    };
+    op(|done| t.fs.setattr(f, set, done)).unwrap();
+    t.up.take();
+    // The mode applied, the time not yet; then both.
+    for (version, mtime) in [(2_000, 1_000), (3_000, 5_000)] {
+        t.fs.forget_chunks_for_tests(f);
+        let rx = read_at(&t, f, 0, 4096);
+        let r = reads(&t).remove(0);
+        data_at(&t, r.req, 30, version, 0, true, b"hello");
+        let applied = WireAttr {
+            mode: 0o755,
+            mtime,
+            ..attr_at(Kind::File, 5, version)
+        };
+        attr_reply(&t, 30, applied);
+        assert_eq!(now(&rx).unwrap(), b"hello");
+        let a = t.fs.getattr(f).unwrap();
+        assert_eq!((a.mode, a.mtime), (0o755, 5_000));
+    }
+    assert!(invals.try_recv().is_err());
+}
+
+#[test]
+fn what_the_client_applies_in_part_is_no_edit() {
+    let t = setup();
+    let (f, invals) = looked_up(&t, 5);
+    let rx = read_at(&t, f, 0, 4096);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 30, 1_000, 0, true, b"hello");
+    now(&rx).unwrap();
+    let set = SetAttrs {
+        mode: Some(0o4755),
+        size: None,
+        atime: None,
+        mtime: Some(7_123_456_789),
+    };
+    op(|done| t.fs.setattr(f, set, done)).unwrap();
+    t.fs.forget_chunks_for_tests(f);
+    t.up.take();
+    let rx = read_at(&t, f, 0, 4096);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 30, 2_000, 0, true, b"hello");
+    let applied = WireAttr {
+        // No set-id bits and whole seconds.
+        mode: 0o755,
+        mtime: 7_000_000_000,
+        ..attr_at(Kind::File, 5, 2_000)
+    };
+    attr_reply(&t, 30, applied);
+    assert_eq!(now(&rx).unwrap(), b"hello");
+    let a = t.fs.getattr(f).unwrap();
+    assert_eq!((a.mode, a.mtime), (0o4755, 7_123_456_789));
+    assert!(invals.try_recv().is_err());
+}
+
+#[test]
+fn the_builds_earlier_mode_and_time_do_not_replace_its_last() {
+    let t = setup();
+    let (f, invals) = looked_up(&t, 5);
+    let rx = read_at(&t, f, 0, 4096);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 30, 1_000, 0, true, b"hello");
+    now(&rx).unwrap();
+    for (mode, mtime) in [(0o755, 5_000), (0o600, 6_000)] {
+        let set = SetAttrs {
+            mode: Some(mode),
+            size: None,
+            atime: None,
+            mtime: Some(mtime),
+        };
+        op(|done| t.fs.setattr(f, set, done)).unwrap();
+    }
+    t.up.take();
+    for (version, mode, mtime) in [(2_000, 0o755, 5_000), (3_000, 0o600, 6_000)] {
+        t.fs.forget_chunks_for_tests(f);
+        let rx = read_at(&t, f, 0, 4096);
+        let r = reads(&t).remove(0);
+        data_at(&t, r.req, 30, version, 0, true, b"hello");
+        let applied = WireAttr {
+            mode,
+            mtime,
+            ..attr_at(Kind::File, 5, version)
+        };
+        attr_reply(&t, 30, applied);
+        assert_eq!(now(&rx).unwrap(), b"hello");
+        let a = t.fs.getattr(f).unwrap();
+        assert_eq!((a.mode, a.mtime), (0o600, 6_000));
+    }
+    assert!(invals.try_recv().is_err());
+}
+
+#[test]
+fn a_file_whose_new_attributes_do_not_come_is_not_read_at_the_old_size() {
+    let t = setup();
+    let (f, _invals) = looked_up(&t, 5);
+    let rx = read_at(&t, f, 0, 4096);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 30, 2_000, 0, true, b"hello world");
+    let req = req_of(&t.up.take(), "GETATTR");
+    let errno = libc::EACCES as u32;
+    t.fs.on_msg(&LocalMsg::Err(ErrReply { req, errno }));
+    assert_eq!(now(&rx), Err(libc::EIO));
+}
+
+#[test]
+fn what_was_listed_before_a_wait_is_listed_again() {
+    let t = setup();
+    let page = |req, dir, entries: &[(&'static [u8], u64, Kind, u64, u64)]| {
+        let entries = entries
+            .iter()
+            .map(|&(name, node, kind, size, version)| Entry {
+                name,
+                node: NodeRef(node),
+                attr: attr_at(kind, size, version),
+            })
+            .collect();
+        dir_entries(&t.fs, req, NodeRef(dir), entries);
+    };
+    let root: [(&[u8], u64, Kind, u64, u64); 2] =
+        [(b"d", 10, Kind::Dir, 0, 1), (b"f", 11, Kind::File, 5, 1)];
+    page(None, 2, &root);
+    page(None, 10, &[(b"gone", 12, Kind::File, 5, 1)]);
+    push(&t, 11, 1, 0, true, b"hello");
+    t.fs.relist();
+    let sent = t.up.take();
+    assert_eq!(names(&sent), ["GETATTR", "GETDIR", "GETDIR"]);
+    for (ty, body) in &sent[1..] {
+        let RemoteMsg::GetDir(g) = RemoteMsg::decode(*ty, body).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(g.afresh, Some(true));
+    }
+    // Read before the wait ended, and still on its way.
+    page(None, 2, &root);
+    let rx = lookup(&t.fs, ROOT, "f");
+    pending(&rx);
+    page(
+        Some(req_of(&sent[1..2], "GETDIR")),
+        2,
+        &[(b"d", 10, Kind::Dir, 0, 1), (b"f", 11, Kind::File, 11, 2)],
+    );
+    let f = now(&rx).unwrap().unwrap();
+    assert_eq!(f.size, 11);
+    // The directory listed before was asked for ahead of its use; one that fails is asked for
+    // again when used, and no longer `afresh`: the build may have seen its files elsewhere.
+    let d = ino(&t, ROOT, "d");
+    t.up.take();
+    let req = req_of(&sent[2..], "GETDIR");
+    let errno = libc::ESTALE as u32;
+    t.fs.on_msg(&LocalMsg::Err(ErrReply { req, errno }));
+    let gone = lookup(&t.fs, d, "gone");
+    let sent = t.up.take();
+    let req = req_of(&sent, "GETDIR");
+    let RemoteMsg::GetDir(g) = RemoteMsg::decode(sent[0].0, &sent[0].1).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(g.afresh, None);
+    page(Some(req), 10, &[(b"added", 13, Kind::File, 5, 2)]);
+    assert_eq!(now(&gone).unwrap(), None);
+    assert!(now(&lookup(&t.fs, d, "added")).unwrap().is_some());
+    // The copy-back's base is what the build can see.
+    let crate::overlay::Base::Present(base) = t.fs.base_of(b"f") else {
+        panic!("no base");
+    };
+    assert_eq!(base.size, 11);
+    let rx = read_at(&t, f.ino, 0, 4096);
+    let r = reads(&t).remove(0);
+    data_at(&t, r.req, 11, 2, 0, true, b"hello world");
+    assert_eq!(now(&rx).unwrap(), b"hello world");
 }
 
 // ---- delta copy-back (delta-copy-back D3) ----

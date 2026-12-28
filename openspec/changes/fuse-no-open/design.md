@@ -60,6 +60,7 @@
 - Between the reply and the invalidation a reader can see the bytes at the stale offset in the
   page cache; D13's direct I/O had the same window for a reader that cached the last page
   before 6.6.
+- The same thread sends the invalidations of files edited on the client (native-protocol D10).
 - Appenders through the one kernel append at its size, which is the file's: their offsets
   match the end and nothing changes for them.
 

@@ -460,6 +460,10 @@ protocol! {
             cached: Option<u64>,
             /// The name being looked up: its page goes first.
             wanted: Option<&'a [u8]>,
+            ;
+            /// The build has seen nothing of the directory yet: what this shows replaces what
+            /// earlier listings did as the files the build saw. Absent: false.
+            1 => afresh: bool,
         }
         Lookup<'a> {
             req: u64,

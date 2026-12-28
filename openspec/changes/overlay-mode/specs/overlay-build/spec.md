@@ -65,8 +65,9 @@ local tree is what the next build sees.
 
 ### Requirement: Local edits during an overlay build
 In the overlay mode acola SHALL keep the lower layer as the kernel first cached it while the
-overlay is mounted, and a file both changed by the build and edited locally during it SHALL keep
-the local edit, with the build's file set aside and reported.
+overlay is mounted, except a file whose content the kernel asks for after the edit, and a file
+both changed by the build and edited locally during it SHALL keep the local edit, with the build's file set aside
+and reported.
 
 #### Scenario: Edit of a file the build also writes
 - **WHEN** the user edits `config.h` while the build rewrites it

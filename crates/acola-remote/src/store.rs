@@ -169,6 +169,15 @@ impl Store {
         }
     }
 
+    /// Drops the chunks of `ino`, a file of `size` bytes, that are not of `version`.
+    pub fn drop_other_versions(&mut self, ino: u64, size: u64, version: u64) {
+        for c in 0..size.div_ceil(CHUNK).max(1) {
+            if !self.contains((ino, c), version) {
+                self.remove((ino, c));
+            }
+        }
+    }
+
     pub fn remove(&mut self, key: Key) {
         if let Some(c) = self.chunks.remove(&key) {
             if self.unread.remove(&c.tick).is_none() {

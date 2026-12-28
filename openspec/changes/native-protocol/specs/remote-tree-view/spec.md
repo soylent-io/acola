@@ -49,6 +49,21 @@ attributes the build host held before the change SHALL NOT be served after it.
 - **WHEN** a file is deleted locally while the build runs
 - **THEN** within 2 seconds lookups of it on the build host fail with "no such file"
 
+### Requirement: Size and content of one version
+A read of a file edited locally during the session SHALL NOT give its new content at its old
+size, nor old and new content mixed; where a program may have taken the old size or content, the
+read SHALL fail and acola SHALL name the file. This holds in the overlay mode too.
+
+#### Scenario: A file grows before its first read
+- **WHEN** a file the build has listed but not read grows locally, and the build reads it
+- **THEN** the read fails with an I/O error and acola names the file; read again 2 seconds later,
+  it has its new size and whole new content
+
+#### Scenario: An edit while the session waits
+- **WHEN** a session waits for another build of the tree, and files are edited, added and deleted
+  locally meanwhile
+- **THEN** its build sees the tree as it is after the wait
+
 ### Requirement: File types and attributes
 The build host SHALL show regular files, directories and symlinks with their local names, modes,
 sizes and modification times. Two names of one local inode SHALL be one inode on the build host,

@@ -22,7 +22,7 @@ use acola_proto::{
     Secret, SigNum, Stat, Stream,
 };
 
-use crate::fs::{CopyThread, Fs, Upstream};
+use crate::fs::{CopyThread, Fs, Inval, Upstream};
 use crate::git::cred::Credential;
 use crate::lanes::LaneSocket;
 use crate::overlay::{self, Host, Keep, RealDisk};
@@ -515,12 +515,18 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         by_default,
     );
     // One build of the tree in the mode at a time; plain ones share it after their start (V8).
+    let mut waited = false;
     let (tree_lock, settle) = overlay::lock_tree(&paths, want_overlay, || {
+        waited = true;
         say(
             h,
             "acola: another build of this tree runs on this host; waiting for it to end",
         );
     })?;
+    // The user may have edited the tree meanwhile.
+    if waited {
+        fs.relist();
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let finishing = Arc::new(AtomicBool::new(false));
@@ -613,32 +619,42 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         config.io_uring = cfg!(target_os = "linux");
     }
     let fd = build.fuse.try_clone()?;
+    // `kernel_nodes`: the kernel's inodes that show one of `fs`'s.
+    let (served, kernel_nodes) = match union {
+        true => serve_union(&fs, &paths.upper(), fd, config)?,
+        false => {
+            let f = crate::fuse::Fuse::new(fs.clone(), host_outputs);
+            let same: KernelNodes = Box::new(|ino| vec![ino]);
+            (serve(f, fd, config)?, same)
+        }
+    };
     let Served {
         skipped: fuse_skipped,
         meter: fuse_meter,
         rings,
         notifier,
         thread: fuse,
-    } = match union {
-        true => serve_union(&fs, &paths.upper(), fd, config)?,
-        false => serve(crate::fuse::Fuse::new(fs.clone(), host_outputs), fd, config)?,
-    };
+    } = served;
     let got = Arc::new(OnceLock::<bool>::new());
     // Invalidations leave from a thread of their own: the kernel may hold the pages they drop
-    // until a request is answered (fuse-no-open N5). The union's nodes are not `Fs`'s, and the
-    // mode sends none (V9).
-    if !union {
-        let (inval, invals) = std::sync::mpsc::channel::<u64>();
-        fs.set_inval(inval);
-        let inval_got = got.clone();
-        thread::Builder::new()
-            .name("acola-inval".into())
-            .spawn(move || {
-                forward_invals(invals, &inval_got, |ino| {
+    // until a request is answered (fuse-no-open N5).
+    let (inval, invals) = std::sync::mpsc::channel::<Inval>();
+    fs.set_inval(inval);
+    let (inval_fs, inval_h) = (Arc::downgrade(&fs), h.clone());
+    thread::Builder::new()
+        .name("acola-inval".into())
+        .spawn(move || {
+            for i in invals {
+                let Some(fs) = inval_fs.upgrade() else { return };
+                if i.torn {
+                    say(&inval_h, &torn_line(fs.rel_path(i.ino)));
+                }
+                for ino in kernel_nodes(i.ino) {
                     let _ = notifier.inval_inode(fuser::INodeNo(ino), 0, -1);
-                })
-            })?;
-    }
+                }
+                fs.invalidated(i.ino);
+            }
+        })?;
     // The namespace script says which mode it mounted once the FUSE session serves the
     // overlay's lookups. A build refused the overlay runs as a plain one: it shares the tree's
     // lock, and its results need no sync on the client (V1, V5, V8).
@@ -1173,6 +1189,9 @@ fn fuse_queues(asked: Option<u32>, cpus: usize) -> usize {
     }
 }
 
+/// The kernel's inodes that show an inode of [`Fs`]: more or fewer than one through the union.
+type KernelNodes = Box<dyn Fn(u64) -> Vec<u64> + Send>;
+
 /// A FUSE session being served.
 struct Served {
     skipped: Arc<std::sync::Mutex<Vec<String>>>,
@@ -1189,9 +1208,13 @@ fn serve_union(
     upper: &Path,
     fd: std::os::fd::OwnedFd,
     config: fuser::Config,
-) -> io::Result<Served> {
-    let u = crate::union::Union::new(fs.clone(), upper)?;
-    serve(crate::fuse::UnionFuse::new(Arc::new(u))?, fd, config)
+) -> io::Result<(Served, KernelNodes)> {
+    let u = Arc::new(crate::union::Union::new(fs.clone(), upper)?);
+    let served = serve(crate::fuse::UnionFuse::new(u.clone())?, fd, config)?;
+    // Weak: the union holds `fs`, which holds the channel the invalidations come on.
+    let u = Arc::downgrade(&u);
+    let nodes = move |ino| u.upgrade().map_or_else(Vec::new, |u| u.nodes_of(ino));
+    Ok((served, Box::new(nodes)))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1200,7 +1223,7 @@ fn serve_union(
     _: &Path,
     _: std::os::fd::OwnedFd,
     _: fuser::Config,
-) -> io::Result<Served> {
+) -> io::Result<(Served, KernelNodes)> {
     unreachable!("the kernel mounts the union here (platform::AGENT_UNION)")
 }
 
@@ -1272,19 +1295,13 @@ fn report(fs: &Fs, error: Option<String>) {
     }
 }
 
-/// Sends the invalidations `invals` brings to the kernel, except once the build got the overlay:
-/// its view of the lower layer stays as the kernel first cached it (V9). Until the namespace
-/// script says which mode it mounted, they go out.
-fn forward_invals(
-    invals: std::sync::mpsc::Receiver<u64>,
-    mounted: &OnceLock<bool>,
-    mut send: impl FnMut(u64),
-) {
-    for ino in invals {
-        if mounted.get() != Some(&true) {
-            send(ino);
-        }
-    }
+/// What the user reads when reads of the file at `path` fail because it was edited.
+fn torn_line(path: Option<Vec<u8>>) -> String {
+    let path = path.unwrap_or_default();
+    format!(
+        "acola: {} was edited while the build was reading it, so its reads fail for a second; build again",
+        String::from_utf8_lossy(&path)
+    )
 }
 
 /// Reads one of the build's output pipes into IO frames, while the queue has room.
@@ -1497,27 +1514,6 @@ mod tests {
     use super::*;
 
     use acola_proto::{Attr, Kind, LocalHello, Secret};
-
-    #[test]
-    fn invalidations_are_held_once_the_build_got_the_overlay() {
-        let run = |mounted: Option<bool>| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let got = OnceLock::new();
-            tx.send(1).unwrap();
-            if let Some(m) = mounted {
-                let _ = got.set(m);
-            }
-            tx.send(2).unwrap();
-            drop(tx);
-            let mut sent = Vec::new();
-            forward_invals(rx, &got, |ino| sent.push(ino));
-            sent
-        };
-        // Read after the mode is known: an overlay mount sends none, not even earlier ones.
-        assert_eq!(run(Some(true)), Vec::<u64>::new());
-        assert_eq!(run(Some(false)), [1, 2]);
-        assert_eq!(run(None), [1, 2]);
-    }
 
     #[test]
     fn the_mode_needs_the_unionfs_fix_where_rmdir_panics() {

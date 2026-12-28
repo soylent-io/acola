@@ -75,6 +75,7 @@ pub enum Request {
         req: u64,
         dir: NodeRef,
         wanted: Option<Vec<u8>>,
+        afresh: bool,
     },
     Lookup {
         req: u64,
@@ -102,6 +103,7 @@ impl Request {
                 req: m.req,
                 dir: m.dir,
                 wanted: m.wanted.map(<[u8]>::to_vec),
+                afresh: m.afresh == Some(true),
             },
             RemoteMsg::Lookup(m) => Request::Lookup {
                 req: m.req,
@@ -160,9 +162,12 @@ fn send(out: &dyn Transport, msg: LocalMsg<'_>) -> Result<(), Fail> {
 /// Answers one request. Errors of the tree go back as ERR; the result is the transport's.
 pub fn serve(tree: &Tree, out: &dyn Transport, r: &Request) -> io::Result<()> {
     let result = match r {
-        Request::GetDir { req, dir, wanted } => {
-            get_dir(tree, out, Some(*req), *dir, wanted.as_deref()).map(drop)
-        }
+        Request::GetDir {
+            req,
+            dir,
+            wanted,
+            afresh,
+        } => get_dir(tree, out, Some(*req), *dir, wanted.as_deref(), *afresh).map(drop),
         Request::Lookup { req, dir, name } => lookup(tree, out, *req, *dir, name),
         Request::GetAttr { req, node } => get_attr(tree, out, *req, *node),
         Request::Read {
@@ -232,7 +237,7 @@ pub fn push_path(tree: &Tree, out: &dyn Transport, path: &Path) -> io::Result<No
     let mut dir = tree.root();
     for name in path.components() {
         let name = name.as_os_str().as_bytes();
-        dir = match get_dir(tree, out, None, dir, Some(name)) {
+        dir = match get_dir(tree, out, None, dir, Some(name), false) {
             Ok(Some(node)) => node,
             Ok(None) => {
                 return Err(io::Error::new(
@@ -251,7 +256,7 @@ pub fn push_path(tree: &Tree, out: &dyn Transport, path: &Path) -> io::Result<No
 
 /// Pushes `dir`'s listing.
 pub(crate) fn push_dir(tree: &Tree, out: &dyn Transport, dir: NodeRef) -> io::Result<()> {
-    get_dir(tree, out, None, dir, None)?;
+    get_dir(tree, out, None, dir, None, false)?;
     Ok(())
 }
 
@@ -262,12 +267,14 @@ pub(crate) fn push_file(tree: &Tree, out: &dyn Transport, file: NodeRef) -> io::
 }
 
 /// Sends `dir`'s listing, as the answer to `req` or as a push; returns the node of `wanted`.
+/// `afresh`: as [`Tree::learn_all`].
 fn get_dir(
     tree: &Tree,
     out: &dyn Transport,
     req: Option<u64>,
     dir: NodeRef,
     wanted: Option<&[u8]>,
+    afresh: bool,
 ) -> Result<Option<NodeRef>, Fail> {
     let fd = match tree.open_dir(dir)? {
         Opened::Dir(fd, _) => fd,
@@ -285,7 +292,7 @@ fn get_dir(
     };
     let (st, mut raw) = consistent(fd.as_fd(), |st| platform::list(fd.as_fd(), st.mount))?;
     raw.retain(|e| !is_temp(&e.name));
-    let nodes = tree.learn_all(dir, &raw)?;
+    let nodes = tree.learn_all(dir, &raw, afresh)?;
     let entries: Vec<Listed> = raw
         .into_iter()
         .zip(nodes)

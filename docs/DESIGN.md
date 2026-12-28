@@ -91,6 +91,11 @@ The build sees your tree as it is on your machine, fetched lazily (D1, D10):
   pieces have arrived, in whatever order. The client reads and sends a reply one chunk at a
   time, so a large file never sits whole in its memory. Content lives in a RAM store with LRU
   eviction; source content is never written to the host's disk.
+- **Edits during a session.** Content that arrives at another version than the attributes makes
+  the agent ask for the new attributes before any reader gets it, and the kernel drops what it
+  held of the file. If its size changed, or its old content was partly read, its reads fail with an
+  I/O error for about a second and acola names it: a program that took the old size could read a
+  cut file. A session that waited for another build of the tree asks for its listings again.
 - **Symlinks** travel with the attributes; hard links are two names with one file id.
 - **Requests answered later.** A request whose data has not arrived waits for it without holding
   up the others (replies are deferred, directory operations run in parallel).
@@ -247,7 +252,8 @@ The applier (`acola-local`) applies the journal in order:
 - A file changed here during the build is kept. The client remembers each file's mtime and size as
   it first showed them to the agent, or as it left them itself after changing a file that had not
   changed; showing an edited file again does not replace that, so the build's content for it is
-  refused even if the build read the edit. When the build rewrites, truncates, sets the times of,
+  refused even if the build read the edit. Only the listings a session asks for again after waiting
+  for another build, before its own starts, replace it. When the build rewrites, truncates, sets the times of,
   removes or renames over a file that now differs, or one the agent was never shown, the operation
   fails and acola exits 70: the file stays as it is. Content the build wrote for it goes beside it
   as `<name>.acola-build-<content id>`, also after a refused removal; after a refused truncation or

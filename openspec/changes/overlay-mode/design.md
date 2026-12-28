@@ -253,10 +253,15 @@ Each pending entry is in one phase, recorded in the journal:
 
 ### V9. Local edits while mounted
 
-- While the overlay is mounted the agent holds every FUSE invalidation of the lower layer (D11's
-  INVAL, persistent mode's watcher): the kernel's cached entries, attributes and pages stay as
-  the build first saw them, so the overlay's view does not change under it. A lookup or read
-  the kernel had not cached reaches the agent and gets the client's current version.
+- One invalidation goes out while the overlay is mounted: of a file whose content came at another
+  version than its attributes (native-protocol D10), as its view has changed already. It drops
+  attributes and pages, no name. [v] 2026-12-27, a Linux build host: the file then shows its new
+  size and content.
+- No other FUSE invalidation of the lower layer goes out while the overlay is mounted: nothing
+  makes one today, and those to come (D11's INVAL, persistent mode's watcher) are to be held:
+  the kernel's cached entries, attributes and pages stay as the build first saw them, so the
+  overlay's view does not change under it. A lookup or read the kernel had not cached reaches the
+  agent and gets the client's current version.
 - So an edit during the build is seen by the build where the kernel had not cached the file,
   and not where it had; remote-tree-view's "Local edits during a build" does not hold in the
   mode. After the build the invalidations are dropped with the mount. A file the build changed
@@ -422,8 +427,7 @@ Where the first implementation differs from V1–V12; the decisions above stand 
   mode (the smoke suite's "target/ stays remote" holds either way).
 - The agent asks for the mode before it knows whether the kernel grants it; the namespace
   script says which mode it mounted on the socket that handed over the FUSE descriptor.
-  Invalidations go out until then, and after that only in plain mode. The client applies
-  durably in every session; a build refused the mode shares the tree's lock from then on, and
+  The client applies durably in every session; a build refused the mode shares the tree's lock from then on, and
   the agent sends the optional PLAIN with the last journal operation of the start: later
   results need no sync (the reconciled ones before it still do). An agent sends PLAIN for
   every plain build, `overlay = false` included, so a copy-back at its start is synced too

@@ -69,6 +69,8 @@ enum Record {
     /// so it counts as changed even when the remote looked at it after the change; a stat taken
     /// before the applier's change and stored after it changes nothing either.
     Shown,
+    /// Shown again before the build saw anything: replaces what an older stat recorded.
+    Afresh,
     /// A new name of an object the applier renamed or linked: the record stays as it is, so a
     /// change made here before is still seen.
     Moved,
@@ -89,7 +91,8 @@ impl Record {
             (Record::Shown, Some(old), Some(n)) if n.same_content(&old) && n.ctime >= old.ctime => {
                 new
             }
-            (Record::Shown | Record::Moved, _, _) => seen,
+            (Record::Afresh, old, Some(n)) if old.is_none_or(|o| n.ctime >= o.ctime) => new,
+            (Record::Shown | Record::Afresh | Record::Moved, _, _) => seen,
         }
     }
 
@@ -170,12 +173,22 @@ impl Tree {
 
     /// Records the entries of directory `parent`, as shown to the remote, and returns their
     /// NodeRefs, in order. One entry whose inode cannot be a local id (bit 62 or 63 set) fails the
-    /// whole listing with EOVERFLOW.
-    pub fn learn_all(&self, parent: NodeRef, entries: &[RawEntry]) -> io::Result<Vec<NodeRef>> {
+    /// whole listing with EOVERFLOW. `afresh`: the build saw nothing of them before.
+    pub fn learn_all(
+        &self,
+        parent: NodeRef,
+        entries: &[RawEntry],
+        afresh: bool,
+    ) -> io::Result<Vec<NodeRef>> {
+        let record = if afresh {
+            Record::Afresh
+        } else {
+            Record::Shown
+        };
         let mut nodes = self.nodes.write().unwrap();
         entries
             .iter()
-            .map(|e| self.learn_one(&mut nodes, parent, e, Record::Shown))
+            .map(|e| self.learn_one(&mut nodes, parent, e, record))
             .collect()
     }
 
