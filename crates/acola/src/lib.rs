@@ -816,7 +816,7 @@ fn overlay_line(stat: &dyn Fn(&str) -> u64) -> Option<String> {
 fn drop_outputs_hint(power_loss: bool, code: u8, host: &str) -> Option<String> {
     (power_loss && code != 0).then(|| {
         format!(
-            "acola: host outputs may be torn after the power loss; to drop them: acola --drop-outputs {}",
+            "acola: host outputs may be torn after the restart; to drop them: acola --drop-outputs {}",
             words::quote(host)
         )
     })

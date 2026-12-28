@@ -583,7 +583,7 @@ impl Started {
         let mut out = Vec::new();
         if self.power_loss {
             out.push(format!(
-                "acola: this host lost power during an earlier build of this tree; {} of its results were dropped, {} already here",
+                "acola: this host restarted after an interrupted build of this tree; {} of its results were dropped, {} already here",
                 self.lost.len(),
                 self.lost_here
             ));
@@ -667,7 +667,8 @@ pub struct Report {
 /// How the session started (V6, V7).
 #[derive(Default)]
 pub struct Started {
-    /// A session before this one lost power on this host: its results were dropped unsent.
+    /// The host restarted (a power loss, for all acola can tell) since a session that did not end
+    /// cleanly: its results were dropped unsent.
     pub power_loss: bool,
     /// Results dropped after a power loss.
     pub lost: Vec<Vec<u8>>,

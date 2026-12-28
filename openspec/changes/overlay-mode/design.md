@@ -231,7 +231,8 @@ Each pending entry is in one phase, recorded in the journal:
   not replace good local files such as a lockfile. Entries in phase applied are only removed.
   As implemented, the journal goes with the loss, so every upper entry is dropped; one whose
   local file has its size and mtime came back before the loss and is counted as already here,
-  not listed (2026-12-18, after 5.3 listed applied results as dropped).
+  not listed (2026-12-18, after 5.3 listed applied results as dropped). A clean restart after an
+  interrupt looks the same as a power loss, so the message says "restarted" (2026-12-28).
 - Host outputs stay after a power loss, with a warning that files written in the lost session
   may be torn; if that build then fails, acola offers a one-shot cleanup of the tree's host
   outputs (V10). Files from earlier sessions were synced at their clean end.

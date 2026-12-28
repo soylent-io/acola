@@ -120,9 +120,9 @@ repeatable.
   conflict
 
 ### Requirement: Host power loss
-When the build host lost power during a build in the overlay mode, the next build SHALL send
-none of that session's unconfirmed results, SHALL list them, and SHALL warn that host outputs
-written in that session may be torn.
+When the build host lost power during a build in the overlay mode, or restarted after a build that
+did not end cleanly, the next build SHALL send none of that session's unconfirmed results, SHALL
+list them, and SHALL warn that host outputs written in that session may be torn.
 
 #### Scenario: Power cut mid-build
 - **WHEN** the build host loses power while the build rewrites a lockfile, and the next build
