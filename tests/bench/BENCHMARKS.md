@@ -32,6 +32,57 @@ The build hosts are described with their results.
 
 The analysis is in [linux-wan.md](linux-wan.md).
 
+## Corpus on the 16-CPU builder, 26.12.8
+
+The whole corpus with release v26.12.8 as client and agent and the corpus of 66d2353, 2026-12-27 and
+2026-12-28. Every acola row starts cold after `acola --forget` (`buildkernel` reuses `kernel-toolchain`'s);
+one run per cell. Percentages compare with the Local column. Under each Linux time is its split into the config
+step and `make`, in seconds.
+
+- **Builder**: 16 vCPUs (8 cores × 2 threads, pinned) of a Xeon (Granite Rapids) host; 32 GiB; Ubuntu
+  26.04.1, kernel 7.0, `enable_uring=Y`; 2 TB virtio-blk. Other build VMs share the host, and their load
+  varied between the columns.
+- **Local, 32 CPUs**: the Local column of [BENCHMARKS-32cpu.md](BENCHMARKS-32cpu.md), copied for comparison
+  only. It was measured on a VM of twice the size, before its toolchains were rebuilt; after that the
+  same VM built Nushell in about 130 s and pydantic-core in about 71 s over the LAN.
+- **Local**: the tree on the builder's own disk.
+- **LAN**: the tree on the client VM above (its 4 vCPUs not pinned), over an SR-IOV network between the two
+  VMs.
+- **WAN**: the tree on the Mac, through ssh over the cluster's API server. Timed in whole seconds. A run
+  during which another acola build used the Mac's link was repeated and is not in the table, and so
+  was Protocol Buffers' first run (100 s), before which the 20 MB upload took 15 s.
+
+| Link | Round trip | Throughput |
+|---|---|---|
+| LAN | 0.17 ms (mean of 20 pings) | 0.9–1.2 GB/s (ssh, aes128-gcm, 4 GiB, 3 runs) |
+| WAN | 111 ms (110–114, median of the rows' `--stats`) | 3.0–5.4 MB/s up (20 MB over ssh before each row) |
+
+| Project | Build | Local, 32 CPUs | Local | LAN acola 26.12.8 | WAN acola 26.12.8 |
+|---|---|---|---|---|---|
+| curl (v8.23.0) | configure, make | 23.4 s | 30.4 s | 33.4 s (+10%) | 85 s (+180%) |
+| git (v2.56.1) | Meson, ninja | 6.6 s | 9.8 s | 10.7 s (+9%) | 52 s (+431%) |
+| git (v2.56.1, release tarball) | Meson, ninja | 6.0 s | 9.1 s | 10.0 s (+10%) | 38 s (+318%) |
+| Protocol Buffers (v36.2) | CMake | 56.0 s | 85.4 s | 87.1 s (+2%) | 98 s (+15%) |
+| Nushell (v0.117.0) | Cargo | 183.4 s | 171.2 s | 176.0 s (+3%) | 356 s (+108%) |
+| Prometheus (v3.16.0) | `go build` | 52.0 s | 79.1 s | 80.6 s (+2%) | 488 s (+517%) |
+| pydantic-core (v2.41.5) | maturin wheel | 104.8 s | 72.0 s | 75.4 s (+5%) | 90 s (+25%) |
+| TypeScript (v6.0.3) | npm, hereby | 18.5 s | 18.8 s | 19.6 s (+4%) | 26 s (+38%) |
+| TypeScript (v6.0.3) | Bun, hereby | 15.4 s | 15.9 s | 17.0 s (+7%) | 21 s (+32%) |
+| Containerization (0.60.1), cross-built for macOS x86_64 | SwiftPM, Swift SDK `macosx` | 217.0 s | 267.2 s | 266.6 s (0%) | 286 s (+7%) |
+| Apache Maven (v3.10.2) | Maven, `-T 1C` | 23.4 s | 26.4 s | 27.9 s (+6%) | ⚠️ 221 s (+737%)² |
+| JUnit 5 (v5.14.5) | Gradle, `--parallel` | 123.3 s | 136.3 s | 138.3 s (+1%) | 165 s (+21%) |
+| Jellyfin (v12.4) | .NET SDK 11 | 29.0 s | 39.7 s | 37.2 s (-6%) | 72 s (+81%) |
+| Linux (v7.3.7) | `defconfig` | 105.2 s | 179.8 s<br>6 + 174 | 184.1 s (+2%)<br>7 + 177 | 234 s (+30%)<br>18 + 216 |
+| Linux (v7.3.7) | `allmodconfig` | 1299.5 s | 2493.3 s¹<br>6 + 2487 | 2527.9 s (+1%)<br>8 + 2520 | 2755 s (+10%)<br>19 + 2736 |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `kernel-toolchain` through `make.py`, objdir `obj-GENERIC` | 354.6 s | 573.3 s | 591.8 s (+3%) | 658 s (+15%) |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildkernel` GENERIC through `make.py`, objdir `obj-GENERIC` | 96.6 s | 186.1 s | 195.2 s (+5%) | 329 s (+77%) |
+| FreeBSD CURRENT (@ b82b4c2, 2026-12-04) | `buildworld` through `make.py`, objdir `obj-world` | 1419.5 s | 2517.9 s | 2589.6 s (+3%) | 3765 s (+50%) |
+
+1. Taken from the log's timestamps: the connection that started the build was lost, the build was not.
+2. The fourth run: the three before it stopped in apache-rat 0.18's check of `maven-settings` or
+   `maven-repository-metadata` ("Unexpected count for UNAPPROVED"). The plugin failed now and then over the LAN
+   and with older versions too; the cause is not known.
+
 ## Build hosts with 16 CPUs
 
 The corpus on three build hosts of 16 vCPUs each, measured from 2026-12-18 to 2026-12-20, with
