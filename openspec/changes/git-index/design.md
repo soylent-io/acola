@@ -50,6 +50,9 @@ The Linux kernel's index (96,106 entries, 10 MB): the first read in a build take
 build right after a clone still reads most files (2,558 for Nushell): probably because git distrusts
 entries as new as the index until it writes the index again, as it does locally.
 
+From a Mac client, on a Linux build host and with the merged code, the spec's scenarios pass in both
+modes, and so does the smoke suite [v] (2026-12-28).
+
 ## Goals / Non-Goals
 
 **Goals:**

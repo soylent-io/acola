@@ -25,4 +25,4 @@ Environment: a client and a Linux build host; group 4 also a WAN link, emulated 
 
 ## 5. Later environments
 
-- [ ] 5.1 A Mac client against a Linux build host: task 4.1's scenarios
+- [x] 5.1 A Mac client against a Linux build host: task 4.1's scenarios
