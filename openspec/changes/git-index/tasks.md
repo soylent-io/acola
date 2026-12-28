@@ -20,8 +20,8 @@ Environment: a client and a Linux build host; group 4 also a WAN link, emulated 
 
 ## 4. Checks
 
-- [ ] 4.1 Every scenario of the `git-index` spec against a Linux build host, in the overlay mode and with `overlay = false`, from a client with another user id too; the smoke suite with a new check that counts reads of a `git status` in an unchanged tree
-- [ ] 4.2 Gate, once the maintainer confirms, over a WAN link (counters: wall time, reads, serial wait): no-op builds of Nushell and Prometheus, and Nushell one commit later, against the release before; at least 200 s less on Nushell's no-op; the time to serve the Linux kernel's index; recorded in design.md and `tests/bench/BENCHMARKS-32cpu.md`
+- [x] 4.1 Every scenario of the `git-index` spec against a Linux build host, in the overlay mode and with `overlay = false`, from a client with another user id too; the smoke suite with a new check that counts reads of a `git status` in an unchanged tree
+- [ ] 4.2 Gate, once the maintainer confirms, over a WAN link (counters: wall time, reads, serial wait): no-op builds of Nushell and Prometheus, and Nushell one commit later, against the release before; at least 200 s less on Nushell's no-op; the time to serve the Linux kernel's index; recorded in design.md and `tests/bench/BENCHMARKS.md`
 
 ## 5. Later environments
 

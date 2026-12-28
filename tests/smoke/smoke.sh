@@ -391,6 +391,53 @@ git_checks() {
 	check "git: --forget removes the checkout and the cache" test "$left" = 0
 }
 
+# git in a build (change git-index): it finds unchanged files without reading them, still sees an
+# edit that hides its size and time, and what it stages comes back with this side's inodes.
+git_index_checks() {
+	if $proto; then
+		skip "git index" "prototype: its mount keeps no index"
+		return
+	fi
+	if [ "$hostos" != Linux ]; then
+		skip "git index" "$hostos hosts serve it as it is"
+		return
+	fi
+	if ! command -v git >/dev/null || ! remote 'command -v git >/dev/null'; then
+		skip "git index" "no git here or on $host"
+		return
+	fi
+	g=$tmp/git-index
+	mkdir -p "$g/d"
+	for i in $(seq 100); do echo "file $i" >"$g/d/f$i"; done
+	(cd "$g" && git init -q && git add d && git -c user.name=t -c user.email=t@example.invalid \
+		-c commit.gpgsign=false commit -qm files) || {
+		fail "git index" "no repository made"
+		return
+	}
+	sleep 1 # git reads files as new as its index
+	(cd "$g" && git update-index -q --really-refresh)
+	log=$tmp/git-index1.log
+	run git-index --stats "$host" git status --porcelain >"$tmp/git-index.out" 2>"$log"
+	check "git index: a clean tree is clean in a build" test "$?" -eq 0 -a ! -s "$tmp/git-index.out"
+	reads=$(sed -n 's/^ *requests:.* reads \([0-9]*\),.*/\1/p' "$log")
+	check "git index: without reading its 100 files (${reads:-no} reads)" test "${reads:-100}" -lt 50
+	check "git index: every entry matches" grep -q 'git index: 100 entries matched, 0 left' "$log"
+	touch -r "$g/d/f7" "$tmp/f7.time"
+	echo "FILE 7" >"$g/d/f7"
+	touch -r "$tmp/f7.time" "$g/d/f7"
+	log=$tmp/git-index2.log
+	run git-index --stats "$host" sh -c 'git status --porcelain && echo built >d/f8 && git add d/f8' \
+		>"$tmp/git-index.out" 2>"$log"
+	check "git index: an edit that keeps size and time is seen" \
+		test "$(cat "$tmp/git-index.out")" = " M d/f7"
+	check "git index: a file the build stages is staged here" \
+		test "$(cd "$g" && git diff --cached --name-only)" = d/f8
+	# git writes the inode modulo 2^32.
+	(cd "$g" && git ls-files --debug d/f1 | sed -n 's/.*ino: \([0-9]*\).*/\1/p') >"$tmp/f1.ino"
+	check "git index: it comes back with this side's inodes" test "$(cat "$tmp/f1.ino")" = \
+		"$(($(ls -i "$g/d/f1" | sed 's/^ *\([0-9]*\).*/\1/') % 4294967296))"
+}
+
 go_checks() {
 	run hello-go "$host" sh -c 'command -v go >/dev/null || exit 99; go build -o bin/hello .' >"$tmp/go.log" 2>&1
 	if [ $? -eq 99 ]; then skip "Go build" "no go on $host"; else
@@ -416,7 +463,7 @@ lang_checks() { # lang_checks NAME TOOL
 set -m
 ( workspace_checks; : >"$tmp/group0.end" ) | tee "$tmp/group0.out" &
 n=0
-for g in hello_c_checks output_checks overlay_checks delta_checks git_checks go_checks "lang_checks rust cargo" "lang_checks java mvn"; do
+for g in hello_c_checks output_checks overlay_checks delta_checks git_checks git_index_checks go_checks "lang_checks rust cargo" "lang_checks java mvn"; do
 	n=$((n + 1))
 	( $g; : >"$tmp/group$n.end" ) >"$tmp/group$n.out" 2>&1 &
 done

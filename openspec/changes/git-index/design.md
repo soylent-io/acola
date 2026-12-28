@@ -35,6 +35,21 @@ one run each, on a host under other load. On a small project the prototype's git
 that kept size and mtime and a change the build made, and gave the right answer for an index
 recorded under another uid, in the overlay mode and in plain mode [v] (2026-12-27).
 
+After groups 1–3, on the same setup, builds of the two versions in turn, 2026-12-28 [v]. The host
+had other load, so compile time is noisy; reads and serial wait are not. "One commit later" builds
+the commit after the pinned one on the pinned one's outputs, one run each.
+
+| Build | 26.12.7: wall, reads, serial wait | With this change |
+|---|---|---|
+| Nushell, no-op | 355, 334 s; 2,649; 288, 285 s | 72, 68 s; 198; 20 s |
+| Nushell, one commit later | 267 s; 2,655; 217 s | 132 s; 1,064; 72 s |
+| Prometheus, no-op | 217, 211 s; 1,773; 215, 209 s | 17 s, twice; 454; 17 s |
+
+The Linux kernel's index (96,106 entries, 10 MB): the first read in a build takes 1.5 s matched and
+1.6 s as it is, one run each; `git status` in it takes 13.5 s, 123 reads one after another. A first
+build right after a clone still reads most files (2,558 for Nushell): probably because git distrusts
+entries as new as the index until it writes the index again, as it does locally.
+
 ## Goals / Non-Goals
 
 **Goals:**
