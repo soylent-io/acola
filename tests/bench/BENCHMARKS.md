@@ -174,3 +174,31 @@ over the sessions of small reads; the serial wait is against one session alone i
 | three sessions of small reads | 4 | 127 ms (120–137) | – | 0.98 (0.88–0.99) | – |
 | a large read, two sessions of small reads | 3 | 130 ms (123–154) | 158 ms (125–171) | 1.00 (0.88–1.09) | 1.9 MB/s (0.5–2.9) |
 | a 40 MB result, two sessions of small reads | 4 | 200 ms (157–223) | 366 ms (178–443) | 1.06 (0.90–1.18) | 3.3 MB/s (2.2–5.1) |
+
+## git in a build
+
+Builds that run git in an unchanged clone (change git-index), against 26.12.8, 2026-12-28. Client VM
+(4 vCPUs, not pinned, 7 GiB) → builder VM (16 vCPUs, 31 GiB, `enable_uring=Y`), both on kernel 7.0, over
+a link shaped to 100 ms and 48 Mbit/s each way. Medians (ranges) of 3 rounds in alternating order, each
+build with no ssh connection up before it; reads were the same in every round. Commit d4bf05c, before
+its merge with the reads of edited files (9fdd45f). Nushell: `cargo build --release --locked`,
+`target/` kept on the host, a4819256a and then a6bc7010c; Prometheus: `go build`, with its build cache
+kept. git's index was refreshed on the client before each build.
+
+| Build | Figure | 26.12.8 | git-index |
+|---|---|---|---|
+| Nushell, no-op | wall | 368.5 s (347.8–379.5) | 86.4 s (86.0–90.4) |
+| | serial wait | 305.0 s (284.3–316.6) | 23.9 s (23.2–28.1) |
+| | reads | 2,654 | 204 |
+| Nushell, one commit later | wall | 319.5 s (282.2–326.6) | 149.4 s (149.2–149.5) |
+| | serial wait | 256.7 s (219.5–263.9) | 73.5 s (73.4–73.5) |
+| | reads | 2,660 | 1,070 |
+| Prometheus, no-op | wall | 238.5 s (231.9–247.2) | 26.7 s (25.0–36.5) |
+| | serial wait | 235.9 s (229.4–244.7) | 24.9 s (23.2–34.6) |
+| | reads | 1,803 | 484 |
+
+Nushell's no-op compiles `nu-cmd-lang` and `nu` again in both versions. With `git_index = false` the new
+build takes 352.6 s, 289.8 s of it serial wait, with 2,654 reads (one run).
+
+The Linux kernel's index (96,105 entries, 10.4 MB), one session each: its first read in a build takes
+2.7 s, and 1.3 s with `git_index = false`; the second 5 ms in both. `git status` takes 15.9 s.

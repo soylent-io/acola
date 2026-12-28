@@ -53,6 +53,13 @@ entries as new as the index until it writes the index again, as it does locally.
 From a Mac client, on a Linux build host and with the merged code, the spec's scenarios pass in both
 modes, and so does the smoke suite [v] (2026-12-28).
 
+The gate (task 4.2), client VM to builder VM over a link shaped to 100 ms and 48 Mbit/s each way, 3
+rounds against 26.12.8 [v] (2026-12-28), passes: Nushell's no-op takes 282 s less, 86.4 s against
+368.5 s, where at least 200 s was asked. The table is in `tests/bench/BENCHMARKS.md`. The binaries were
+built from d4bf05c, before the merge with the reads of edited files. The kernel's index takes 2.7 s to
+serve matched and 1.3 s as it is, one run each: matching waits for the listings of its 6,000
+directories and asks for each once more (GI3), 12,090 requests in that session.
+
 ## Goals / Non-Goals
 
 **Goals:**
