@@ -41,8 +41,9 @@ impl TempLog {
                 let removed = clean(path, root)?;
                 // Usually empty; a truncate lost to a power cut only lists files gone.
                 if file.metadata()?.len() > 0 {
-                    file.set_len(0)?;
-                    file.sync_all()?;
+                    // Windows cuts no file through a handle that only appends.
+                    let whole = OpenOptions::new().write(true).truncate(true).open(path)?;
+                    whole.sync_all()?;
                 }
                 platform::downgrade(&lock)?;
                 removed
