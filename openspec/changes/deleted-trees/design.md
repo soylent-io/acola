@@ -66,9 +66,12 @@
 ### C3. A day, or 7 days with results not copied back
 
 - The agent removes a reported tree when `used` is more than 1 day old, or more than 7 days when
-  the tree has a session marker (`overlay/session-*`), which both modes write and a clean end
-  removes, or a log of streamed results (`pull/streamed`), which the end's scan removes. Checked
-  under the tree's exclusive lock, where either one is a dead session's.
+  the tree has one of these, checked under its exclusive lock, where each is a dead session's:
+  - a session marker (`overlay/session-*`), which both modes write and a clean end removes;
+  - a log of streamed results (`pull/streamed`), which the end's scan removes;
+  - `pull/unsent`, for results no marker covers: written before a commit's build starts and when a
+    pull is cut short or fails in part, removed once all came back.
+- `used` is set when a session opens the tree and again when it ends, as a session may run for days.
 - The day covers a tree moved or replaced between two builds, and scripts that delete and make a
   worktree again. Both times are the host's clock, so clock skew does not matter.
 - Losing output directories costs a rebuild. Losing results not copied back can cost more: part
@@ -107,7 +110,7 @@
 - Expiry, of trees and of repository caches, and `--forget` go the same way and still delete at
   once. An expiry cut short leaves a `gone-*` for the next sweep, which ends the restart of the 30
   days.
-- A mount found deeper stays with its `gone-*`, as today, and is tried again by later sweeps.
+- A mount found deeper stays with its `gone-*`, as today, and is tried again by later sweeps (C6).
 
 ### C6. The sweep
 
@@ -122,6 +125,11 @@
 - One thread at nice 19, 100 ms of setting aside or deleting, then 400 ms of rest. Other builds may
   always be running on a shared host, so it is slow at all times instead of waiting for a quiet
   moment that may never come.
+- The reported trees are checked on a thread when the report arrives, so neither EXIT nor the
+  session's end waits for thousands of them. A check still running 500 ms after the end leaves it to
+  the sweep, which checks each tree again in any case.
+- What a sweep could not delete whole is noted in `~/.acola/sweep.left` and tried again a day later,
+  not after every session.
 - Failures are silent and nothing is lost: the client reports the tree again, and `gone-*` stays.
 - A host that kills what a login leaves behind (systemd's `KillUserProcesses=yes`) or stops with
   the session (a container) removes only a part each time. The expiry still runs inside sessions.

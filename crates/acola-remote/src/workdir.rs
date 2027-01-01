@@ -53,6 +53,14 @@ impl Drop for Lock {
 /// A session's hold on its tree: the tree is not removed while it is kept.
 pub struct TreeLock {
     _file: Lock,
+    used: File,
+}
+
+impl TreeLock {
+    /// Marks the tree used now: a session may have run for days.
+    pub fn touch(&self) -> io::Result<()> {
+        self.used.set_modified(SystemTime::now())
+    }
 }
 
 /// `~/.acola/work`.
@@ -99,8 +107,9 @@ fn open_tree_at(
             .truncate(false)
             .write(true)
             .open(dir.join(USED))?;
-        used.set_modified(SystemTime::now())?;
-        return Ok((dir, TreeLock { _file: lock }));
+        let tree = TreeLock { _file: lock, used };
+        tree.touch()?;
+        return Ok((dir, tree));
     }
     Err(io::Error::other(format!(
         "{}: removed again while opening",
@@ -460,6 +469,17 @@ mod tests {
     /// Makes `dir` last used long before `now`.
     fn age(dir: &Path, now: SystemTime) {
         set_used(dir, now - MAX_AGE - Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_long_session_ends_as_the_last_use() {
+        let home = tempfile::tempdir().unwrap();
+        let (dir, lock) = open_tree(&work_root(home.path()), &[4; 16]).unwrap();
+        let now = SystemTime::now();
+        age(&dir, now);
+        assert!(unused_for(&dir, now, MAX_AGE));
+        lock.touch().unwrap();
+        assert!(!unused_for(&dir, now + Duration::from_secs(60), MAX_AGE));
     }
 
     #[test]

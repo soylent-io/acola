@@ -3,10 +3,13 @@
 //! that waited long enough and deletes, slowly, whatever was set aside.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::agent::Options;
@@ -18,6 +21,8 @@ type Id = [u8; 16];
 const WAIT: Duration = Duration::from_secs(24 * 3600);
 /// The same for a tree with results that never came back.
 const WAIT_UNSETTLED: Duration = Duration::from_secs(7 * 24 * 3600);
+/// The end of a session waits this long for the check of the reported trees.
+const CHECK_WAIT: Duration = Duration::from_millis(500);
 /// The sweep rests after working this long, for [`REST`] times as long.
 const WORK: Duration = Duration::from_millis(100);
 const REST: u32 = 4;
@@ -42,12 +47,67 @@ pub fn ready(home: &Path, reported: &BTreeSet<Id>, now: SystemTime) -> BTreeSet<
     reported.iter().filter(ready).copied().collect()
 }
 
+/// The trees a session's client reported, looked at on threads of their own: the session's end
+/// does not wait for thousands of them.
+#[derive(Default)]
+pub struct Reported {
+    state: Mutex<Trees>,
+    checked: Condvar,
+}
+
+#[derive(Default)]
+struct Trees {
+    all: BTreeSet<Id>,
+    /// Those found [`ready`] so far.
+    ready: BTreeSet<Id>,
+    /// Checks that run.
+    running: usize,
+}
+
+impl Reported {
+    /// DELETED_TREES: `ids` more.
+    pub fn add(self: &Arc<Self>, home: &Path, ids: &[Id]) {
+        let ids: BTreeSet<Id> = ids.iter().copied().collect();
+        let mut t = self.state.lock().unwrap();
+        t.all.extend(&ids);
+        t.running += 1;
+        drop(t);
+        let (reported, home) = (self.clone(), home.to_path_buf());
+        // Without a thread the check counts as one that never ends.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let found = ready(&home, &ids, SystemTime::now());
+            let mut t = reported.state.lock().unwrap();
+            t.ready.extend(found);
+            t.running -= 1;
+            reported.checked.notify_all();
+        });
+    }
+
+    /// EXIT's count of the trees whose state can go (C7), as far as it is known.
+    pub fn ready(&self) -> u64 {
+        self.state.lock().unwrap().ready.len() as u64
+    }
+
+    /// The trees for a sweep: all of them when the check takes longer than `wait` more, as the
+    /// sweep checks each again.
+    fn due(&self, wait: Duration) -> BTreeSet<Id> {
+        let t = self.state.lock().unwrap();
+        let (t, _) = (self.checked)
+            .wait_timeout_while(t, wait, |t| t.running > 0)
+            .unwrap();
+        match t.running {
+            0 => t.ready.clone(),
+            _ => t.all.clone(),
+        }
+    }
+}
+
 /// At the end of a session: starts a sweep if a reported tree can go or an earlier removal is
 /// unfinished. Without one nothing is lost: the client reports the trees again.
-pub fn after_session(opts: &Options, reported: &BTreeSet<Id>) {
-    let ready = ready(&opts.home, reported, SystemTime::now());
-    if !ready.is_empty() || !set_aside(&opts.home).is_empty() {
-        let _ = (opts.sweep)(&opts.agent, &opts.home, &ready);
+pub fn after_session(opts: &Options, reported: &Reported) {
+    let due = reported.due(CHECK_WAIT);
+    if !due.is_empty() || !pending(&opts.home, SystemTime::now()).is_empty() {
+        let _ = (opts.sweep)(&opts.agent, &opts.home, &due);
     }
 }
 
@@ -86,6 +146,39 @@ fn set_aside(home: &Path) -> Vec<PathBuf> {
     all
 }
 
+/// The names of what the last sweeps could not delete whole, one per line.
+fn left_file(home: &Path) -> PathBuf {
+    home.join(".acola/sweep.left")
+}
+
+/// What a sweep could not delete whole within the last day: the next try waits.
+fn left(home: &Path, now: SystemTime) -> BTreeSet<OsString> {
+    let file = left_file(home);
+    if workdir::older_than(&file, now, WAIT) {
+        return BTreeSet::new();
+    }
+    let text = fs::read_to_string(file).unwrap_or_default();
+    text.lines().map(OsString::from).collect()
+}
+
+/// [`set_aside`] without what is [`left`].
+fn pending(home: &Path, now: SystemTime) -> Vec<PathBuf> {
+    let left = left(home, now);
+    (set_aside(home).into_iter())
+        .filter(|gone| !gone.file_name().is_some_and(|n| left.contains(n)))
+        .collect()
+}
+
+/// Adds `gone` to what is [`left`].
+fn leave(home: &Path, now: SystemTime, gone: &Path) -> io::Result<()> {
+    let mut left = left(home, now);
+    left.extend(gone.file_name().map(OsString::from));
+    let lines: Vec<u8> = (left.iter())
+        .flat_map(|n| [n.as_encoded_bytes(), b"\n"].concat())
+        .collect();
+    fs::write(left_file(home), lines)
+}
+
 /// Sets aside those of `trees` that can go at `now`, then deletes what is set aside, unless
 /// another sweep does.
 fn sweep(home: &Path, trees: &BTreeSet<Id>, now: SystemTime, clock: &dyn Clock) -> io::Result<()> {
@@ -105,31 +198,24 @@ fn sweep(home: &Path, trees: &BTreeSet<Id>, now: SystemTime, clock: &dyn Clock) 
         pace.step();
         let _ = git::set_cache_aside(home, Some(cache));
     }
-    // What could not be deleted whole is left to a later sweep.
-    let mut left = BTreeSet::new();
-    let next = |left: &BTreeSet<PathBuf>| -> Vec<PathBuf> {
-        (set_aside(home).into_iter())
-            .filter(|gone| !left.contains(gone))
-            .collect()
-    };
     loop {
         let Some(lock) = workdir::lock_at(&home.join(".acola/sweep.lock"), false)? else {
             return Ok(());
         };
         loop {
-            let all = next(&left);
+            let all = pending(home, now);
             if all.is_empty() {
                 break;
             }
             for gone in all {
                 if workdir::delete_gone(&gone, &mut || pace.step()).is_err() {
-                    left.insert(gone);
+                    leave(home, now, &gone)?;
                 }
             }
         }
         drop(lock);
         // Another sweep may have set a tree aside and found the lock still held.
-        if next(&left).is_empty() {
+        if pending(home, now).is_empty() {
             return Ok(());
         }
     }
@@ -182,7 +268,6 @@ impl Pace<'_> {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
-    use std::fs;
 
     const MINUTE: Duration = Duration::from_secs(60);
 
@@ -253,19 +338,25 @@ mod tests {
             h.tree(id, used);
             h.interrupted(id);
         }
-        // Interrupted while results were streamed, and then the marker lost.
-        for (id, used) in [(7, now - WAIT - MINUTE), (8, now - WAIT_UNSETTLED - MINUTE)] {
+        // Interrupted while results were streamed, and then the marker lost; a build of a commit,
+        // or a pull, cut short.
+        for (id, used, file) in [
+            (7, now - WAIT - MINUTE, "pull/streamed"),
+            (8, now - WAIT_UNSETTLED - MINUTE, "pull/streamed"),
+            (9, now - WAIT - MINUTE, "pull/unsent"),
+            (10, now - WAIT_UNSETTLED - MINUTE, "pull/unsent"),
+        ] {
             let dir = h.tree(id, used);
             fs::create_dir_all(dir.join("pull")).unwrap();
-            fs::write(dir.join("pull/streamed"), "F 1 2 a\n").unwrap();
+            fs::write(dir.join(file), "").unwrap();
         }
         // Used after now, by a clock set back.
         h.tree(6, now + MINUTE);
-        let all = [1, 2, 3, 4, 5, 6, 7, 8];
-        assert_eq!(h.ready(&all, now), [2, 5, 8]);
+        let all = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        assert_eq!(h.ready(&all, now), [2, 5, 8, 10]);
         h.sweep(&all, now);
         let left: Vec<u8> = all.into_iter().filter(|&i| h.dir(i).exists()).collect();
-        assert_eq!(left, [1, 3, 4, 6, 7]);
+        assert_eq!(left, [1, 3, 4, 6, 7, 9]);
         assert!(set_aside(h.home()).is_empty());
     }
 
@@ -381,6 +472,48 @@ mod tests {
         assert_eq!(set_aside(h.home()).len(), 1);
         h.sweep(&[], now);
         assert!(set_aside(h.home()).is_empty());
+    }
+
+    #[test]
+    fn what_cannot_be_deleted_waits_a_day() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = Host::new();
+        let now = SystemTime::now();
+        let root = workdir::work_root(h.home());
+        let mode = |m| fs::set_permissions(&root, fs::Permissions::from_mode(m)).unwrap();
+        let gone = workdir::set_aside(&h.tree(1, now), || true);
+        let gone = gone.unwrap().unwrap();
+        mode(0o500);
+        h.sweep(&[], now);
+        mode(0o700);
+        // Nothing stops root.
+        if !gone.exists() {
+            return;
+        }
+        assert!(pending(h.home(), now).is_empty());
+        let other = workdir::set_aside(&h.tree(2, now), || true);
+        h.sweep(&[], now);
+        assert!(gone.exists() && !other.unwrap().unwrap().exists());
+        let later = SystemTime::now() + WAIT + MINUTE;
+        assert_eq!(pending(h.home(), later), std::slice::from_ref(&gone));
+        h.sweep(&[], later);
+        assert!(!gone.exists());
+    }
+
+    #[test]
+    fn the_end_of_a_session_does_not_wait_for_a_long_check() {
+        let h = Host::new();
+        let now = SystemTime::now();
+        h.tree(1, now - 2 * WAIT);
+        h.tree(2, now);
+        let reported = Arc::new(Reported::default());
+        assert!(reported.due(Duration::ZERO).is_empty());
+        reported.add(h.home(), &[[1; 16], [2; 16]]);
+        assert_eq!(reported.due(10 * MINUTE), trees(&[1]));
+        assert_eq!(reported.ready(), 1);
+        // A check that hangs: the sweep gets every tree and looks itself.
+        reported.state.lock().unwrap().running += 1;
+        assert_eq!(reported.due(Duration::ZERO), trees(&[1, 2]));
     }
 
     #[test]

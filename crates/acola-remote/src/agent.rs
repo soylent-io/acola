@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use acola_link::io::{Handle, Link};
 use acola_link::lane::Config;
@@ -172,16 +172,10 @@ struct Shared {
     /// CRED's server and credential, until the fetch takes it (G7).
     cred: Mutex<Option<(Vec<u8>, Option<Credential>)>>,
     /// DELETED_TREES: the client's trees whose folder is deleted.
-    deleted: Mutex<std::collections::BTreeSet<[u8; 16]>>,
+    deleted: Arc<crate::sweep::Reported>,
 }
 
 impl Shared {
-    /// EXIT's count of the reported trees whose state can go (change deleted-trees C7).
-    fn deleted_trees(&self, home: &Path) -> (&'static str, u64) {
-        let ready = crate::sweep::ready(home, &self.deleted.lock().unwrap(), SystemTime::now());
-        ("deleted_trees", ready.len() as u64)
-    }
-
     fn notify(&self) {
         let _g = self.lock.lock().unwrap();
         self.cv.notify_all();
@@ -314,7 +308,10 @@ pub fn run(
     if let Some(fs) = shared.fs.get() {
         fs.remove_staging();
     }
-    crate::sweep::after_session(&opts, &shared.deleted.lock().unwrap());
+    if let Some(Err(e)) = shared.tree.get().map(|t| t.touch()) {
+        warn(format!("the tree's last use: {e}"));
+    }
+    crate::sweep::after_session(&opts, &shared.deleted);
     h.close();
     match &result {
         Ok(()) => {
@@ -458,7 +455,7 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
             }
         }
         LocalMsg::Bye(_) => s.bye.store(true, Ordering::SeqCst),
-        LocalMsg::DeletedTrees(d) => s.deleted.lock().unwrap().extend(&d.ids),
+        LocalMsg::DeletedTrees(d) => s.deleted.add(&opts.home, &d.ids),
         LocalMsg::Git(g) => {
             let text = |b: &[u8]| {
                 String::from_utf8(b.to_vec()).map_err(|_| Error::Peer("GIT: not UTF-8".into()))
@@ -861,7 +858,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     // of the mode taken by default says nothing, here too.
     let refused = want_overlay && run.overlay_explicit && !mounted;
     list.push(("overlay_refused", refused as u64));
-    list.push(s.deleted_trees(&opts.home));
+    list.push(("deleted_trees", s.deleted.ready()));
     // One entry per FUSE option the kernel did not grant; an older client ignores them.
     let skipped: Vec<String> = fuse_skipped
         .lock()
@@ -885,13 +882,22 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         &names,
         log_waits.then(|| fs.take_waits()),
     );
+    // The session marker goes with BYE, whatever the pull left.
+    let complete = pulled.as_ref().map(|c| c.complete());
+    if complete == Some(false) {
+        crate::pull::set_unsent(&work, true)?;
+    }
     // BYE comes after the client applied every result, durably in the mode (V5): only then do
     // they leave the upper layer.
-    if s.wait(h, Duration::from_secs(600), || s.bye.load(Ordering::SeqCst))
-        && run.host_state
-        && let Err(e) = host.confirm()
-    {
-        warn(format!("overlay: {e}"));
+    if s.wait(h, Duration::from_secs(600), || s.bye.load(Ordering::SeqCst)) {
+        if run.host_state
+            && let Err(e) = host.confirm()
+        {
+            warn(format!("overlay: {e}"));
+        }
+        if complete == Some(true) {
+            crate::pull::set_unsent(&work, false)?;
+        }
     }
     drop(tree_lock);
     Ok(())
@@ -1153,6 +1159,7 @@ fn git_session(h: &Handle, s: &Arc<Shared>, opts: &Options, url: &str, rev: &str
         quiet: true,
         same_path: samepath::Request::new(run.same_path, run.same_path_explicit),
     };
+    crate::pull::set_unsent(&work, true)?;
     let mut child = platform::launch_checkout(&launch)?;
     watch_group(s, child.id());
     let output = Output::start(h, &mut child)?;
@@ -1195,9 +1202,11 @@ fn git_session(h: &Handle, s: &Arc<Shared>, opts: &Options, url: &str, rev: &str
     let late = signal().filter(|_| counts.stopped.is_some());
     let names: Vec<&String> = same_path.iter().collect();
     let mut list = counts.list().to_vec();
-    list.push(s.deleted_trees(&opts.home));
+    list.push(("deleted_trees", s.deleted.ready()));
     send_exit(h, status, late, &list, &names, None);
-    s.wait(h, Duration::from_secs(600), || s.bye.load(Ordering::SeqCst));
+    if s.wait(h, Duration::from_secs(600), || s.bye.load(Ordering::SeqCst)) && counts.complete() {
+        crate::pull::set_unsent(&work, false)?;
+    }
     drop(tree_lock);
     Ok(())
 }
@@ -1596,10 +1605,11 @@ pub fn forget(home: &Path, id: &str) -> io::Result<bool> {
     let root = workdir::work_root(home);
     let id = tree_id(id)?;
     let uses = crate::git::uses_of(&workdir::tree_dir(&root, &id));
-    let forgot = workdir::forget(&root, &id)?;
-    // Its repository's cache, when no other tree uses it (change git-source).
+    let forgot = workdir::forget(&root, &id);
+    // Its repository's cache, when no other tree uses it (change git-source); also where a part of
+    // the tree could not be deleted, as nothing names the cache any more.
     crate::git::forget_cache(home, uses)?;
-    Ok(forgot)
+    forgot
 }
 
 fn tree_id(id: &str) -> io::Result<[u8; 16]> {
@@ -1630,6 +1640,7 @@ pub fn drop_outputs(home: &Path, id: &str) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::SystemTime;
 
     use acola_proto::{Attr, Kind, LocalHello, Secret};
 

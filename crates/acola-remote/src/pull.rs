@@ -36,6 +36,25 @@ pub(crate) fn streamed_path(work: &Path) -> PathBuf {
     work.join("pull/streamed")
 }
 
+/// Left while results that no session marker covers are not all back: those of a build of a
+/// commit, and of a pull cut short.
+pub(crate) fn unsent_path(work: &Path) -> PathBuf {
+    work.join("pull/unsent")
+}
+
+/// Leaves or removes [`unsent_path`].
+pub(crate) fn set_unsent(work: &Path, unsent: bool) -> io::Result<()> {
+    let p = unsent_path(work);
+    if unsent {
+        fs::create_dir_all(work.join("pull"))?;
+        return fs::write(p, "");
+    }
+    match fs::remove_file(p) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// The versions of each file that may have come back, oldest first: one logged may not have
 /// reached the client.
 pub(crate) type Versions = BTreeMap<Vec<u8>, Vec<Entry>>;
@@ -255,6 +274,11 @@ pub struct Counts {
 }
 
 impl Counts {
+    /// Nothing is left to come back.
+    pub fn complete(&self) -> bool {
+        self.failed == 0 && self.stopped.is_none()
+    }
+
     pub fn list(&self) -> [(&'static str, u64); 8] {
         [
             ("pull_sent", self.sent),

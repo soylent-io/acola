@@ -2226,13 +2226,14 @@ pub fn drop_outputs(disk: &dyn Disk, paths: &Paths) -> io::Result<bool> {
 }
 
 /// An interrupted session's results may not all be back: its marker is left, or its log of what it
-/// streamed, or the state cannot be read. Under the tree's lock no session runs.
+/// streamed, or the mark of unsent results, or the state cannot be read. Under the tree's lock no
+/// session runs.
 pub(crate) fn unsettled(work: &Path) -> bool {
     let paths = Paths { work: work.into() };
     markers(&RealDisk, &paths).map_or(true, |m| !m.is_empty())
-        || crate::pull::streamed_path(work)
-            .try_exists()
-            .unwrap_or(true)
+        || [crate::pull::streamed_path, crate::pull::unsent_path]
+            .iter()
+            .any(|path| path(work).try_exists().unwrap_or(true))
 }
 
 /// The session markers in the state directory.
