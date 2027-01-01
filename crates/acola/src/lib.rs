@@ -244,7 +244,7 @@ fn agent_drop_outputs(id: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// C6).
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 fn agent_sweep() -> Result<(), Box<dyn std::error::Error>> {
-    let home = home().ok_or("HOME is not set")?;
+    let home = home()?;
     Ok(acola_remote::sweep::main(&home, std::io::stdin())?)
 }
 
@@ -1530,9 +1530,9 @@ mod tests {
     use super::client_path;
     use super::{
         Duration, Instant, agent_candidates, breadth_threads, clock_line, connections_line,
-        deleted_line, drop_outputs_hint, drop_reasons, exit_or_kill, fuse_line, fuse_queues, fuse_requests_line,
-        git_index_line, install_command, overlay_line, pull_line, session, store_size,
-        tree_outputs, unix_path,
+        deleted_line, drop_outputs_hint, drop_reasons, exit_or_kill, fuse_line, fuse_queues,
+        fuse_requests_line, git_index_line, install_command, overlay_line, pull_line, session,
+        store_size, tree_outputs, unix_path,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
