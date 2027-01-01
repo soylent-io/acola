@@ -67,7 +67,7 @@ jobs:
         run: ACOLA_TEST_DIR='R:\' cargo test -p acola-local --locked --no-fail-fast windows_tests -- --show-output
       - name: Platform layer on FAT32
         if: ${{ !cancelled() }}
-        run: ACOLA_TEST_DIR='F:\' cargo test -p acola-local --locked --no-fail-fast windows_tests -- --show-output
+        run: ACOLA_TEST_FAT=1 ACOLA_TEST_DIR='F:\' cargo test -p acola-local --locked --no-fail-fast windows_tests -- --show-output
       - name: Windows' OpenSSH
         if: ${{ !cancelled() }}
         run: |

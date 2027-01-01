@@ -1,5 +1,5 @@
 //! The platform layer and the applier on a real Windows volume: the temporary directory's, or
-//! `ACOLA_TEST_DIR`'s (for example a ReFS Dev Drive).
+//! `ACOLA_TEST_DIR`'s (for example a ReFS Dev Drive; `ACOLA_TEST_FAT` says it is FAT).
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -298,7 +298,16 @@ fn an_output_held_open_is_replaced() {
     tree.learn_shown(tree.root(), &list(t.path())[0]).unwrap();
     output(&mut a, 1, tree.root(), "out.tmp", "new");
     a.journal(rename(3, tree.root(), "out.tmp", "out"));
-    assert!(a.finish().is_empty(), "{:?}", a.failures());
+    let failed = a.finish().to_vec();
+    if std::env::var_os("ACOLA_TEST_FAT").is_some() {
+        // No POSIX semantics: an error, and both files stay.
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].detail.starts_with("out: "), "{failed:?}");
+        assert_eq!(fs::read(&out).unwrap(), b"old");
+        assert_eq!(names(t.path()), ["out", "out.tmp"]);
+        return;
+    }
+    assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(fs::read(&out).unwrap(), b"new");
     assert_eq!(names(t.path()), ["out"]);
     drop(held);
