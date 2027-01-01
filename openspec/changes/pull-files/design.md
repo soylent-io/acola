@@ -285,6 +285,14 @@ pull_files = ["**/target/*.jar"]
   and written before a file goes, until the end scan has written the manifest: an interrupted
   build's pulls are removed like any others. A file whose ctime moved since is pulled again. A
   file the client already has, a symlink and every removal are the end scan's.
+- A build may replace a directory with a symlink (2027-01-01: until then a file in it closed less
+  than 100 ms before was read through the symlink, and the stray copy stayed). Results on the host
+  are opened one directory at a time without following symlinks (`hostfile.rs`), while the build
+  runs and at the end, so a file behind a symlink is gone from its old path: its local copy is
+  removed like any other, and the symlink goes after that. A directory that
+  takes a pulled symlink's or file's place goes after that one's removal. An output directory that
+  is a symlink itself is reported and not pulled, and what came back from it before stays. On the client, the applier and the agent's view of the tree
+  already refuse a path with a symlink in it.
 - P4 on FreeBSD (2027-01-01): `inotify(2)` with Linux's interface, in 15.0 and later (looked up at
   run time; without it, the end scan only). The output directories are `nullfs` mounts of the
   watched ones. [v] 2027-01-01, the FreeBSD build host (15.2), a watcher on the lower directory

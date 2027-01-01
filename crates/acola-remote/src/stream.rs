@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::Metadata;
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use acola_tools::PullRules;
 
+use crate::hostfile::HostFile;
 use crate::overlay::{self, Base, Disk, Host, Keep, join};
 use crate::pull::{self, path_of};
 
@@ -69,7 +69,7 @@ pub trait Client {
     fn stream(
         &mut self,
         rel: &[u8],
-        host: &Path,
+        host: &HostFile,
         stamp: &Stamp,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<bool>;
@@ -201,8 +201,15 @@ impl<W: Watcher> Queue<W> {
             }
             let entries = match w.watch(&dir).and_then(|()| w.list(&dir)) {
                 Ok(entries) => entries,
-                // Gone again, or a directory no one may read: the end's scan meets it.
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EACCES)) => continue,
+                // Gone or replaced again, or a directory no one may read: the end's scan meets it.
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EACCES)
+                    ) =>
+                {
+                    continue;
+                }
                 Err(_) => return self.lose(),
             };
             let mut found = Vec::new();

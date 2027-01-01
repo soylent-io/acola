@@ -40,13 +40,15 @@ enum Obj {
 }
 
 impl Fake {
-    fn parents(&mut self, rel: &[u8]) {
+    fn parents(&mut self, rel: &[u8]) -> io::Result<()> {
         let p = Path::new(std::ffi::OsStr::from_bytes(rel));
         for a in p.ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()) {
-            self.objs
-                .entry(a.as_os_str().as_bytes().to_vec())
-                .or_insert(Obj::Dir);
+            let a = a.as_os_str().as_bytes().to_vec();
+            if *self.objs.entry(a).or_insert(Obj::Dir) != Obj::Dir {
+                return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
         }
+        Ok(())
     }
 
     pub(crate) fn file(&self, rel: &str) -> Option<&[u8]> {
@@ -65,11 +67,11 @@ impl stream::Client for Fake {
     fn stream(
         &mut self,
         rel: &[u8],
-        host: &Path,
+        host: &HostFile,
         stamp: &Stamp,
         _: &dyn Fn() -> bool,
     ) -> io::Result<bool> {
-        if Stamp::of(&fs::symlink_metadata(host)?) != *stamp {
+        if Stamp::of(&host.meta()?) != *stamp {
             return Ok(false);
         }
         self.put_file(rel, host, stamp.mode, stamp.mtime)?;
@@ -94,7 +96,9 @@ impl stream::Client for Fake {
         if self.objs.keys().any(|k| k.starts_with(&below)) {
             return Ok(false);
         }
-        self.objs.remove(rel);
+        if self.objs.remove(rel).is_none() {
+            return Ok(false);
+        }
         self.log.push(format!("rmdir {}", show(rel)));
         Ok(true)
     }
@@ -116,12 +120,13 @@ impl Client for Fake {
         }
     }
 
-    fn put_file(&mut self, rel: &[u8], host: &Path, mode: u32, mtime: i64) -> io::Result<()> {
+    fn put_file(&mut self, rel: &[u8], host: &HostFile, mode: u32, mtime: i64) -> io::Result<()> {
         if self.fail_puts {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
-        self.parents(rel);
-        let data = fs::read(host)?;
+        self.parents(rel)?;
+        let mut data = Vec::new();
+        io::Read::read_to_end(&mut host.open()?, &mut data)?;
         self.objs
             .insert(rel.to_vec(), Obj::File { mode, mtime, data });
         self.log.push(format!("put {}", show(rel)));
@@ -129,10 +134,22 @@ impl Client for Fake {
     }
 
     fn put_symlink(&mut self, rel: &[u8], target: &[u8]) -> io::Result<()> {
-        self.parents(rel);
+        self.parents(rel)?;
+        if self.objs.get(rel) == Some(&Obj::Dir) {
+            return Err(io::Error::from_raw_os_error(libc::EISDIR));
+        }
         self.objs.insert(rel.to_vec(), Obj::Link(target.to_vec()));
         self.log.push(format!("link {}", show(rel)));
         Ok(())
+    }
+
+    fn remove_empty_tree(&mut self, rel: &[u8]) -> io::Result<bool> {
+        let below = |k: &[u8]| k == rel || is_below(k, rel);
+        if (self.objs.iter()).any(|(k, o)| below(k) && *o != Obj::Dir) {
+            return Ok(false);
+        }
+        self.objs.retain(|k, _| !below(k));
+        Ok(true)
     }
 
     fn remove(&mut self, rel: &[u8]) -> io::Result<()> {
@@ -153,7 +170,7 @@ impl Host {
         let work = tempfile::tempdir().unwrap();
         let dirs: Vec<PathBuf> = dirs.iter().map(PathBuf::from).collect();
         for d in &dirs {
-            fs::create_dir_all(host_dir(work.path(), d)).unwrap();
+            fs::create_dir_all(host_file(work.path(), d.as_os_str().as_bytes()).path()).unwrap();
         }
         Host { work, dirs }
     }
@@ -167,7 +184,7 @@ impl Host {
     }
 
     fn path(&self, rel: &str) -> PathBuf {
-        host_dir(self.work.path(), Path::new(rel))
+        host_file(self.work.path(), rel.as_bytes()).path()
     }
 
     fn rules(&self, toml: &str) -> PullRules {
@@ -674,6 +691,159 @@ fn a_streamed_file_the_build_removed_goes() {
         assert_eq!(n.removed, 1, "interrupted={interrupted}");
         assert_eq!(c.file("target/debug/app"), None);
     }
+}
+
+/// Puts a symlink to `to` where the directory `dir` is, which moves there.
+fn swap_for_symlink(h: &Host, dir: &str, to: &str) {
+    fs::rename(h.path(dir), h.path(to)).unwrap();
+    let name = Path::new(to).file_name().unwrap();
+    std::os::unix::fs::symlink(name, h.path(dir)).unwrap();
+}
+
+/// A symlink takes a directory's place before or after a file in it was streamed: nothing goes
+/// through it, and the client ends up with what the host has.
+#[test]
+fn nothing_goes_through_a_symlink_in_a_directorys_place() {
+    for before in [true, false] {
+        let h = Host::new(&["out"]);
+        h.write("out/a/d/f", "f", 0o644);
+        let rules = h.rules(r#"pull_files = ["out"]"#);
+        let mut c = Fake::default();
+        let mut s = Streamed::new(h.work.path());
+        if before {
+            swap_for_symlink(&h, "out/a/d", "out/a/e");
+        }
+        let o = h.stream(&mut s, &rules, &mut c, &["out/a/d/f"]);
+        let sent = if before { Offer::Left } else { Offer::Sent };
+        assert_eq!(o, [sent], "before={before}");
+        assert_eq!(c.file("out/a/d/f").is_none(), before);
+        if !before {
+            swap_for_symlink(&h, "out/a/d", "out/a/e");
+        }
+        let n = h.end(&s, &rules, &mut c);
+        assert!(n.complete(), "before={before}: {n:?}");
+        assert_eq!(c.file("out/a/d/f"), None, "before={before}");
+        assert_eq!(c.objs[&b"out/a/d"[..]], Obj::Link(b"e".to_vec()));
+        assert_eq!(c.file("out/a/e/f"), Some(&b"f"[..]));
+        let n = h.end(&Streamed::new(h.work.path()), &rules, &mut c);
+        assert_eq!((n.sent, n.unchanged, n.removed), (0, 2, 0));
+    }
+}
+
+/// Nor through one in the place of the output directory itself, which is said; what was pulled
+/// before stays.
+#[test]
+fn an_output_directory_that_became_a_symlink_is_not_pulled() {
+    for (dir, glob) in [("out", false), ("a/out", false), ("out", true)] {
+        let h = Host::new(&[dir]);
+        let f = format!("{dir}/f");
+        h.write(&f, "f", 0o644);
+        let mut rules = h.rules(&format!(r#"pull_files = ["{dir}"]"#));
+        if glob {
+            rules = rules.with_globs(&["**/*.o".into()]).unwrap();
+        }
+        let mut c = Fake::default();
+        h.pull(&rules, &mut c);
+        let top = dir.split('/').next().unwrap();
+        swap_for_symlink(&h, top, "other");
+        for _ in 0..2 {
+            let (n, w) = h.pull(&rules, &mut c);
+            assert_eq!((n.sent, n.removed, n.failed), (0, 0, 1), "{dir} {w:?}");
+            assert!(w[0].contains("a symlink on the host"), "{w:?}");
+            assert_eq!(c.file(&f), Some(&b"f"[..]));
+        }
+        let (n, _) = h.pull(&rules, &mut Fake::default());
+        assert_eq!(n.sent, 0);
+    }
+}
+
+/// A symlink or a file pulled before, where the build has a directory now.
+#[test]
+fn a_directory_replaces_a_pulled_symlink_or_file() {
+    for file in [false, true] {
+        let h = Host::new(&["out"]);
+        h.write("out/e/f", "f", 0o644);
+        match file {
+            true => h.write("out/d", "d", 0o644),
+            false => std::os::unix::fs::symlink("e", h.path("out/d")).unwrap(),
+        }
+        let rules = h.rules(r#"pull_files = ["out"]"#);
+        let mut c = Fake::default();
+        h.pull(&rules, &mut c);
+        fs::remove_file(h.path("out/d")).unwrap();
+        h.write("out/d/s/f", "new", 0o644);
+        let n = h.end(&Streamed::new(h.work.path()), &rules, &mut c);
+        assert_eq!((n.sent, n.removed, n.failed), (1, 1, 0), "file={file}");
+        assert_eq!(c.file("out/d/s/f"), Some(&b"new"[..]));
+    }
+}
+
+/// The same outside output directories, for what a file glob keeps.
+#[test]
+fn a_symlink_replaces_a_directory_a_glob_keeps() {
+    let h = Host::new(&["out"]);
+    h.write("src/gen/s/f", "f", 0o644);
+    let rules = h.rules(r#"pull_files = ["**/gen", "**/made"]"#);
+    let globs = ["**/gen".into(), "**/made".into()];
+    let rules = rules.with_globs(&globs).unwrap();
+    let mut c = Fake::default();
+    assert_eq!(h.pull(&rules, &mut c).0.sent, 1);
+    swap_for_symlink(&h, "src/gen", "src/made");
+    let (n, w) = h.pull(&rules, &mut c);
+    assert!(n.complete(), "{w:?}");
+    assert_eq!(c.objs[&b"src/gen"[..]], Obj::Link(b"made".to_vec()));
+    assert_eq!(c.file("src/made/s/f"), Some(&b"f"[..]));
+}
+
+/// The user removed files, and not all of their directories: these do not hold the symlink up,
+/// nor does one a file changed here kept until now.
+#[test]
+fn a_symlink_replaces_an_emptied_directory() {
+    for case in ["file", "directory", "directories", "changed"] {
+        let h = Host::new(&["out"]);
+        h.write("out/d/s/t/f", "f", 0o644);
+        let rules = h.rules(r#"pull_files = ["out"]"#);
+        let mut c = Fake::default();
+        h.pull(&rules, &mut c);
+        swap_for_symlink(&h, "out/d", "out/e");
+        if case == "changed" {
+            let Some(Obj::File { mtime, .. }) = c.objs.get_mut(&b"out/d/s/t/f"[..]) else {
+                panic!()
+            };
+            *mtime = 1;
+            assert_eq!(h.pull(&rules, &mut c).0.failed, 1);
+        }
+        c.objs.remove(&b"out/d/s/t/f"[..]);
+        if case.starts_with("director") {
+            c.objs.remove(&b"out/d/s/t"[..]);
+        }
+        if case == "directories" {
+            c.objs.remove(&b"out/d/s"[..]);
+        }
+        let n = h.end(&Streamed::new(h.work.path()), &rules, &mut c);
+        assert!(n.complete(), "{case}: {n:?}");
+        assert_eq!(c.objs[&b"out/d"[..]], Obj::Link(b"e".to_vec()), "{case}");
+    }
+}
+
+/// The user removed a pulled symlink, and a file streamed made the build's directory there:
+/// nothing is left over.
+#[test]
+fn a_directory_streamed_where_a_symlink_was_is_no_local_change() {
+    let h = Host::new(&["out"]);
+    h.write("out/e/f", "f", 0o644);
+    std::os::unix::fs::symlink("e", h.path("out/d")).unwrap();
+    let rules = h.rules(r#"pull_files = ["out"]"#);
+    let mut c = Fake::default();
+    h.pull(&rules, &mut c);
+    c.objs.remove(&b"out/d"[..]);
+    fs::remove_file(h.path("out/d")).unwrap();
+    h.write("out/d/f", "new", 0o644);
+    let mut s = Streamed::new(h.work.path());
+    let o = h.stream(&mut s, &rules, &mut c, &["out/d/f"]);
+    assert_eq!(o, [Offer::Sent]);
+    let n = h.end(&s, &rules, &mut c);
+    assert_eq!((n.sent, n.left, n.failed), (1, 0, 0));
 }
 
 /// A file written again after it was streamed: sent again even at the same size and mtime, and

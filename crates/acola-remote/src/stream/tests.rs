@@ -291,6 +291,24 @@ fn a_temporary_file_streamed_goes_again() {
     assert_eq!(b.here("tmp/x"), None);
 }
 
+/// A symlink takes a directory's place before a file closed in it is due: what it points to is
+/// not sent as that file.
+#[test]
+fn nothing_is_streamed_through_a_symlink_in_a_directorys_place() {
+    let b = Build::new(&[("d/f", b"old")]).run(|b, step| {
+        b.write("e/f", "other");
+        b.write("d/f", "new");
+        step(b, 0);
+        b.disk.build_remove(&up("d"));
+        b.disk.build_link(&up("d"), b"e");
+        step(b, 100);
+        assert_eq!(b.here("d/f"), Some("old"));
+        assert_eq!(b.here("e/f"), Some("other"));
+    });
+    assert_eq!(b.here("d/f"), None);
+    assert_eq!(b.here("d"), Some("e"));
+}
+
 /// Files in a directory made before its watch raised no event.
 #[test]
 fn a_new_directory_is_watched_then_listed() {

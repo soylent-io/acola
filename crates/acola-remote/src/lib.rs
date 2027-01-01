@@ -11,6 +11,7 @@ mod fuse;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 pub mod git;
 mod git_index;
+pub mod hostfile;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 pub mod lanes;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]

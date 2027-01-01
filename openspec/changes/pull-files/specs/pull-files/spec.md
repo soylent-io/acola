@@ -87,6 +87,21 @@ stderr, when the user changed it.
 - **WHEN** a pattern is removed from `pull_files` and the build runs again
 - **THEN** the files it pulled earlier stay in the local tree
 
+### Requirement: Results are not read through symlinks
+
+A pull SHALL NOT read or write a result through a symlink that stands where the build or the
+client had a directory. What came back in that directory SHALL be removed locally as for any
+removed output, and the symlink, if a pattern names it, SHALL then come back as a symlink unless
+files changed locally keep the directory. An output directory that is itself a symlink SHALL be
+reported and not pulled, and what came back from it before SHALL stay.
+
+#### Scenario: Directory replaced during the build
+
+- **WHEN** a build writes `out/d/f`, moves `out/d` to `out/e`, makes `out/d` a symlink to `e`, and
+  `out` is pulled
+- **THEN** after the build the client has `out/e/f` and the symlink `out/d`, and nothing at
+  `out/d/f`, and no content was read through the symlink
+
 ### Requirement: Local edits to pulled files
 A pulled file whose local copy changes during the build SHALL be handled as any other result:
 the local file kept, the build's file set aside beside it as `NAME.acola-build-ID`, and acola's

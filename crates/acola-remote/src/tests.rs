@@ -1989,6 +1989,7 @@ fn a_copy_back_leaves_other_hard_links_alone() {
         let p = work.path().join("f");
         std::fs::write(&p, data).unwrap();
         let meta = crate::overlay::RealDisk.meta(&p).unwrap().unwrap();
+        let p = crate::hostfile::HostFile::new(work.path(), b"f");
         c.put(rel, &p, &meta).unwrap();
     };
     put(&mut c, b"d/a", b"old");
@@ -3212,12 +3213,13 @@ fn a_streamed_result_is_hidden_from_the_overlay() {
     let work = tempfile::tempdir().unwrap();
     let f = work.path().join("f");
     std::fs::write(&f, b"built").unwrap();
+    let host = crate::hostfile::HostFile::new(work.path(), b"f");
     let stamp = || crate::stream::Stamp::of(&std::fs::metadata(&f).unwrap());
     let stopped = || false;
     let mut c = crate::replay::Replay::new(&t.fs, &stopped);
 
-    assert!(c.stream(b"d/new", &f, &stamp(), &|| false).unwrap());
-    assert!(c.stream(b"old", &f, &stamp(), &|| false).unwrap());
+    assert!(c.stream(b"d/new", &host, &stamp(), &|| false).unwrap());
+    assert!(c.stream(b"old", &host, &stamp(), &|| false).unwrap());
     // Due at once, whole.
     t.fs.upload_step(false, usize::MAX);
     let sent = names(&t.up.take());
@@ -3241,7 +3243,7 @@ fn a_streamed_result_is_hidden_from_the_overlay() {
     let old = stamp();
     std::thread::sleep(Duration::from_millis(20));
     std::fs::write(&f, b"again").unwrap();
-    assert!(!c.stream(b"d/new", &f, &old, &|| false).unwrap());
+    assert!(!c.stream(b"d/new", &host, &old, &|| false).unwrap());
     t.fs.upload_step(true, usize::MAX);
     assert!(t.up.take().is_empty());
 
@@ -3255,6 +3257,51 @@ fn a_streamed_result_is_hidden_from_the_overlay() {
     assert!(c.held(b"read").unwrap());
 }
 
+/// A symlink on the client where the host has a directory: no result goes through it.
+#[test]
+fn no_result_goes_through_a_symlink_on_the_client() {
+    use crate::pull::Client as _;
+    use crate::stream::Client as _;
+    let t = setup();
+    listed(&t, &[(b"l", 1, Kind::Symlink, 5)]);
+    t.fs.stream(false);
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("f"), b"built").unwrap();
+    let host = crate::hostfile::HostFile::new(work.path(), b"f");
+    let stamp = crate::stream::Stamp::of(&host.meta().unwrap());
+    let stopped = || false;
+    let mut c = crate::replay::Replay::new(&t.fs, &stopped);
+    let refused = |e: std::io::Error| assert_eq!(e.raw_os_error(), Some(libc::ENOTDIR));
+    refused(c.stream(b"l/f", &host, &stamp, &|| false).unwrap_err());
+    refused(c.put_file(b"l/f", &host, 0o644, 1).unwrap_err());
+    refused(c.put_symlink(b"l/s", b"f").unwrap_err());
+    c.remove(b"l/f").unwrap();
+    t.fs.upload_step(true, usize::MAX);
+    assert!(t.up.take().is_empty());
+}
+
+/// Where a result goes, a directory with no more than directories in it makes room.
+#[test]
+fn a_tree_of_empty_directories_is_removed() {
+    use crate::overlay::Client as _;
+    use crate::pull::Client as _;
+    let t = setup();
+    listed(&t, &[(b"d", 10, Kind::Dir, 0)]);
+    dir_page(&t.fs, None, NodeRef(10), &[]);
+    let stopped = || false;
+    let mut c = crate::replay::Replay::new(&t.fs, &stopped);
+    for d in [&b"d/a"[..], b"d/a/b", b"d/c"] {
+        assert!(c.make_dir(d).unwrap());
+    }
+    c.put_symlink(b"d/c/l", b"x").unwrap();
+    assert!(!c.remove_empty_tree(b"d").unwrap());
+    assert_eq!(c.list(b"d").unwrap().len(), 2);
+    c.remove(b"d/c/l").unwrap();
+    assert!(c.remove_empty_tree(b"d").unwrap());
+    assert!(c.list(b"d").is_err());
+    assert!(!c.remove_empty_tree(b"d").unwrap());
+}
+
 /// What the client says of a streamed result.
 #[test]
 fn a_streamed_result_is_taken_or_refused() {
@@ -3265,6 +3312,7 @@ fn a_streamed_result_is_taken_or_refused() {
     let work = tempfile::tempdir().unwrap();
     let f = work.path().join("f");
     std::fs::write(&f, b"built").unwrap();
+    let host = crate::hostfile::HostFile::new(work.path(), b"f");
     let stamp = crate::stream::Stamp::of(&std::fs::metadata(&f).unwrap());
     let stopped = || false;
     let mut c = crate::replay::Replay::new(&t.fs, &stopped);
@@ -3278,7 +3326,7 @@ fn a_streamed_result_is_taken_or_refused() {
     };
     // Sends `rel`; returns CLOSE_WRITE's sequence number and content.
     let mut send = |rel: &[u8]| {
-        assert!(c.stream(rel, &f, &stamp, &|| false).unwrap());
+        assert!(c.stream(rel, &host, &stamp, &|| false).unwrap());
         assert_eq!(c.taken(rel).unwrap(), None);
         t.fs.upload_step(false, usize::MAX);
         let msgs = t.up.take();

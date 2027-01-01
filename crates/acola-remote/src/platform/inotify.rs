@@ -16,6 +16,7 @@ use freebsd as sys;
 use libc as sys;
 
 use super::{c, cvt};
+use crate::hostfile::HostFile;
 use crate::overlay::join;
 use crate::pull::path_of;
 use crate::stream::{Event, Stamp, Watcher};
@@ -109,14 +110,21 @@ impl Inotify {
 
 impl Watcher for Inotify {
     fn watch(&mut self, dir: &[u8]) -> io::Result<()> {
-        let path = self.path(dir);
-        let p = c(&path)?;
+        // Through a symlink above it, this would be the watch of another directory, which would
+        // report under this path from now on.
+        let at = HostFile::new(&self.root, dir);
+        if !at.meta()?.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
+        let p = c(&at.path())?;
         let mut tries = WATCH_TRIES;
         let wd = loop {
             tries -= 1;
             // SAFETY: a valid descriptor and C string.
             match cvt(unsafe { sys::inotify_add_watch(self.file.as_raw_fd(), p.as_ptr(), MASK) }) {
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) && tries > 0 && path.is_dir() => {}
+                Err(e)
+                    if e.raw_os_error() == Some(libc::ENOENT) && tries > 0 && at.meta().is_ok() => {
+                }
                 r => break r?,
             }
         };
@@ -149,13 +157,9 @@ impl Watcher for Inotify {
     /// writing meanwhile waits for its end.
     #[cfg(target_os = "linux")]
     fn at_rest(&mut self, rel: &[u8]) -> bool {
-        use std::os::unix::fs::OpenOptionsExt;
         /// Not in `libc` for every target.
         const F_SETSIG: libc::c_int = 10;
-        let f = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.path(rel));
+        let f = HostFile::new(&self.root, rel).open();
         // SAFETY: a valid descriptor, which ends the lease when it is closed. The signal of that
         // open, SIGIO by default, would end the agent: SIGURG is ignored.
         f.is_ok_and(|f| unsafe {
@@ -238,6 +242,18 @@ mod tests {
         assert!(w.events().contains(&file("e/h")));
         assert_eq!(w.list(b"e").unwrap(), [(b"h".to_vec(), false)]);
         assert!(w.changed(b"e/h").unwrap() > 0);
+
+        // Not watched through a symlink above it, which would rename the first watch.
+        fs::create_dir(root.join("e/x")).unwrap();
+        w.watch(b"e/x").unwrap();
+        std::os::unix::fs::symlink("e", root.join("l")).unwrap();
+        for l in [&b"l/x"[..], b"l"] {
+            let e = w.watch(l).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ENOENT));
+        }
+        w.events();
+        fs::write(root.join("e/x/f"), "x").unwrap();
+        assert_eq!(w.events(), [file("e/x/f")]);
 
         fs::remove_dir_all(root.join("e")).unwrap();
         assert!(w.events().is_empty());

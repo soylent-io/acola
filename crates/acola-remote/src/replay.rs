@@ -7,13 +7,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use acola_proto::Kind;
 
 use crate::fs::{Attr, Done, Errno, Fs, Ino, ROOT, SetAttrs, UPLOAD_PIECE};
+use crate::hostfile::HostFile;
 use crate::staging::Blob;
 use crate::stream::{self, Stamp};
 use crate::{overlay, pull};
@@ -178,12 +178,12 @@ impl<'a> Replay<'a> {
     fn write_file(
         &mut self,
         rel: &[u8],
-        host: &Path,
+        host: &HostFile,
         mode: u32,
         mtime: i64,
         dirs: bool,
     ) -> io::Result<()> {
-        let f = File::open(host)?;
+        let f = host.open()?;
         let p = self.target(rel, true, dirs)?;
         let ino = match &p.now {
             Some(a) => a.ino,
@@ -212,7 +212,12 @@ impl<'a> Replay<'a> {
     }
 
     /// Writes `host` as a new file that takes the name of the file at `rel`.
-    fn replace_file(&mut self, rel: &[u8], host: &Path, meta: &overlay::Meta) -> io::Result<()> {
+    fn replace_file(
+        &mut self,
+        rel: &[u8],
+        host: &HostFile,
+        meta: &overlay::Meta,
+    ) -> io::Result<()> {
         let dir = rel.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
         let mut r = [0u8; 6];
         crate::staging::random(&mut r);
@@ -247,15 +252,11 @@ impl<'a> Replay<'a> {
     /// The host's file as `stamp` describes it, staged; none when it is or gets different.
     fn snapshot(
         &self,
-        host: &Path,
+        host: &HostFile,
         stamp: &Stamp,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Option<Blob>> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let f = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(host)?;
+        let f = host.open()?;
         if Stamp::of(&f.metadata()?) != *stamp {
             return Ok(None);
         }
@@ -311,12 +312,36 @@ impl pull::Client for Replay<'_> {
         self.read_link(rel)
     }
 
-    fn put_file(&mut self, rel: &[u8], host: &Path, mode: u32, mtime: i64) -> io::Result<()> {
+    fn put_file(&mut self, rel: &[u8], host: &HostFile, mode: u32, mtime: i64) -> io::Result<()> {
         self.write_file(rel, host, mode, mtime, false)
     }
 
     fn put_symlink(&mut self, rel: &[u8], target: &[u8]) -> io::Result<()> {
         self.symlink(rel, target, false)
+    }
+
+    fn remove_empty_tree(&mut self, rel: &[u8]) -> io::Result<bool> {
+        let mut dirs = vec![rel.to_vec()];
+        let mut next = 0;
+        while let Some(dir) = dirs.get(next).cloned() {
+            let Some(ino) = self.dir(&dir, false)? else {
+                return Ok(false);
+            };
+            for (name, a) in self.children(ino)? {
+                if a.kind != Kind::Dir {
+                    return Ok(false);
+                }
+                dirs.push(overlay::join(&dir, &name));
+            }
+            next += 1;
+        }
+        // Each only while it is empty: a file may come meanwhile.
+        for dir in dirs.iter().rev() {
+            if !stream::Client::remove_dir_if_empty(self, dir)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn remove(&mut self, rel: &[u8]) -> io::Result<()> {
@@ -333,7 +358,7 @@ impl stream::Client for Replay<'_> {
     fn stream(
         &mut self,
         rel: &[u8],
-        host: &Path,
+        host: &HostFile,
         stamp: &Stamp,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<bool> {
@@ -408,7 +433,7 @@ impl overlay::Client for Replay<'_> {
         Ok(entries.map(|(name, a)| (name, seen(&a))).collect())
     }
 
-    fn put(&mut self, rel: &[u8], upper: &Path, meta: &overlay::Meta) -> io::Result<()> {
+    fn put(&mut self, rel: &[u8], upper: &HostFile, meta: &overlay::Meta) -> io::Result<()> {
         match meta.kind {
             overlay::Kind::Whiteout => match self.place(rel, false)? {
                 Some(Place {
@@ -419,9 +444,8 @@ impl overlay::Client for Replay<'_> {
                 _ => Ok(()),
             },
             overlay::Kind::Symlink => {
-                let target = std::fs::read_link(upper)?;
-                let target = std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str());
-                self.symlink(rel, target, true)
+                let target = upper.read_link()?;
+                self.symlink(rel, &target, true)
             }
             // Its other names keep their content, as in the upper layer: a new file takes the
             // name. Under a name the client hides, should a lost link leave it there.

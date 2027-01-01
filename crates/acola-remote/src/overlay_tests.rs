@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use acola_proto::Kind as K;
 
+use crate::hostfile::HostFile;
 use crate::overlay::*;
 use crate::stream::{Offer, Stamp};
 use std::sync::atomic::Ordering::Relaxed;
@@ -100,7 +101,7 @@ impl FakeDisk {
         s.cur.insert(p.into(), n);
     }
 
-    fn build_link(&self, p: &str, target: &[u8]) {
+    pub(crate) fn build_link(&self, p: &str, target: &[u8]) {
         self.build_entry(p, Kind::Symlink, false);
         self.st().cur.get_mut(Path::new(p)).unwrap().data = target.to_vec();
     }
@@ -122,7 +123,8 @@ impl FakeDisk {
     }
 
     fn data(&self, p: &Path) -> Option<Vec<u8>> {
-        self.st().cur.get(p).map(|n| n.data.clone())
+        let s = self.st();
+        s.cur.get(&follow(&s.cur, p)).map(|n| n.data.clone())
     }
 
     /// The build writes `data` over a file and gives it its old mtime.
@@ -168,6 +170,22 @@ fn mkdirs(m: &mut BTreeMap<PathBuf, Node>, p: &Path) {
             opaque: false,
             ino: 0,
         });
+    }
+}
+
+/// `p` with the symlinks above its last name followed, as the kernel does.
+fn follow(m: &BTreeMap<PathBuf, Node>, p: &Path) -> PathBuf {
+    let Some((dir, name)) = p.parent().zip(p.file_name()) else {
+        return p.into();
+    };
+    let dir = follow(m, dir);
+    match m.get(&dir).filter(|n| n.kind == Kind::Symlink) {
+        Some(n) => follow(
+            m,
+            &dir.with_file_name(std::ffi::OsStr::from_bytes(&n.data))
+                .join(name),
+        ),
+        None => dir.join(name),
     }
 }
 
@@ -274,7 +292,8 @@ impl Disk for FakeDisk {
 
     fn meta(&self, p: &Path) -> io::Result<Option<Meta>> {
         let s = self.st();
-        Ok(s.cur.get(p).map(|n| Meta {
+        let p = follow(&s.cur, p);
+        Ok(s.cur.get(&p).map(|n| Meta {
             kind: n.kind,
             mode: n.mode,
             size: n.data.len() as u64,
@@ -381,7 +400,7 @@ impl FakeClient {
     }
 
     pub(crate) fn base(&self, p: &str) -> Base {
-        base_in(&self.files, p.as_bytes())
+        tree_base(&self.files, p.as_bytes())
     }
 }
 
@@ -407,11 +426,11 @@ impl crate::stream::Client for FakeClient {
     fn stream(
         &mut self,
         rel: &[u8],
-        upper: &Path,
+        upper: &HostFile,
         stamp: &Stamp,
         _: &dyn Fn() -> bool,
     ) -> io::Result<bool> {
-        let meta = self.disk.meta(upper)?;
+        let meta = self.disk.meta(&upper.path())?;
         let Some(meta) = meta.filter(|m| m.ctime == stamp.ctime) else {
             return Ok(false);
         };
@@ -472,7 +491,7 @@ impl Client for FakeClient {
             .collect()
     }
 
-    fn put(&mut self, rel: &[u8], upper: &Path, meta: &Meta) -> io::Result<()> {
+    fn put(&mut self, rel: &[u8], upper: &HostFile, meta: &Meta) -> io::Result<()> {
         if let Some(n) = &mut self.puts_left {
             if *n == 0 {
                 return Err(io::Error::other("the client died (test)"));
@@ -485,7 +504,8 @@ impl Client for FakeClient {
                 self.remove_tree(rel);
             }
             Kind::File | Kind::Symlink => {
-                let data = (self.disk.data(upper)).or_else(|| std::fs::read(upper).ok());
+                let data =
+                    (self.disk.data(&upper.path())).or_else(|| std::fs::read(upper.path()).ok());
                 let data = data.expect("upper file");
                 let kind = if meta.kind == Kind::File {
                     K::File
@@ -794,7 +814,12 @@ fn an_interrupted_copy_back_is_reconciled() {
     h.note_bases(&|rel| bases[rel]).unwrap();
     // The client got one result before the link went, then the user edited another.
     let meta = d.meta(Path::new(&up("applied"))).unwrap().unwrap();
-    c.put(b"applied", Path::new(&up("applied")), &meta).unwrap();
+    c.put(
+        b"applied",
+        &HostFile::new(paths().upper(), b"applied"),
+        &meta,
+    )
+    .unwrap();
     c.edit("edited", b"the user's edit");
     drop(h);
     d.restart();
@@ -1199,7 +1224,8 @@ fn a_power_loss_drops_unsent_results() {
     d.build_write(&up("a.txt"), b"sent");
     d.sync(Path::new(&up("a.txt"))).unwrap();
     let m = d.meta(Path::new(&up("a.txt"))).unwrap().unwrap();
-    c.put(b"a.txt", Path::new(&up("a.txt")), &m).unwrap();
+    c.put(b"a.txt", &HostFile::new(paths().upper(), b"a.txt"), &m)
+        .unwrap();
     d.build_write(&up("Cargo.lock"), b"rewritten lock");
     d.build_write(&up("target/obj"), b"o");
     d.power_loss();

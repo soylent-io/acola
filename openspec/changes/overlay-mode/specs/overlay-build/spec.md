@@ -97,6 +97,18 @@ after it removed something from it in that moment, MAY come back at the build's 
   another that it renames there, and then sleeps 5 s before it exits
 - **THEN** the file is in the local tree under its new name before the build exits
 
+### Requirement: Nothing is streamed through a symlink
+
+A file SHALL NOT be streamed when a directory above it in the upper layer is missing or is not a
+directory, such as a symlink the build put in its place. The end of the build decides what comes
+back.
+
+#### Scenario: Directory replaced by a symlink
+
+- **WHEN** a build writes `d/f`, then replaces `d` with a symlink to `e` before `d/f` is sent
+- **THEN** the content of `e/f` never comes back as `d/f`, and after the build the client has the
+  symlink `d`
+
 ### Requirement: A file open when its directory is listed waits
 A file that is open for writing when the agent first lists its directory SHALL NOT come back
 before its close.

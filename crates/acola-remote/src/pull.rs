@@ -16,13 +16,14 @@ use acola_proto::{Kind, hex, unhex_bytes};
 use acola_tools::PullRules;
 
 use crate::fs::Attr;
-use crate::overlay::{Disk, RealDisk};
+use crate::hostfile::HostFile;
+use crate::overlay::{Disk, RealDisk, is_below, join, prefixes};
 use crate::stream::{self, Offer, Stamp};
 
 /// The host's copy of `rel`, a path in an in-tree output directory: in the upper layer, in
 /// either mode (overlay-mode V12).
-fn host_dir(work: &Path, rel: &Path) -> PathBuf {
-    work.join(crate::overlay::UPPER).join(rel)
+fn host_file<'a>(work: &Path, rel: &'a [u8]) -> HostFile<'a> {
+    HostFile::new(work.join(crate::overlay::UPPER), rel)
 }
 
 /// Where the tree's manifest is kept.
@@ -138,7 +139,7 @@ impl Streamed {
             if stop() {
                 break;
             }
-            match client.stream(rel, &host_dir(&self.work, path_of(rel)), &stamp, stop) {
+            match client.stream(rel, &host_file(&self.work, rel), &stamp, stop) {
                 Ok(true) => {
                     let sent = (Entry::file(&stamp), Some(stamp.ctime));
                     self.files.insert(rel.clone(), sent);
@@ -162,7 +163,7 @@ impl Streamed {
         if again {
             stream::answered(client, rel)?;
         }
-        let m = fs::symlink_metadata(host_dir(&self.work, path_of(rel)))?;
+        let m = host_file(&self.work, rel).meta()?;
         let stamp = Stamp::of(&m);
         let entry = Entry::file(&stamp);
         if !m.is_file() || !rules.pulls(path_of(rel), entry.executable()) {
@@ -191,10 +192,12 @@ impl Streamed {
         }
     }
 
-    /// Whether `rel` was streamed, and as it is now at `host`.
-    fn state(&self, rel: &[u8], host: &Path) -> Option<bool> {
+    /// Whether `rel` was streamed, and as it is now.
+    fn state(&self, rel: &[u8]) -> Option<bool> {
         let (_, ctime) = self.files.get(rel)?;
-        let now = fs::symlink_metadata(host).map(|m| Stamp::of(&m).ctime);
+        let now = host_file(&self.work, rel)
+            .meta()
+            .map(|m| Stamp::of(&m).ctime);
         Some(ctime.is_some_and(|c| now.is_ok_and(|n| n == c)))
     }
 }
@@ -243,11 +246,13 @@ pub trait Client: stream::Client {
     fn link_target(&mut self, rel: &[u8]) -> io::Result<Vec<u8>>;
     /// Writes the host file's content, mode and mtime to `rel`, making missing directories
     /// above it.
-    fn put_file(&mut self, rel: &[u8], host: &Path, mode: u32, mtime: i64) -> io::Result<()>;
+    fn put_file(&mut self, rel: &[u8], host: &HostFile, mode: u32, mtime: i64) -> io::Result<()>;
     /// Makes `rel` a symlink to `target`, making missing directories above it.
     fn put_symlink(&mut self, rel: &[u8], target: &[u8]) -> io::Result<()>;
     /// Removes the file or symlink at `rel`.
     fn remove(&mut self, rel: &[u8]) -> io::Result<()>;
+    /// Removes the directory `rel` if no more than directories are in it; false when it stays.
+    fn remove_empty_tree(&mut self, rel: &[u8]) -> io::Result<bool>;
     /// Requests sent to the client so far, by anyone: the pull's round trips (P5).
     fn requests(&self) -> u64 {
         0
@@ -354,7 +359,7 @@ pub fn pull_until(
 /// found now means.
 pub(crate) trait Scope {
     /// The host's copy of `rel`.
-    fn host(&self, rel: &Path) -> PathBuf;
+    fn host<'r>(&self, rel: &'r [u8]) -> HostFile<'r>;
     /// A file that came back before and was not found now: none when it is removed locally if
     /// it is gone from the host and the local copy is the one that came back.
     fn gone(&self, rel: &Path, entry: &Entry) -> Option<Gone>;
@@ -377,8 +382,8 @@ struct Outputs<'a> {
 }
 
 impl Scope for Outputs<'_> {
-    fn host(&self, rel: &Path) -> PathBuf {
-        host_dir(&self.streamed.work, rel)
+    fn host<'r>(&self, rel: &'r [u8]) -> HostFile<'r> {
+        host_file(&self.streamed.work, rel)
     }
     fn gone(&self, rel: &Path, entry: &Entry) -> Option<Gone> {
         // Kept by a file glob, which applies only in the overlay mode: not this session's to
@@ -387,7 +392,12 @@ impl Scope for Outputs<'_> {
             return Some(Gone::Kept);
         }
         // No longer pulled: the local copy is the user's now.
-        (!self.rules.pulls(rel, entry.executable())).then_some(Gone::Forgotten)
+        if !self.rules.pulls(rel, entry.executable()) {
+            return Some(Gone::Forgotten);
+        }
+        // Not looked at: see `scan`.
+        let dir = self.rules.dir_of(rel)?.as_os_str().as_bytes();
+        self.host(dir).behind_symlink().then_some(Gone::Kept)
     }
     fn still_there(&self) -> Gone {
         // Still on the host, or not known to be gone.
@@ -411,8 +421,8 @@ pub(crate) struct Checkout<'a> {
 }
 
 impl Scope for Checkout<'_> {
-    fn host(&self, rel: &Path) -> PathBuf {
-        self.dir.join(rel)
+    fn host<'r>(&self, rel: &'r [u8]) -> HostFile<'r> {
+        HostFile::new(self.dir, rel)
     }
     fn gone(&self, _: &Path, _: &Entry) -> Option<Gone> {
         None
@@ -472,74 +482,36 @@ pub(crate) fn sync(
         old.insert(rel.clone(), entry.clone());
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut counts = Counts::default();
-    let mut new = Manifest::new();
-    let total = found.len();
-    for (i, (rel, entry)) in found.into_iter().enumerate() {
-        if stop() {
-            counts.stopped = Some((total - i) as u64);
-            break;
-        }
-        match put(
-            scope,
-            client,
-            &rel,
-            &entry,
-            old.get(&rel),
-            &mut counts,
-            warn,
-        ) {
-            Ok(()) => {
-                new.insert(rel, entry);
-            }
-            Err(e) => {
-                counts.failed += 1;
-                warn(format!("pull: {}: {e}", show(&rel)));
-            }
-        }
-    }
-    // Directories the removals may have left empty.
-    let mut emptied = BTreeSet::new();
-    for (rel, entry) in &old {
-        if new.contains_key(rel) {
-            continue;
-        }
-        match removed(scope, client, rel, entry, stop) {
-            Ok(Gone::Removed) => {
-                counts.removed += 1;
-                emptied.extend(scope.parent_below(path_of(rel)));
-            }
-            Ok(Gone::Left) => {
-                counts.left += 1;
-                warn(format!(
-                    "pull: {} was removed by the build and changed here: kept",
-                    show(rel)
-                ));
-            }
-            Ok(Gone::Forgotten) => {}
-            Ok(Gone::Kept) => {
-                new.insert(rel.clone(), entry.clone());
-            }
-            Ok(Gone::Held) => {
-                *counts.stopped.get_or_insert(0) += 1;
-                new.insert(rel.clone(), entry.clone());
-            }
-            Err(e) => {
-                // Kept in the manifest: the next build tries again.
-                counts.failed += 1;
-                warn(format!("pull: {}: {e}", show(rel)));
-                new.insert(rel.clone(), entry.clone());
-            }
-        }
-    }
-    // Deepest first: a directory sorts after the directories above it.
-    while let Some(d) = emptied.pop_last() {
-        match client.remove_dir_if_empty(d.as_os_str().as_bytes()) {
-            Ok(true) => emptied.extend(scope.parent_below(&d)),
-            Ok(false) => {}
-            Err(e) => warn(format!("pull: {}: {e}", d.display())),
-        }
-    }
+    // What takes the place of a directory files came back in goes after their removal; what has
+    // a directory in its place now is removed before the files in that.
+    let (later, found): (Vec<_>, Vec<_>) = found.into_iter().partition(|(rel, _)| {
+        (old.range(join(rel, b"")..).next()).is_some_and(|(k, _)| is_below(k, rel))
+    });
+    let (first, rest): (Vec<_>, Vec<_>) = old.iter().partition(|(rel, _)| {
+        let i = found.partition_point(|(f, _)| f < &join(rel, b""));
+        found.get(i).is_some_and(|(f, _)| is_below(f, rel))
+    });
+    let mut run = Sync {
+        scope,
+        old: &old,
+        client,
+        warn,
+        stop,
+        places: later.iter().map(|(rel, _)| rel.clone()).collect(),
+        new: Manifest::new(),
+        counts: Counts::default(),
+    };
+    run.remove(first);
+    run.put(found);
+    run.remove(rest);
+    run.put(later);
+    let Sync {
+        new,
+        mut counts,
+        client,
+        warn,
+        ..
+    } = run;
     if (merged || new != old)
         && let Err(e) = write_manifest(manifest, &new)
     {
@@ -550,6 +522,119 @@ pub(crate) fn sync(
     }
     counts.round_trips = client.requests() - requests;
     counts
+}
+
+/// A sync under way.
+struct Sync<'s> {
+    scope: &'s dyn Scope,
+    /// What came back before.
+    old: &'s Manifest,
+    client: &'s mut dyn Client,
+    warn: &'s mut dyn FnMut(String),
+    stop: &'s dyn Fn() -> bool,
+    /// Where files came back in a directory and something else is now.
+    places: BTreeSet<Vec<u8>>,
+    new: Manifest,
+    counts: Counts,
+}
+
+impl Sync<'_> {
+    fn put(&mut self, found: Vec<(Vec<u8>, Entry)>) {
+        let total = found.len();
+        for (i, (rel, entry)) in found.into_iter().enumerate() {
+            if (self.stop)() {
+                *self.counts.stopped.get_or_insert(0) += (total - i) as u64;
+                break;
+            }
+            let old = self.old.get(&rel);
+            let counts = &mut self.counts;
+            match put(
+                self.scope,
+                self.client,
+                &rel,
+                &entry,
+                old,
+                counts,
+                self.warn,
+            ) {
+                Ok(()) => {
+                    self.new.insert(rel, entry);
+                }
+                Err(e) => self.failed(&rel, e),
+            }
+        }
+    }
+
+    fn failed(&mut self, rel: &[u8], e: io::Error) {
+        self.counts.failed += 1;
+        (self.warn)(format!("pull: {}: {e}", show(rel)));
+    }
+
+    /// Removes those of `gone`, entries of `old`, that did not come back again and are gone from
+    /// the host, and the directories that leaves empty.
+    fn remove(&mut self, gone: Vec<(&Vec<u8>, &Entry)>) {
+        let mut emptied = BTreeSet::new();
+        for (rel, entry) in gone {
+            if self.new.contains_key(rel) {
+                continue;
+            }
+            let keep = match removed(self.scope, self.client, rel, entry, self.stop) {
+                Ok(Gone::Removed) => {
+                    self.counts.removed += 1;
+                    emptied.extend(self.parent(path_of(rel)));
+                    false
+                }
+                Ok(Gone::Absent) => {
+                    emptied.extend(self.parent(path_of(rel)));
+                    false
+                }
+                Ok(Gone::Left) => {
+                    self.counts.left += 1;
+                    (self.warn)(format!(
+                        "pull: {} was removed by the build and changed here: kept",
+                        show(rel)
+                    ));
+                    false
+                }
+                Ok(Gone::Forgotten) => false,
+                Ok(Gone::Kept) => true,
+                Ok(Gone::Held) => {
+                    *self.counts.stopped.get_or_insert(0) += 1;
+                    true
+                }
+                Err(e) => {
+                    // The next build tries again.
+                    self.failed(rel, e);
+                    true
+                }
+            };
+            if keep {
+                self.new.insert(rel.clone(), entry.clone());
+            }
+        }
+        // Deepest first: a directory sorts after the directories above it.
+        while let Some(d) = emptied.pop_last() {
+            match self.client.remove_dir_if_empty(d.as_os_str().as_bytes()) {
+                Ok(true) => emptied.extend(self.parent(&d)),
+                // Gone here already.
+                Ok(false) if matches!(self.client.stat(d.as_os_str().as_bytes()), Ok(None)) => {
+                    emptied.extend(self.parent(&d));
+                }
+                Ok(false) => {}
+                Err(e) => (self.warn)(format!("pull: {}: {e}", d.display())),
+            }
+        }
+    }
+
+    /// The directory `rel` is in, when it goes once it is empty.
+    fn parent(&self, rel: &Path) -> Option<PathBuf> {
+        let needed = |d: &&Path| {
+            let d = d.as_os_str().as_bytes();
+            prefixes(d).any(|p| self.places.contains(p))
+        };
+        (self.scope.parent_below(rel))
+            .or_else(|| rel.parent().filter(needed).map(Path::to_path_buf))
+    }
 }
 
 fn show(rel: &[u8]) -> String {
@@ -578,11 +663,18 @@ fn scan(
     found: &mut Vec<(Vec<u8>, Entry)>,
     warn: &mut dyn FnMut(String),
 ) {
-    let root = host_dir(work, dir);
-    if !rules.reaches(dir) || !root.is_dir() {
+    let root = host_file(work, dir.as_os_str().as_bytes());
+    if !rules.reaches(dir) {
         return;
     }
-    let mut stack = vec![(dir.to_path_buf(), root)];
+    if root.behind_symlink() {
+        let dir = dir.display();
+        return warn(format!("pull: {dir}: a symlink on the host: not followed"));
+    }
+    if !root.meta().is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let mut stack = vec![(dir.to_path_buf(), root.path())];
     while let Some((rel, host)) = stack.pop() {
         let entries = match fs::read_dir(&host) {
             Ok(e) => e,
@@ -618,16 +710,17 @@ enum Found {
 fn entry(rules: &PullRules, rel: &Path, e: io::Result<fs::DirEntry>) -> io::Result<Option<Found>> {
     let e = e?;
     let t = e.file_type()?;
+    let own = || rules.dirs().any(|d| d == rel);
     if t.is_dir() {
-        let own = rules.dirs().any(|d| d == rel);
-        return Ok((!own && rules.reaches(rel)).then(|| Found::Dir(e.path())));
+        return Ok((!own() && rules.reaches(rel)).then(|| Found::Dir(e.path())));
     }
     let Some(entry) = Entry::of(&e, t)? else {
         return Ok(None);
     };
-    Ok(rules
-        .pulls(rel, entry.executable())
-        .then_some(Found::File(entry)))
+    Ok(
+        (rules.pulls(rel, entry.executable()) && !(t.is_symlink() && own()))
+            .then_some(Found::File(entry)),
+    )
 }
 
 /// Whether `seen`, the client's object at `rel`, is `entry` already: a file of its size, mtime
@@ -664,8 +757,12 @@ fn put(
     counts: &mut Counts,
     warn: &mut dyn FnMut(String),
 ) -> io::Result<()> {
-    let seen = client.stat(rel)?;
-    let streamed = (scope.streamed()).and_then(|s| s.state(rel, &scope.host(path_of(rel))));
+    let mut seen = client.stat(rel)?;
+    // Left of a directory that came back: only files hold the place.
+    if seen.as_ref().is_some_and(|s| s.kind == Kind::Dir) && client.remove_empty_tree(rel)? {
+        seen = None;
+    }
+    let streamed = (scope.streamed()).and_then(|s| s.state(rel));
     // One rewritten since goes again, whatever its size and mtime.
     if streamed != Some(false) && has(client, rel, seen.as_ref(), entry)? {
         match (streamed, entry) {
@@ -702,7 +799,7 @@ fn put(
     }
     match entry {
         Entry::File { mode, size, mtime } => {
-            client.put_file(&target, &scope.host(path_of(rel)), *mode, *mtime)?;
+            client.put_file(&target, &scope.host(rel), *mode, *mtime)?;
             counts.bytes += size;
         }
         Entry::Symlink(target_path) => client.put_symlink(&target, target_path)?,
@@ -713,6 +810,8 @@ fn put(
 
 pub(crate) enum Gone {
     Removed,
+    /// From here too.
+    Absent,
     Left,
     /// Not acola's to remove any more: dropped from the manifest only.
     Forgotten,
@@ -735,13 +834,18 @@ fn removed(
     if let Some(g) = scope.gone(path, entry) {
         return Ok(g);
     }
-    match fs::symlink_metadata(scope.host(path)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    let dir = match scope.host(rel).meta() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        // Only files and symlinks come back.
+        Ok(m) if m.is_dir() => true,
         _ => return Ok(scope.still_there()),
-    }
-    let Some(seen) = client.stat(rel)? else {
-        return Ok(Gone::Forgotten);
     };
+    let Some(seen) = client.stat(rel)? else {
+        return Ok(Gone::Absent);
+    };
+    if dir && seen.kind == Kind::Dir {
+        return Ok(Gone::Forgotten);
+    }
     if !has(client, rel, Some(&seen), entry)? {
         return Ok(Gone::Left);
     }

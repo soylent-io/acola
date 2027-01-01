@@ -9,6 +9,7 @@ use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use crate::hostfile::HostFile;
 use crate::stream::{self, Offer, Stamp};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
@@ -55,6 +56,9 @@ impl Paths {
     }
     fn in_upper(&self, rel: &[u8]) -> PathBuf {
         self.upper().join(OsStr::from_bytes(rel))
+    }
+    fn result<'r>(&self, rel: &'r [u8]) -> HostFile<'r> {
+        HostFile::new(self.upper(), rel)
     }
 }
 
@@ -407,7 +411,7 @@ pub trait Client: stream::Client {
     /// The entries of the client's directory at `rel`.
     fn list(&mut self, rel: &[u8]) -> io::Result<Vec<(Vec<u8>, Seen)>>;
     /// Copies the upper entry at `upper` (a file, a symlink or a whiteout) back to `rel`.
-    fn put(&mut self, rel: &[u8], upper: &Path, meta: &Meta) -> io::Result<()>;
+    fn put(&mut self, rel: &[u8], upper: &HostFile, meta: &Meta) -> io::Result<()>;
     /// Gives the client's file at `rel` the permission bits `mode`.
     fn chmod(&mut self, rel: &[u8], mode: u32) -> io::Result<()>;
     /// Gives `rel` the file just sent as `first`: a hard link.
@@ -1039,7 +1043,7 @@ impl<'a, D: Disk> Host<'a, D> {
             if stop() {
                 break;
             }
-            match client.stream(rel, &self.paths.in_upper(rel), &meta.stamp(), stop) {
+            match client.stream(rel, &self.paths.result(rel), &meta.stamp(), stop) {
                 Ok(true) => {
                     self.touch(rel);
                     self.bases.insert(rel.clone(), noted);
@@ -1066,6 +1070,13 @@ impl<'a, D: Disk> Host<'a, D> {
         let again = earlier.is_some_and(|b| b.streamed.is_some());
         if again {
             stream::answered(client, rel)?;
+        }
+        // A symlink may have taken a directory's place since: what is behind it is not `rel`.
+        for dir in prefixes(rel).filter(|&d| d != rel) {
+            let dir = self.disk.meta(&self.paths.in_upper(dir))?;
+            if dir.is_none_or(|m| m.kind != Kind::Dir) {
+                return Err(Offer::Left);
+            }
         }
         let meta = match self.disk.meta(&self.paths.in_upper(rel))? {
             Some(m) if m.kind == Kind::File && m.nlink == 1 => m,
@@ -1184,7 +1195,7 @@ impl<'a, D: Disk> Host<'a, D> {
                 // Its own file is there, or the one from before the build.
                 now if b.base.still(now, None) => continue,
                 now if b.still(now, None) => {
-                    client.put(rel, &self.paths.in_upper(rel), &Meta::WHITEOUT)
+                    client.put(rel, &self.paths.result(rel), &Meta::WHITEOUT)
                 }
                 Some(_) => {
                     r.conflicts.push(rel.clone());
@@ -1572,7 +1583,7 @@ impl<'a, D: Disk> Host<'a, D> {
                                 Some(f) => client.link(&p.rel, f),
                                 // Only the mode changed: no content goes back.
                                 None if j.same => client.chmod(&p.rel, p.meta.mode),
-                                None => client.put(&p.rel, &upper, &p.meta),
+                                None => client.put(&p.rel, &self.paths.result(&p.rel), &p.meta),
                             };
                             if put.is_ok() {
                                 r.sent += 1;
@@ -1623,7 +1634,7 @@ impl<'a, D: Disk> Host<'a, D> {
         };
         d.append(&self.paths.journal(), &base_record(&aside, bases))?;
         self.bases.insert(aside.clone(), bases);
-        client.put(&aside, &moved, &p.meta)?;
+        client.put(&aside, &self.paths.result(&aside), &p.meta)?;
         self.sent.insert(aside, p.meta.clone());
         Ok(())
     }
