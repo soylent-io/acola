@@ -1,0 +1,76 @@
+name: Windows client
+
+# Tests the client crates on Windows (change windows-client): on NTFS, and the platform layer also
+# on a ReFS Dev Drive and on FAT32. The agent, acola-remote, is Unix only.
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main, feature/windows-client]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CRATES: -p acola -p cargo-acola -p acola-local -p acola-link -p acola-tools -p acola-proto
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          rustc -Vv
+          cmd //c ver
+      - run: cargo clippy $CRATES --all-targets --locked -- -D warnings
+      - run: cargo build $CRATES --locked
+      - run: target/debug/acola.exe --version
+      - run: cargo test $CRATES --locked --no-fail-fast
+      - name: A Dev Drive and a FAT32 volume
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          function Add-Disk($letter, $mb) {
+            $file = "$env:RUNNER_TEMP\$letter.vhdx"
+            "create vdisk file=`"$file`" maximum=$mb type=expandable`nattach vdisk" |
+              Set-Content "$env:RUNNER_TEMP\$letter.txt"
+            diskpart /s "$env:RUNNER_TEMP\$letter.txt" | Out-Host
+            $disk = Get-Disk | Where-Object Location -eq $file
+            $disk | Initialize-Disk -PartitionStyle GPT
+            $disk | New-Partition -UseMaximumSize -DriveLetter $letter | Out-Null
+          }
+          Add-Disk R 51300
+          Format-Volume -DriveLetter R -DevDrive
+          Add-Disk F 1024
+          Format-Volume -DriveLetter F -FileSystem FAT32
+      - name: Platform layer on ReFS
+        if: ${{ !cancelled() }}
+        run: ACOLA_TEST_DIR='R:\' cargo test -p acola-local --locked --no-fail-fast windows_tests
+      - name: Platform layer on FAT32
+        if: ${{ !cancelled() }}
+        run: ACOLA_TEST_DIR='F:\' cargo test -p acola-local --locked --no-fail-fast windows_tests
+      - name: Windows' OpenSSH
+        if: ${{ !cancelled() }}
+        run: |
+          ssh=/c/Windows/System32/OpenSSH/ssh.exe
+          $ssh -V
+          $ssh -Q cipher
