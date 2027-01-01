@@ -926,7 +926,7 @@ impl Streaming<'_> {
     /// Until the build has ended. Failures only end the streaming: the copy-back and the pull
     /// send what is missing.
     fn run(&self, host: &mut Host<RealDisk>, pulls: &mut crate::pull::Streamed) {
-        // Linux only: elsewhere results come back at the end.
+        // Where there is none, results come back at the end.
         let Ok(watcher) = platform::Inotify::new(self.upper.clone()) else {
             return;
         };
@@ -940,6 +940,10 @@ impl Streaming<'_> {
                     None => {}
                 }
             },
+        };
+        let watcher = match overlay {
+            true => watcher,
+            false => watcher.through(self.upper.with_file_name(platform::SRC_DIR)),
         };
         let link_gone = || self.h.stopped();
         // A signal finds little to finish, as in the copy-back.

@@ -2535,6 +2535,88 @@ fn a_streamed_file_the_build_removed_goes() {
     }
 }
 
+/// unionfs leaves a whiteout for everything removed, also for what only the upper layer had,
+/// and the build never listed the client's directories streaming made.
+#[test]
+fn a_streamed_file_removed_through_unionfs_goes() {
+    for interrupted in [false, true] {
+        let d = FakeDisk::default();
+        let mut c = FakeClient::with(&d, &[("src/a.c", b"a")]);
+        let before = c.files.clone();
+        let listed = |_: &[u8]| false;
+        let host = || {
+            let mut h = Host::new(&d, paths(), keep());
+            h.guard_dirs(&listed);
+            h
+        };
+        let mut h = host();
+        h.start(&mut c, true, true).unwrap();
+        let files = ["src/tmp", "t/u/tmp", "t2/tmp", "t2/edited", "t3/x", "t4/x"];
+        for f in files {
+            d.build_write(&up(f), b"temporary");
+        }
+        assert_eq!(stream(&mut h, &mut c, &before, &files), [Offer::Sent; 6]);
+        for f in ["src/tmp", "t", "t2", "t3", "t4"] {
+            d.build_remove(&up(f));
+            d.build_entry(&up(f), Kind::Whiteout, false);
+        }
+        // Made again: a file, and a directory.
+        d.build_write(&up("t3"), b"file");
+        d.build_entry(&up("t4"), Kind::Dir, true);
+        d.build_write(&up("t4/y"), b"y");
+        c.edit("t2/edited", b"mine");
+        c.edit("t4/notes", b"mine");
+        let r = if interrupted {
+            drop(h);
+            h = host();
+            h.start(&mut c, true, true).unwrap().reconciled
+        } else {
+            end_build(&mut h, &mut c, &before)
+        };
+        assert_eq!(r.conflicts, [b"t2/edited".to_vec()], "{r:?}");
+        assert!(r.dirs_kept.is_empty() && r.failed.is_empty(), "{r:?}");
+        let left: Vec<_> = c.files.keys().map(|k| String::from_utf8_lossy(k)).collect();
+        assert_eq!(left, ["src/a.c", "t2/edited", "t3", "t4/notes", "t4/y"]);
+        assert!(!c.dirs.contains(&b"t"[..]) && !c.dirs.contains(&b"t/u"[..]));
+        c.bye();
+        h.confirm().unwrap();
+        for f in ["src/tmp", "t", "t2", "t3", "t4"] {
+            assert!(!d.exists(&up(f)), "{f}");
+        }
+    }
+}
+
+/// Where unionfs renamed the client's directory and the build made it again, streaming leaves
+/// what the client has there, and adds only new files.
+#[test]
+fn streaming_replaces_nothing_in_a_renamed_directory() {
+    for listed_it in [false, true] {
+        let d = FakeDisk::default();
+        let mut c = FakeClient::with(&d, &[("ld/f", b"f"), ("ok/f", b"f")]);
+        let before = c.files.clone();
+        let listed = |_: &[u8]| listed_it;
+        let mut h = Host::new(&d, paths(), keep());
+        h.guard_dirs(&listed);
+        h.start(&mut c, true, true).unwrap();
+        // mv ld x; mkdir ld
+        d.build_entry(&up("ld"), Kind::Dir, true);
+        for f in ["ld/f", "ld/new", "ok/f"] {
+            d.build_write(&up(f), b"built");
+        }
+        let o = stream(&mut h, &mut c, &before, &["ld/f", "ld/new", "ok/f"]);
+        let f = if listed_it { Offer::Sent } else { Offer::Left };
+        assert_eq!(o, [f, Offer::Sent, Offer::Sent]);
+        d.build_write(&up("ld/new"), b"built again");
+        let r = end_build(&mut h, &mut c, &before);
+        let stays: &[Vec<u8>] = if listed_it { &[] } else { &[b"ld/f".to_vec()] };
+        assert_eq!(r.stayed, stays, "{r:?}");
+        let want: &[u8] = if listed_it { b"built" } else { b"f" };
+        assert_eq!(c.get("ld/f"), Some(want));
+        assert_eq!(c.get("ld/new"), Some(&b"built again"[..]));
+        assert_eq!(c.get("ok/f"), Some(&b"built"[..]));
+    }
+}
+
 /// A build that sets every mtime to one value: only the ctime tells the second version.
 #[test]
 fn a_rewrite_at_the_same_size_and_mtime_goes_again() {

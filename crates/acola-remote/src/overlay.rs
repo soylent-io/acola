@@ -296,6 +296,16 @@ impl Bases {
         f(self.base) || self.sent.is_some_and(&f) || self.prev.is_some_and(f)
     }
 
+    /// Whether it is of something streaming made where the client had nothing.
+    fn made(self) -> bool {
+        self.streamed.is_some() && self.base == Base::Absent
+    }
+
+    /// Whether it is of a directory streaming made.
+    fn made_dir(self) -> bool {
+        self.streamed == MADE_DIR.streamed
+    }
+
     /// Whether the client may have a directory there.
     fn has_dir(self) -> bool {
         self.any(|b| matches!(b, Base::Present(s) if s.is_dir()))
@@ -794,7 +804,44 @@ impl<'a, D: Disk> Host<'a, D> {
     /// Whether what the build left at `rel` must leave the client's directory there as it is:
     /// unionfs renamed it, unlisted, without its entries (G5).
     fn keeps_dir(&self, rel: &[u8], now: Option<&Seen>) -> bool {
-        now.is_some_and(Seen::is_dir) && self.listed.is_some_and(|listed| !listed(rel))
+        now.is_some_and(Seen::is_dir)
+            && self.listed.is_some_and(|listed| !listed(rel))
+            && !self.bases.get(rel).is_some_and(|b| b.made_dir())
+    }
+
+    /// Whether a directory above `rel` keeps what the client has in it, as [`Self::settle`] will
+    /// decide it: the build made it again where it renamed the client's (G5).
+    fn in_renamed_dir(&self, client: &mut dyn Client, rel: &[u8]) -> io::Result<bool> {
+        let above = crate::fs::split_path(rel).0;
+        if self.listed.is_none() || above.is_empty() {
+            return Ok(false);
+        }
+        for dir in prefixes(above) {
+            let now = client.stat(dir)?;
+            if self.keeps_dir(dir, now.as_ref())
+                && (self.disk.meta(&self.paths.in_upper(dir))?).is_some_and(|m| m.opaque)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Takes unionfs's whiteouts over what streaming made where the client had nothing out of
+    /// the upper layer and of `pending`: overlayfs leaves none, and [`Self::strays`] finds what
+    /// has to go.
+    fn drop_made_whiteouts(
+        &self,
+        pending: &mut Vec<Pending>,
+        bases: &dyn Fn(&[u8]) -> Option<Bases>,
+    ) -> io::Result<()> {
+        let made = |p: &mut Pending| {
+            p.meta.kind == Kind::Whiteout && bases(&p.rel).is_some_and(Bases::made)
+        };
+        for p in pending.extract_if(.., made) {
+            self.disk.remove(&self.paths.in_upper(&p.rel))?;
+        }
+        Ok(())
     }
 
     /// G3: whiteouts in directory host outputs hide nothing.
@@ -830,7 +877,7 @@ impl<'a, D: Disk> Host<'a, D> {
         if !stale.is_empty() {
             self.clear_kept_whiteouts()?;
             let journal = Journal::parse(&d.read(&self.paths.journal())?.unwrap_or_default());
-            let pending = self.scan()?;
+            let mut pending = self.scan()?;
             if stale.iter().any(|(_, same_boot)| !same_boot) {
                 // Files the lost session wrote may be empty or torn (V7). One the client has
                 // with the same size and mtime came back before the loss: not listed.
@@ -860,9 +907,10 @@ impl<'a, D: Disk> Host<'a, D> {
                 d.sync(&self.paths.upper())?;
                 d.remove(&self.paths.journal())?;
             } else {
+                let bases = |rel: &[u8]| journal.bases.get(rel).copied();
+                self.drop_made_whiteouts(&mut pending, &bases)?;
                 let strays = self.strays(&journal.bases, &pending);
                 let r = self.remove_strays(client, &strays, &|| false)?;
-                let bases = |rel: &[u8]| journal.bases.get(rel).copied();
                 let (pending, aside) = self.set_dirs_aside(client, pending, r, false, &bases)?;
                 self.note_reconcile(client, &pending, &journal, &strays)?;
                 out.reconciled = self.settle(client, &pending, aside, false, &|| false)?;
@@ -1050,6 +1098,9 @@ impl<'a, D: Disk> Host<'a, D> {
         if other || same || !known.still(now, None) || client.held(rel)? {
             return Err(Offer::Left);
         }
+        if now.is_some() && !again && self.in_renamed_dir(client, rel)? {
+            return Err(Offer::Left);
+        }
         dirs.extend(above);
         Ok((meta, known))
     }
@@ -1071,8 +1122,7 @@ impl<'a, D: Disk> Host<'a, D> {
     /// [`Host::unsent`] for everything streamed: the watcher lost events.
     pub fn unsent_all(&mut self) {
         for (rel, b) in &mut self.bases {
-            // Not the directories made.
-            if b.streamed.is_some_and(|c| c != 0) {
+            if b.streamed.is_some() && !b.made_dir() {
                 b.streamed = Some(CHANGED);
                 self.sent.remove(rel);
             }
@@ -1098,9 +1148,14 @@ impl<'a, D: Disk> Host<'a, D> {
         if streamed.peek().is_none() {
             return Vec::new();
         }
-        let here: HashSet<&[u8]> = pending.iter().map(|p| &p.rel[..]).collect();
+        let here: HashMap<&[u8], Kind> =
+            (pending.iter().map(|p| (&p.rel[..], p.meta.kind))).collect();
+        // A directory made also goes where something else is in its place.
+        let gone = |rel: &[u8], b: &Bases| {
+            (here.get(rel)).is_none_or(|&kind| b.made_dir() && kind != Kind::Dir)
+        };
         let mut out: Vec<(Vec<u8>, Bases)> = streamed
-            .filter(|(rel, _)| !here.contains(&rel[..]) && !self.keep.kept(rel))
+            .filter(|(rel, b)| gone(rel, b) && !self.keep.kept(rel))
             .map(|(rel, b)| (rel.clone(), *b))
             .collect();
         out.sort_by(|a, b| b.0.cmp(&a.0));
@@ -1172,7 +1227,8 @@ impl<'a, D: Disk> Host<'a, D> {
 
     fn note_pending(&mut self, bases: &dyn Fn(&[u8]) -> Base) -> io::Result<Vec<Pending>> {
         self.clear_kept_whiteouts()?;
-        let pending = self.scan()?;
+        let mut pending = self.scan()?;
+        self.drop_made_whiteouts(&mut pending, &|rel| self.bases.get(rel).copied())?;
         let mut records = Vec::new();
         for p in &pending {
             if self.was_sent(p) {
@@ -1451,7 +1507,9 @@ impl<'a, D: Disk> Host<'a, D> {
                     if live && p.meta.opaque && here && !below_kept {
                         if self.keeps_dir(&p.rel, now.as_ref()) {
                             r.dirs_kept.push(p.rel.clone());
-                        } else {
+                        } else if !self.bases.get(&p.rel).is_some_and(|b| b.made_dir()) {
+                            // In one streaming made, what it sent is gone with the strays: the
+                            // rest is the user's.
                             only = Some(d.names(&upper)?);
                         }
                     }
@@ -1490,8 +1548,10 @@ impl<'a, D: Disk> Host<'a, D> {
                     let bases = self.bases.get(&p.rel).copied();
                     let j = self.judge(client, p, bases.unwrap_or(Base::Unknown.into()))?;
                     let now = j.now.as_ref();
-                    let stays =
-                        !j.same && (self.keeps_dir(&p.rel, now) || (below_kept && now.is_some()));
+                    // Streaming put it there, where the client had nothing.
+                    let ours = bases.is_some_and(|b| b.made() && b.still(j.now, None));
+                    let stays = !j.same
+                        && (self.keeps_dir(&p.rel, now) || (below_kept && now.is_some() && !ours));
                     let verdict = match stays || refused {
                         true => Verdict::Conflict,
                         false => j.verdict,

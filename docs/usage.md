@@ -112,7 +112,7 @@ A FreeBSD build host (amd64, FreeBSD 15 or later) needs instead, set once by its
   `/boot/loader.conf`), and `vfs.usermount=1` (`/etc/sysctl.conf`), so your user mounts the tree
   and the output directories without privileges. `/dev/fuse` is usable by every user by default.
 - For the overlay mode: `unionfs` loaded (`unionfs_load="YES"`), the home directory on UFS, and
-  a `unionfs` with the fix for a panic on `rmdir` (no FreeBSD release has it yet): on a stock
+  a `unionfs` with the [fix for a panic on `rmdir`](https://github.com/freebsd/freebsd-src/pull/2697) (no FreeBSD release has it yet): on a stock
   kernel a build that removes an empty directory can crash the host. `overlay = true` in the
   host's entry of `~/.config/acola/config.toml` says the host has it, and `overlay = true` in
   `.acola` asks for the mode (it is not the default on FreeBSD). Unless both are set the mode
@@ -278,8 +278,9 @@ What comes back from the host is applied at its own path, as if the build had ru
   or a directory above it, decides. In `push_files` a `!` entry excludes from what is pushed.
 - An entry without `!` that names nothing kept on the host is warned of. Symlinks come back as
   symlinks.
-- On a Linux build host a file comes back about 100 ms after the build closed it or moved it into
-  place, and again when the build writes it again; elsewhere once the build has exited. What is
+- On a Linux or FreeBSD build host a file comes back about 100 ms after the build closed it or
+  moved it into place, and again when the build writes it again (in the overlay mode on FreeBSD
+  only some files do, see Overlay mode); on macOS once the build has exited. What is
   missing then, and every removal, follows the build's exit (a signal stops this between files;
   the next build pulls the rest and does the removals). Files are applied as any other result: a local file changed during the build is kept and the build's goes beside it (exit 70). A file
   the client already has with the same size, mtime and permissions is not sent again.
@@ -296,10 +297,11 @@ What comes back from the host is applied at its own path, as if the build had ru
 
 On a Linux build host the build runs on an overlay over the tree by default; on a FreeBSD or
 macOS build host, `overlay = true` in `.acola` asks for it. `overlay = false` in `.acola` turns
-it off. The build's writes go to the host's disk. On a Linux host a file comes back about 100 ms
+it off. The build's writes go to the host's disk. On a Linux or FreeBSD host a file comes back about 100 ms
 after the build closed it or moved it into place, while the build runs; the rest comes back when
 the build ends: deletions, symlinks, hard links, changes of mode only, and files of the tree that
-the build also read. What stays on the host can be file globs as well as directories:
+the build also read. On FreeBSD a new file the build writes in place within a moment, without
+moving it, also waits for the end: `unionfs` does not report its close. What stays on the host can be file globs as well as directories:
 
 ```toml
 pull_files = ["!target/", "!**/*.o"]
@@ -311,8 +313,9 @@ off unless the entry has `overlay = true` (above). Where the host refuses the ov
 runs without it, and says why when `.acola` asked for it. A Linux host whose kernel refused the
 mode is not asked again by default for a day, or until its kernel changes; one build with
 `overlay = true` asks at once. On Linux and macOS a directory of the tree that the build renames
-fails with `EXDEV`, and `mv` copies it instead; so it does on FreeBSD with the `unionfs` rename
-fix. (On macOS the agent's file system is the overlay, and its results come back only at the
+fails with `EXDEV`, and `mv` copies it instead; so it does on FreeBSD with the
+[`unionfs` rename fix](https://github.com/freebsd/freebsd-src/pull/2696) ([bug 126552](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=126552); no release has it
+yet). (On macOS the agent's file system is the overlay, and its results come back only at the
 build's end.) Without that
 fix the rename succeeds, but the build sees the directory empty under its new name; the local
 directory stays, with a line on stderr, unless the build listed it first: then it is removed

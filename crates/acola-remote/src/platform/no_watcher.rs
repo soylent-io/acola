@@ -11,6 +11,10 @@ impl Inotify {
     pub fn new(_: PathBuf) -> io::Result<Inotify> {
         Err(io::ErrorKind::Unsupported.into())
     }
+
+    pub fn through(self, _: PathBuf) -> Inotify {
+        match self {}
+    }
 }
 
 impl Watcher for Inotify {

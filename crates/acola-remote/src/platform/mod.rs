@@ -14,7 +14,10 @@ pub use linux::*;
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
-#[cfg_attr(not(target_os = "linux"), path = "no_watcher.rs")]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd")),
+    path = "no_watcher.rs"
+)]
 mod inotify;
 pub use inotify::Inotify;
 

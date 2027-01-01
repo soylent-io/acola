@@ -1,4 +1,4 @@
-//! Linux's watcher of the build's results (overlay-mode V3, pull-files P4).
+//! The watcher of the build's results on Linux and FreeBSD (overlay-mode V3, pull-files P4).
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -8,19 +8,26 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
+#[cfg(target_os = "freebsd")]
+mod freebsd;
+#[cfg(target_os = "freebsd")]
+use freebsd as sys;
+#[cfg(target_os = "linux")]
+use libc as sys;
+
 use super::{c, cvt};
 use crate::overlay::join;
 use crate::pull::path_of;
 use crate::stream::{Event, Stamp, Watcher};
 
-const MASK: u32 = libc::IN_CLOSE_WRITE
-    | libc::IN_MOVED_TO
-    | libc::IN_CREATE
-    | libc::IN_ONLYDIR
-    | libc::IN_DONT_FOLLOW
-    | libc::IN_EXCL_UNLINK;
+const MASK: u32 = sys::IN_CLOSE_WRITE
+    | sys::IN_MOVED_TO
+    | sys::IN_CREATE
+    | sys::IN_ONLYDIR
+    | sys::IN_DONT_FOLLOW
+    | sys::IN_EXCL_UNLINK;
 /// An event without its name.
-const HEAD: usize = size_of::<libc::inotify_event>();
+const HEAD: usize = size_of::<sys::inotify_event>();
 
 /// inotify on the directories below `root`.
 pub struct Inotify {
@@ -29,17 +36,50 @@ pub struct Inotify {
     /// The path of each watched directory; a moved one is watched again, which keeps its
     /// number.
     dirs: HashMap<i32, Vec<u8>>,
+    /// Where nullfs shows the directories below `root` to the build.
+    #[cfg(target_os = "freebsd")]
+    mount: Option<(PathBuf, sys::Looker)>,
 }
 
 impl Inotify {
     pub fn new(root: PathBuf) -> io::Result<Inotify> {
         // SAFETY: no memory is passed; the descriptor is ours.
         let file = unsafe {
-            let fd = cvt(libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC))?;
+            let fd = cvt(sys::inotify_init1(sys::IN_NONBLOCK | sys::IN_CLOEXEC))?;
             File::from_raw_fd(fd)
         };
-        let dirs = HashMap::new();
-        Ok(Inotify { root, file, dirs })
+        Ok(Inotify {
+            root,
+            file,
+            dirs: HashMap::new(),
+            #[cfg(target_os = "freebsd")]
+            mount: None,
+        })
+    }
+
+    /// The build writes to the directories below the root through bind mounts, or nullfs, on the
+    /// same paths below `mount`. nullfs learns of a watch below it only with the next operation
+    /// on the directory, and the kernel reports no close of a file made before that.
+    #[cfg_attr(
+        target_os = "linux",
+        allow(
+            unused_mut,
+            unused_variables,
+            reason = "a bind mount shows the same directory"
+        )
+    )]
+    pub fn through(mut self, mount: PathBuf) -> Inotify {
+        #[cfg(target_os = "freebsd")]
+        {
+            self.mount = sys::Looker::new().ok().map(|l| (mount, l));
+        }
+        self
+    }
+
+    /// The file's metadata. FreeBSD reports a file's close to the directories its name cache has
+    /// it in, and unionfs leaves a new file out: this lookup puts it there.
+    fn look_up(&self, rel: &[u8]) -> io::Result<fs::Metadata> {
+        fs::symlink_metadata(self.path(rel))
     }
 
     fn path(&self, rel: &[u8]) -> PathBuf {
@@ -47,20 +87,19 @@ impl Inotify {
     }
 
     fn event(&mut self, wd: i32, mask: u32, name: &[u8]) -> Option<Event> {
-        if mask & libc::IN_Q_OVERFLOW != 0 {
+        if mask & sys::IN_Q_OVERFLOW != 0 {
             return Some(Event::Lost);
         }
-        if mask & libc::IN_IGNORED != 0 {
+        if mask & sys::IN_IGNORED != 0 {
             self.dirs.remove(&wd);
             return None;
         }
         let rel = join(self.dirs.get(&wd)?, name);
-        if mask & libc::IN_ISDIR != 0 {
+        if mask & sys::IN_ISDIR != 0 {
             return Some(Event::Dir(rel));
         }
         // A new file is whole only once closed; a link to another raises no more than this.
-        let whole = mask & libc::IN_CREATE == 0
-            || fs::symlink_metadata(self.path(&rel)).is_ok_and(|m| m.nlink() > 1);
+        let whole = mask & sys::IN_CREATE == 0 || self.look_up(&rel).is_ok_and(|m| m.nlink() > 1);
         whole.then_some(Event::File(rel))
     }
 }
@@ -69,8 +108,12 @@ impl Watcher for Inotify {
     fn watch(&mut self, dir: &[u8]) -> io::Result<()> {
         let p = c(&self.path(dir))?;
         // SAFETY: a valid descriptor and C string.
-        let wd = cvt(unsafe { libc::inotify_add_watch(self.file.as_raw_fd(), p.as_ptr(), MASK) })?;
+        let wd = cvt(unsafe { sys::inotify_add_watch(self.file.as_raw_fd(), p.as_ptr(), MASK) })?;
         self.dirs.insert(wd, dir.to_vec());
+        #[cfg(target_os = "freebsd")]
+        if let Some((mount, looker)) = &mut self.mount {
+            looker.look(mount.join(path_of(dir)));
+        }
         Ok(())
     }
 
@@ -78,13 +121,17 @@ impl Watcher for Inotify {
         (fs::read_dir(self.path(dir))?)
             .map(|e| {
                 let e = e?;
-                Ok((e.file_name().into_vec(), e.file_type()?.is_dir()))
+                let (name, is_dir) = (e.file_name().into_vec(), e.file_type()?.is_dir());
+                if cfg!(target_os = "freebsd") && !is_dir {
+                    let _ = self.look_up(&join(dir, &name));
+                }
+                Ok((name, is_dir))
             })
             .collect()
     }
 
     fn changed(&mut self, rel: &[u8]) -> io::Result<i64> {
-        Ok(Stamp::of(&fs::symlink_metadata(self.path(rel))?).ctime)
+        Ok(Stamp::of(&self.look_up(rel)?).ctime)
     }
 
     fn events(&mut self) -> Vec<Event> {
@@ -104,7 +151,7 @@ impl Watcher for Inotify {
             let mut b = &buf[..n];
             while b.len() >= HEAD {
                 // SAFETY: HEAD bytes of plain data, at any alignment.
-                let e: libc::inotify_event = unsafe { std::ptr::read_unaligned(b.as_ptr().cast()) };
+                let e: sys::inotify_event = unsafe { std::ptr::read_unaligned(b.as_ptr().cast()) };
                 let end = HEAD + e.len as usize;
                 let name = b.get(HEAD..end).unwrap_or_default();
                 let name = name.split(|&b| b == 0).next().unwrap_or_default();
@@ -118,6 +165,13 @@ impl Watcher for Inotify {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `cmd` prints; none when it fails.
+    pub(super) fn run(cmd: &str, args: &[&str]) -> Option<String> {
+        let _g = crate::platform::spawn_guard();
+        let out = std::process::Command::new(cmd).args(args).output().unwrap();
+        (out.status.success()).then(|| String::from_utf8(out.stdout).unwrap())
+    }
 
     /// The kernel's own events, for what builds do.
     #[test]
@@ -144,12 +198,37 @@ mod tests {
         assert_eq!(w.events(), [Event::Dir(b"e".to_vec())]);
         w.watch(b"e").unwrap();
         fs::write(root.join("e/h"), "y").unwrap();
-        assert_eq!(w.events(), [file("e/h")]);
+        // FreeBSD reports its other name too.
+        assert!(w.events().contains(&file("e/h")));
         assert_eq!(w.list(b"e").unwrap(), [(b"h".to_vec(), false)]);
         assert!(w.changed(b"e/h").unwrap() > 0);
 
         fs::remove_dir_all(root.join("e")).unwrap();
         assert!(w.events().is_empty());
         assert!(w.watch(b"e").is_err());
+    }
+
+    /// More events than the kernel's queue holds: some are lost, and it says so.
+    #[test]
+    fn a_full_queue_is_lost_events() {
+        let max = match cfg!(target_os = "linux") {
+            true => fs::read_to_string("/proc/sys/fs/inotify/max_queued_events").ok(),
+            false => run("sysctl", &["-n", "vfs.inotify.max_queued_events"]),
+        };
+        let max = max.unwrap();
+        let max: usize = max.trim().parse().unwrap();
+        if max > 1 << 17 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Inotify::new(dir.path().into()).unwrap();
+        w.watch(b"").unwrap();
+        // Two names, or equal events in a row count once.
+        let names = [dir.path().join("a"), dir.path().join("b")];
+        fs::write(&names[0], "").unwrap();
+        for i in 0..=max {
+            fs::rename(&names[i % 2], &names[(i + 1) % 2]).unwrap();
+        }
+        assert!(w.events().contains(&Event::Lost));
     }
 }

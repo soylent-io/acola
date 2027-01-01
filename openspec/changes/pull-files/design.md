@@ -153,7 +153,7 @@ pull_files = ["**/target/*.jar"]
   in-tree output directory, skipping subdirectories no pattern can reach (a pattern's leading components
   matched name by name; `**` reaches everything below), and pulls each matching file that
   differs from the manifest (P5). This scan is the truth: everything else is an early start.
-- Streaming, on Linux build hosts: the agent watches output directories with inotify
+- Streaming, on Linux and FreeBSD build hosts: the agent watches output directories with inotify
   (`IN_CLOSE_WRITE`, `IN_MOVED_TO`, `IN_CREATE` for new directories, added before the directory
   is listed), only directories a pattern can reach, and pulls a matching file 100 ms after its
   last close or move, as D13 uploads; a later close pulls it again. This is the upper-layer
@@ -285,6 +285,23 @@ pull_files = ["**/target/*.jar"]
   and written before a file goes, until the end scan has written the manifest: an interrupted
   build's pulls are removed like any others. A file whose ctime moved since is pulled again. A
   file the client already has, a symlink and every removal are the end scan's.
+- P4 on FreeBSD (2027-01-01): `inotify(2)` with Linux's interface, in 15.0 and later (looked up at
+  run time; without it, the end scan only). The output directories are `nullfs` mounts of the
+  watched ones. [v] 2027-01-01, the FreeBSD build host (15.2), a watcher on the lower directory
+  and a build's operations through the mount:
+  - Close after write, rename into place, a hard link and a new directory are all reported, but
+    the close of the first file made in a directory is not where `nullfs` had shown the directory
+    before the watch. Cause, from the 15.2 source: a close is reported to the directories whose
+    name cache holds the file; `vn_open` has a new file cached only where the directory's vnode
+    has the watched flag, and `nullfs` copies that flag up with its next operation on the
+    directory. So the agent looks at each directory through the mount after it watches it and
+    before it lists it: then every close is reported. It does so on a thread of its own, for at
+    most 1 s: the agent itself serves the path to the mount.
+  - A rename raises its events twice, and a write to a file with other names an event for each
+    name; both are harmless.
+  - A full queue (`vfs.inotify.max_queued_events`, 16384) gives `IN_Q_OVERFLOW`; no instance left
+    (256 a user) is EMFILE, no watch left (a third of `kern.maxvnodes` a user) ENOSPC, by the
+    source: as on Linux, everything goes at the end.
 - P5: a file is skipped when the client's file, looked up through the agent's file system, has
   the host file's size, mtime and permission bits; the pull sets the mtime, and the client
   applies it. No host key or content id: nothing is hashed. The manifest (size, mode, mtime and

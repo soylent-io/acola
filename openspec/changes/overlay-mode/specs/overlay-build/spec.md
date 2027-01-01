@@ -66,12 +66,18 @@ local tree is what the next build sees.
 ### Requirement: Files come back while the build runs
 On a Linux build host a new or rewritten file SHALL come back 100 ms after its last close or move,
 before the build ends, unless the kernel has read the client's version of it, it has other names,
-or the client changed it. What did not come back during the build, and what changed since, SHALL
+or the client changed it. On a FreeBSD build host the same SHALL hold for a file moved into place;
+a new file written in place MAY come back at the build's end. What did not come back during the build, and what changed since, SHALL
 come back at its end.
 
 #### Scenario: Before the build exits
 - **WHEN** a build on a Linux build host writes a file and then sleeps 5 s before it exits
 - **THEN** the file is in the local tree before the build exits
+
+#### Scenario: Moved into place on FreeBSD
+- **WHEN** a build in the mode on a FreeBSD build host writes a file, renames it and then sleeps
+  5 s before it exits
+- **THEN** the file is in the local tree under its new name before the build exits
 
 #### Scenario: Written again
 - **WHEN** the build writes a file again after it came back, with the same size and mtime
@@ -80,7 +86,8 @@ come back at its end.
 #### Scenario: A temporary file came back
 - **WHEN** a new file came back during the build and the build then removed it
 - **THEN** it is gone from the local tree when acola exits, or once the next build has started if
-  this one was interrupted, unless it was changed locally
+  this one was interrupted, unless it was changed locally; so are the directories made for it,
+  also where the overlay keeps a whiteout for them (`unionfs`)
 
 #### Scenario: Watcher overflow
 - **WHEN** the watcher overflows during a build

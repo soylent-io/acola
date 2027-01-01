@@ -43,7 +43,7 @@ A signal, during the build, the overlay mode's copy-back or the pull, SHALL stop
 files: the files not yet sent and the removals not yet made SHALL wait for the next build.
 
 #### Scenario: Before the build exits
-- **WHEN** a build on a Linux build host writes a pulled file and then sleeps 5 s before it exits
+- **WHEN** a build on a Linux or FreeBSD build host writes a pulled file and then sleeps 5 s before it exits
 - **THEN** the file is in the local tree before the build exits
 
 #### Scenario: Ctrl-C

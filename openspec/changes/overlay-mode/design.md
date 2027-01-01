@@ -352,7 +352,7 @@ Where the first implementation differs from V1–V12; the decisions above stand 
   each result is `fdatasync`ed (`F_BARRIERFSYNC` on macOS) before its rename and the volume
   synced once (`syncfs`, `F_FULLFSYNC`). The temp-file list is `<data dir>/pending-<tree id>`,
   one directory per line.
-- Streaming (V3, task 3.3; 2027-01-01), on Linux build hosts (`stream.rs`, shared with pull-files
+- Streaming (V3, task 3.3; 2027-01-01), on Linux build hosts, and on FreeBSD ones as below (`stream.rs`, shared with pull-files
   P4):
   - Only whole files with one name are streamed. Left to the end: deletions, symlinks, hard links,
     a file whose client version the kernel has read (overlayfs holds it below the upper file: new
@@ -375,6 +375,37 @@ Where the first implementation differs from V1–V12; the decisions above stand 
     everything that changed, and sends again what was streamed.
   - A client that loses power after three versions of a file within a few seconds may have one the
     journal no longer names: the file is then reported as changed, and both are kept.
+- Streaming on FreeBSD build hosts (2027-01-01): the same watcher on `unionfs`'s upper directory
+  (pull-files P4 for the kernel's interface).
+  - [v] 2027-01-01, the FreeBSD build host (15.2, `unionfs` with the
+    [`rmdir`](https://github.com/freebsd/freebsd-src/pull/2697) and
+    [rename](https://github.com/freebsd/freebsd-src/pull/2696) fixes, which no release has yet),
+    writes through the union, watches on the upper directory: a rename into place, a hard link, a
+    new directory and the `CREATE` of a new file or a copy-up are reported. The close of a new
+    file is not, nor are later writes to it, until something looks the file up in the upper
+    directory itself; from then on every close is. Cause, from the 15.2 source: as with `nullfs`
+    a close reaches the directories whose name cache holds the file, and `unionfs_create` passes
+    `VOP_CREATE` on without the flag that puts the new file there.
+  - So files moved into place are streamed, and files written again or held open past the
+    watcher's next look (50 ms), as the look at a `CREATE` is such a lookup. A new file closed
+    before it goes at the end. A missed close is never a wrong result: the end compares ctimes.
+  - Not done: sending a file some time after its `CREATE` without a close (it can go half
+    written). Alternatives with a cost: one line in `unionfs_create` (and its module on each
+    host) that sets `MAKEENTRY` where the upper directory is watched, after which this code
+    streams every close; or a watch on the union's directories too, which sets the flag from
+    above but holds `unionfs` vnodes in a way nobody has tested.
+  - What the union holds below an upper file: `unionfs` looks a name up in both layers and keeps
+    the lower vnode, as overlayfs does, so files the kernel has read stay left to the end, and
+    what streaming adds stays hidden from the kernel. A rename of a file only the upper layer has
+    leaves no whiteout, so a file that showed through would come back in the build under its old
+    name.
+  - `unionfs` leaves a whiteout for every removal, also of what only the upper layer had. Before
+    the copy-back or a reconcile, those over what streaming made where the client had nothing are
+    taken out (`Host::drop_made_whiteouts`): what was streamed then goes as on Linux, and
+    freebsd-overlay G5's guard, which would keep a directory for want of a listing, does not
+    apply to one streaming made.
+  - Below a directory G5 keeps (renamed by `unionfs` without its entries, then made again),
+    streaming adds new files but replaces none of the client's.
 - The copy-back and pulls (change pull-files) share one client over the file system
   (`replay.rs`): a copied-back entry replaces whatever the client has at its path, a pulled file
   does not replace a local directory.
@@ -496,7 +527,9 @@ Performance options beyond this change, each a new change if a measurement asks 
   it unprivileged [?].
 - `redirect_dir`: a renamed lower directory recorded as a redirect instead of `EXDEV`, so `mv`
   no longer copies the directory. The same split: acola's union can do it on macOS; Linux turns
-  it to `nofollow` under `userxattr`; FreeBSD's `unionfs` with the rename fix returns `EXDEV`.
+  it to `nofollow` under `userxattr`; FreeBSD's `unionfs` with the rename fix
+  ([PR 2696](https://github.com/freebsd/freebsd-src/pull/2696),
+  [bug 126552](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=126552); no release has it yet) returns `EXDEV`.
 
 ## Verification
 
