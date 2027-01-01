@@ -1,5 +1,5 @@
 //! How to reach a host (D26): the ssh command or a connect command, from `--ssh` / `--connect`,
-//! else the host's entry in `~/.config/acola/config.toml`.
+//! else the host's entry in `config.toml` ([`config_dir`]).
 //!
 //! ```toml
 //! [hosts.vm1]
@@ -232,9 +232,41 @@ impl Config {
     }
 }
 
-/// acola's configuration and state directory: `~/.config/acola`.
+/// acola's configuration and state directory: `~/.config/acola`, `%APPDATA%\acola` on Windows.
 pub fn config_dir(home: &Path) -> PathBuf {
+    #[cfg(windows)]
+    return windows_dir(home, std::env::var_os("APPDATA"));
+    #[cfg(not(windows))]
     home.join(".config/acola")
+}
+
+/// `acola` in the user's roaming data.
+#[cfg(any(windows, test))]
+fn windows_dir(home: &Path, appdata: Option<std::ffi::OsString>) -> PathBuf {
+    appdata
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute())
+        .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+        .join("acola")
+}
+
+/// The ssh used when none is configured: Windows' own, as another one on PATH (Git's) reads
+/// other files and another agent.
+fn default_ssh() -> String {
+    #[cfg(windows)]
+    if let Some(ssh) = system_program(r"OpenSSH\ssh.exe").and_then(|p| p.to_str().map(String::from))
+    {
+        return ssh;
+    }
+    "ssh".into()
+}
+
+/// The program at `path` in Windows' system directory, if it is there.
+#[cfg(windows)]
+pub fn system_program(path: &str) -> Option<PathBuf> {
+    let root = std::env::var_os("SystemRoot")?;
+    let program = Path::new(&root).join("System32").join(path);
+    program.is_file().then_some(program)
 }
 
 /// The configuration file.
@@ -283,7 +315,7 @@ pub fn via(
             (None, None) => {}
         }
     }
-    Ok(Via::Ssh(vec!["ssh".into()]))
+    Ok(Via::Ssh(vec![default_ssh()]))
 }
 
 #[cfg(test)]
@@ -292,6 +324,17 @@ mod tests {
 
     fn host(toml: &str) -> HostSettings {
         Config::parse(toml).unwrap().host("h")
+    }
+
+    #[test]
+    fn windows_keeps_its_configuration_in_appdata() {
+        let home = std::env::temp_dir();
+        let roaming = home.join("r");
+        let dir = windows_dir(&home, Some(roaming.clone().into()));
+        assert_eq!(dir, roaming.join("acola"));
+        for no in [None, Some("".into()), Some("relative".into())] {
+            assert_eq!(windows_dir(&home, no), home.join("AppData/Roaming/acola"));
+        }
     }
 
     #[test]

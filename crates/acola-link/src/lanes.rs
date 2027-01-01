@@ -2,6 +2,7 @@
 //! that opens each, and the client's choice between streamlocal forwarding and the stub.
 
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -225,8 +226,10 @@ pub fn first_frame(h: &Handle, timeout: Duration, give_up: &dyn Fn() -> bool) ->
 
 /// A lane's writing half on a Unix socket: dropping it shuts the socket's write side, which a
 /// close would not while the reading half holds the same socket.
+#[cfg(unix)]
 pub struct SocketWriter(pub UnixStream);
 
+#[cfg(unix)]
 impl Write for SocketWriter {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         self.0.write(b)
@@ -236,6 +239,7 @@ impl Write for SocketWriter {
     }
 }
 
+#[cfg(unix)]
 impl Drop for SocketWriter {
     fn drop(&mut self) {
         let _ = self.0.shutdown(std::net::Shutdown::Write);
@@ -250,6 +254,7 @@ pub struct Stream {
     pub child: Option<std::process::Child>,
 }
 
+#[cfg(unix)]
 impl Stream {
     /// Both halves of a connected Unix socket.
     pub fn socket(s: UnixStream) -> std::io::Result<Stream> {

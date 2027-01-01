@@ -14,13 +14,15 @@ workspace = true
 
 [dependencies]
 acola-proto.workspace = true
-libc.workspace = true
 # Encoding is our own data, so its unsafe fast path is fine; decoding reads the peer's frames and
 # stays safe.
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 zstd = { version = "0.14", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

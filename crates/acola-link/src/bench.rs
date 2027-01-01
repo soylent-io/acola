@@ -515,7 +515,7 @@ fn agent_phase(
 /// CPU time of the sshd process serving this session, in nanoseconds: the nearest ancestor whose
 /// name starts with `sshd`. Linux only.
 fn sshd_cpu() -> Option<u64> {
-    let mut pid = std::os::unix::process::parent_id();
+    let mut pid = proc_stat(std::process::id())?.parent;
     for _ in 0..4 {
         let s = proc_stat(pid)?;
         if s.comm.starts_with("sshd") {

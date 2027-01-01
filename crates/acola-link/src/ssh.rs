@@ -1,9 +1,9 @@
 //! The launcher (D4, D20, D26): starts the agent on the host through ssh, with acola's own master
 //! socket, `ControlPersist=10m`, `Compression=no`, no tty and D20's cipher order, or through a
-//! connect command.
+//! connect command. Windows' OpenSSH has no master (change windows-client W7): each lane is a
+//! connection of its own there, a slot only names its log.
 
 use std::fs::File;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::cipher;
 use crate::settings::{self, Via};
 use crate::{Error, Result};
+
+/// Whether the client's ssh can share a connection (`ControlMaster`).
+const MASTER: bool = !cfg!(windows);
 
 /// The master stays this long after the last session (D4).
 pub const PERSIST: &str = "10m";
@@ -220,12 +223,20 @@ fn control_path(control: &Control) -> String {
 /// The ssh options acola adds (D4, D20): before the host, after the user's own words, so options
 /// the user gives win (ssh takes the first value of an option).
 pub fn ssh_options(control: &Control, ciphers: Option<&[String]>) -> Vec<String> {
-    let mut opts = vec![
-        "ControlMaster=auto".to_string(),
-        control_path(control),
-        format!("ControlPersist={PERSIST}"),
-        "Compression=no".to_string(),
-    ];
+    options(control, ciphers, MASTER)
+}
+
+/// [`ssh_options`] with or without a master.
+fn options(control: &Control, ciphers: Option<&[String]>, master: bool) -> Vec<String> {
+    let mut opts = Vec::new();
+    if master {
+        opts.extend([
+            "ControlMaster=auto".to_string(),
+            control_path(control),
+            format!("ControlPersist={PERSIST}"),
+        ]);
+    }
+    opts.push("Compression=no".to_string());
     if let Some(c) = ciphers {
         opts.push(format!("Ciphers={}", c.join(",")));
     }
@@ -343,6 +354,9 @@ pub fn pattern_matches(pattern: &str, name: &str) -> bool {
 
 /// The master's process id when it runs (`ssh -O check`).
 pub fn master_pid(ssh: &[String], control: &Control, host: &str) -> Option<u32> {
+    if !MASTER {
+        return None;
+    }
     let o = output(ssh, &["-o", &control_path(control), "-O", "check", host]).ok()?;
     if !o.status.success() {
         return None;
@@ -423,20 +437,35 @@ pub enum Terminal {
     Session,
 }
 
+/// Keeps a Ctrl-C in the terminal from ending the command.
+#[cfg(unix)]
+fn ignore_interrupts(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: signal is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+            libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+}
+
+/// As on Unix: Ctrl-C does not reach a process group of its own.
+#[cfg(windows)]
+fn ignore_interrupts(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+}
+
 /// Runs `argv` with piped stdin and stdout.
 pub fn spawn(argv: &[String], terminal: Terminal) -> Result<Session> {
     let mut cmd = command(argv);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     if terminal == Terminal::Session {
         cmd.stderr(Stdio::piped());
-        // SAFETY: signal is async-signal-safe.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::signal(libc::SIGINT, libc::SIG_IGN);
-                libc::signal(libc::SIGQUIT, libc::SIG_IGN);
-                Ok(())
-            });
-        }
+        ignore_interrupts(&mut cmd);
     }
     let mut child = cmd.spawn().map_err(launch_error(argv))?;
     let stderr = child.stderr.take().map(|mut err| {
@@ -539,8 +568,8 @@ impl Launcher {
     /// The master's way up, for [`LaneDial::warming`]; nothing for a connect command.
     pub fn warm(&self) -> Warming {
         match self.route {
-            Route::Ssh { .. } => Warming::Waiting(Box::new(self.clone())),
-            Route::Connect { .. } => Warming::Ended,
+            Route::Ssh { .. } if MASTER => Warming::Waiting(Box::new(self.clone())),
+            _ => Warming::Ended,
         }
     }
 
@@ -574,11 +603,13 @@ impl Launcher {
             None => Stdio::null(),
         };
         let argv = plan(&self.route, &self.host, "true");
-        let child = command(&argv)
+        let mut cmd = command(&argv);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let child = cmd
             .stdin(stdin)
             .stdout(turn.copy()?)
             .stderr(Stdio::null())
-            .process_group(0)
             .spawn()
             .map_err(launch_error(&argv))?;
         turn.lent();
@@ -613,7 +644,8 @@ impl Launcher {
     /// ssh it shares the master).
     pub fn spawn(&self, remote: &str, terminal: Terminal) -> Result<Session> {
         if let Route::Ssh { control, .. } = &self.route {
-            prepare(control, self.master_pid().is_some())?;
+            // Without a master, other lanes may be writing the log.
+            prepare(control, !MASTER || self.master_pid().is_some())?;
         }
         spawn(&plan(&self.route, &self.host, remote), terminal)
     }
@@ -645,6 +677,7 @@ fn forwards_path(control: &Control) -> PathBuf {
     control.socket.with_extension("forwards")
 }
 
+#[cfg(unix)]
 fn alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
@@ -654,6 +687,12 @@ fn alive(pid: u32) -> bool {
         libc::kill(pid, 0) == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
+}
+
+/// No forwards without a master.
+#[cfg(windows)]
+fn alive(_pid: u32) -> bool {
+    true
 }
 
 /// Rewrites the forwards file with `f`, locked against other sessions of the master.
@@ -804,6 +843,9 @@ impl crate::lanes::Dial for LaneDial {
 
     fn forward(&mut self) -> std::result::Result<(), String> {
         let (_, control) = self.ssh().ok_or("a connect command has no ssh master")?;
+        if !MASTER {
+            return Err("this ssh cannot share a connection".into());
+        }
         let id = Path::new(&self.remote)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -829,11 +871,11 @@ impl crate::lanes::Dial for LaneDial {
     }
 
     fn streamlocal(&mut self) -> std::io::Result<crate::lanes::Stream> {
-        let local = self
-            .local
-            .as_ref()
-            .ok_or(std::io::ErrorKind::NotConnected)?;
-        crate::lanes::Stream::socket(std::os::unix::net::UnixStream::connect(local)?)
+        #[cfg(unix)]
+        if let Some(local) = &self.local {
+            return crate::lanes::Stream::socket(std::os::unix::net::UnixStream::connect(local)?);
+        }
+        Err(std::io::ErrorKind::NotConnected.into())
     }
 
     fn stub(&mut self) -> std::io::Result<crate::lanes::Stream> {
@@ -997,6 +1039,12 @@ mod tests {
         );
         let none = plan(&route(None), "box", "a");
         assert!(!none.join(" ").contains("Ciphers"));
+        // Windows' ssh has no master: nothing of one is asked for.
+        let without = options(&c, None, false).join(" ");
+        assert!(
+            without.starts_with("-T -x -o Compression=no -v -E "),
+            "{without}"
+        );
     }
 
     /// separate-flows 2.2: concurrent sessions take slots of their own; a slot let go, or left
