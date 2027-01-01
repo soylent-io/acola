@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod breadth;
+pub mod deleted;
 pub mod delta;
 pub mod exec;
 pub mod identity;

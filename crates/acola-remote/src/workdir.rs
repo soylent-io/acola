@@ -4,14 +4,18 @@
 //! at once.
 //!
 //! A session holds a shared `flock` on `<tree>/lock` while it runs ([`TreeLock`]); a removal
-//! takes it exclusively, so it never removes a tree in use, and a session that opens the tree
-//! during a removal waits for it, then makes the tree again. The session takes it at HELLO,
+//! takes it exclusively, so it never removes a tree in use, renames the tree and deletes it under
+//! the new name without the lock (change deleted-trees C5). A session that opens the tree
+//! meanwhile waits for the rename, then makes the tree again. The session takes it at HELLO,
 //! before its file system exists, and keeps it until the agent exits: no other lock of the agent
 //! is held while waiting for it. On NFS, where Linux emulates `flock` with POSIX locks, the check
 //! for an older agent's staging lock may not see its session.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, TryLockError};
 use std::io;
+use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -61,7 +65,7 @@ pub fn tree_dir(work_root: &Path, id: &[u8; 16]) -> PathBuf {
 }
 
 /// Creates the tree's directory if needed, locks it for the session and marks it used now.
-/// Waits while the tree is being removed.
+/// Waits while the tree is being set aside for removal.
 pub fn open_tree(work_root: &Path, id: &[u8; 16]) -> io::Result<(PathBuf, TreeLock)> {
     open_tree_at(work_root, id, |_, _| {})
 }
@@ -132,7 +136,7 @@ pub(crate) fn open_lock_at(path: &Path) -> io::Result<Lock> {
 }
 
 /// `path` names `file` now; false if it names nothing.
-fn same_file(file: &File, path: &Path) -> io::Result<bool> {
+pub(crate) fn same_file(file: &File, path: &Path) -> io::Result<bool> {
     let m = file.metadata()?;
     match fs::symlink_metadata(path) {
         Ok(p) => Ok(p.dev() == m.dev() && p.ino() == m.ino()),
@@ -145,6 +149,7 @@ fn same_file(file: &File, path: &Path) -> io::Result<bool> {
 /// removed, in use by a session or with a mount still inside, stays for the next run.
 pub fn expire(work_root: &Path, now: SystemTime, max_age: Duration) -> io::Result<Vec<String>> {
     let mut removed = Vec::new();
+    let mut aside = Vec::new();
     let entries = match fs::read_dir(work_root) {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(removed),
@@ -157,26 +162,39 @@ pub fn expire(work_root: &Path, now: SystemTime, max_age: Duration) -> io::Resul
             continue;
         }
         let dir = entry.path();
-        let expired = || {
-            let used = fs::metadata(dir.join(USED))
-                .or_else(|_| fs::metadata(&dir))
-                .and_then(|m| m.modified());
-            used.is_ok_and(|u| now.duration_since(u).is_ok_and(|age| age > max_age))
-        };
+        let expired = || unused_for(&dir, now, max_age);
         // Checked again under the lock: a session may have used it since.
-        if expired() && remove_tree(&dir, expired).is_ok_and(|r| r) {
+        if expired()
+            && let Ok(Some(gone)) = set_aside(&dir, expired)
+        {
             removed.push(name);
+            aside.push(gone);
         }
+    }
+    // What the end of the session cuts short is left to a sweep.
+    for gone in aside {
+        let _ = delete_gone(&gone, &mut || ());
     }
     Ok(removed)
 }
 
 /// Removes one tree's host state; false if there was none. A tree in use is an error.
 pub fn forget(work_root: &Path, id: &[u8; 16]) -> io::Result<bool> {
-    match remove_tree(&tree_dir(work_root, id), || true) {
-        Ok(removed) => Ok(removed),
+    match set_aside(&tree_dir(work_root, id), || true) {
+        Ok(Some(gone)) => delete_gone(&gone, &mut || ()).map(|()| true),
+        Ok(None) => Ok(false),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+/// Whether the tree `dir` was last used more than `max_age` before `now`; without its `used`
+/// file, by the directory's own time.
+pub(crate) fn unused_for(dir: &Path, now: SystemTime, max_age: Duration) -> bool {
+    let used = dir.join(USED);
+    match fs::metadata(&used) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => older_than(dir, now, max_age),
+        _ => older_than(&used, now, max_age),
     }
 }
 
@@ -193,71 +211,176 @@ pub(crate) fn is_tree_id(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Removes the tree `dir` if `still` holds once no session uses it; false if it no longer
-/// held. Busy while a session holds the tree's lock, or, for a session of an older agent that
-/// takes no tree lock, its staging lock. Removes everything below on the tree's own file
-/// system: it follows no symlink and never descends into a mount, which it leaves in place and
-/// reports as busy.
-fn remove_tree(dir: &Path, still: impl FnOnce() -> bool) -> io::Result<bool> {
-    let dev = fs::symlink_metadata(dir)?.dev();
-    let busy = |why: &str| {
-        io::Error::new(
-            io::ErrorKind::ResourceBusy,
-            format!("{}: {why}", dir.display()),
-        )
-    };
-    // Held, and its name kept, until everything else is gone: a session opening the tree
-    // meanwhile waits, then makes it again.
-    let lock_path = dir.join(LOCK);
+/// Starts the name of state set aside for deletion: `gone-<32 hex digits>-<random>`. It is no
+/// tree id, so nothing takes it for a tree, and whoever finds one may delete it (change
+/// deleted-trees C5).
+const GONE: &str = "gone-";
+
+fn is_gone(name: &str) -> bool {
+    name.strip_prefix(GONE)
+        .and_then(|n| n.split_once('-'))
+        .is_some_and(|(id, random)| {
+            is_tree_id(id) && random.len() == 16 && random.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+/// What was set aside below `root` and is not deleted yet.
+pub(crate) fn gone_below(root: &Path) -> Vec<PathBuf> {
+    (fs::read_dir(root).into_iter().flatten().flatten())
+        .filter(|e| e.file_name().to_str().is_some_and(is_gone))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Renames the directory `dir`, state named by the 32 hex digits `id`, for deletion. The caller
+/// holds its lock.
+pub(crate) fn rename_gone(dir: &Path, id: &str) -> io::Result<PathBuf> {
+    let mut random = [0u8; 8];
+    staging::random(&mut random);
+    let gone = dir.with_file_name(format!("{GONE}{id}-{}", acola_proto::hex(&random)));
+    fs::rename(dir, &gone)?;
+    Ok(gone)
+}
+
+fn busy(path: &Path, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        format!("{}: {why}", path.display()),
+    )
+}
+
+/// The tree `dir`'s lock, held exclusively. Busy while a session holds it, or, for a session of
+/// an older agent that takes no tree lock, its staging lock.
+pub(crate) fn lock_unused(dir: &Path) -> io::Result<Lock> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
     let lock = open_lock(dir)?;
     match lock.try_lock() {
         Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Err(busy("in use by a session")),
+        Err(TryLockError::WouldBlock) => return Err(busy(dir, "in use by a session")),
         Err(TryLockError::Error(e)) => return Err(e),
     }
-    if staging::in_use(dir) {
-        return Err(busy("in use by a session"));
+    // Another removal took the tree, and maybe a session made it again, since the open.
+    if !same_file(&lock, &dir.join(LOCK))? {
+        return Err(busy(dir, "in use by a session"));
     }
+    if staging::in_use(dir) {
+        return Err(busy(dir, "in use by a session"));
+    }
+    Ok(lock)
+}
+
+/// Whether the entry `name` of the open directory is the root of a mount.
+type IsMount = dyn Fn(&File, &OsStr) -> io::Result<bool>;
+
+fn is_mount(dir: &File, name: &OsStr) -> io::Result<bool> {
+    let entry = acola_local::platform::stat_at(dir.as_fd(), name.as_bytes())?;
+    Ok(entry.mount != acola_local::platform::fstat(dir.as_fd())?.mount)
+}
+
+/// Renames the tree `dir` for deletion, if no session uses it and `still` holds under its lock;
+/// none if it does not hold. A tree with a mount among its entries stays and is reported as busy.
+/// A session waiting for the lock then finds the name gone and makes the tree again.
+pub(crate) fn set_aside(dir: &Path, still: impl FnOnce() -> bool) -> io::Result<Option<PathBuf>> {
+    set_aside_with(dir, still, &is_mount)
+}
+
+fn set_aside_with(
+    dir: &Path,
+    still: impl FnOnce() -> bool,
+    is_mount: &IsMount,
+) -> io::Result<Option<PathBuf>> {
+    let _lock = lock_unused(dir)?;
     if !still() {
-        return Ok(false);
+        return Ok(None);
     }
     crate::samepath::release(dir);
     // A mount a killed agent left would make the tree busy (freebsd-host H4).
     let _ = crate::platform::clear_mounts(dir);
-    if remove_below(dir, dev, Some(&lock_path))? {
-        return Err(busy("a mount is inside"));
+    let open = File::open(dir)?;
+    for entry in fs::read_dir(dir)? {
+        if is_mount(&open, &entry?.file_name())? {
+            return Err(busy(dir, "a mount is inside"));
+        }
     }
-    fs::remove_file(&lock_path)?;
-    match fs::remove_dir(dir) {
-        // A session opened the tree after the lock's name went: it keeps what it made.
-        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Err(busy("in use by a session")),
-        r => r.map(|()| true),
-    }
+    let id = dir.file_name().unwrap_or_default().to_string_lossy();
+    rename_gone(dir, &id).map(Some)
 }
 
-/// Removes what is below `dir` on device `dev` but `keep`; true if a mount was left in place.
-fn remove_below(dir: &Path, dev: u64, keep: Option<&Path>) -> io::Result<bool> {
-    // Builds leave read-only directories (Go's module cache).
-    let mode = fs::symlink_metadata(dir)?.mode();
-    if mode & 0o700 != 0o700 {
-        fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700))?;
-    }
-    let mut busy = false;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if keep == Some(path.as_path()) {
-            continue;
+/// Deletes what was set aside at `gone`, calling `step` before each entry. It follows no symlink
+/// and never descends into a mount, which it leaves in place and reports as busy; what cannot be
+/// deleted stays, and the rest goes. Another deletion may be at it too.
+pub(crate) fn delete_gone(gone: &Path, step: &mut dyn FnMut()) -> io::Result<()> {
+    delete_gone_with(gone, step, &is_mount)
+}
+
+fn delete_gone_with(gone: &Path, step: &mut dyn FnMut(), is_mount: &IsMount) -> io::Result<()> {
+    let mut d = Deletion {
+        step,
+        is_mount,
+        error: None,
+    };
+    d.dir(gone);
+    d.error.map_or(Ok(()), Err)
+}
+
+struct Deletion<'a> {
+    step: &'a mut dyn FnMut(),
+    is_mount: &'a IsMount,
+    /// The first failure; a missing entry is none.
+    error: Option<io::Error>,
+}
+
+impl Deletion<'_> {
+    fn dir(&mut self, dir: &Path) {
+        // The directories last, with no descriptor of this one held meanwhile.
+        match self.files(dir) {
+            Ok(dirs) => dirs.iter().for_each(|d| self.dir(d)),
+            Err(e) => self.note(e),
         }
-        if !entry.file_type()?.is_dir() {
-            fs::remove_file(&path)?;
-        } else if fs::symlink_metadata(&path)?.dev() != dev || remove_below(&path, dev, None)? {
-            busy = true;
-        } else {
-            fs::remove_dir(&path)?;
+        (self.step)();
+        self.done(fs::remove_dir(dir));
+    }
+
+    /// Deletes `dir`'s entries but directories, which it returns.
+    fn files(&mut self, dir: &Path) -> io::Result<Vec<PathBuf>> {
+        // Builds leave read-only directories (Go's module cache).
+        let mode = fs::symlink_metadata(dir)?.mode();
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700))?;
+        }
+        let open = File::open(dir)?;
+        let mut dirs = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !entry.file_type()?.is_dir() {
+                (self.step)();
+                self.done(fs::remove_file(&path));
+                continue;
+            }
+            match (self.is_mount)(&open, &entry.file_name()) {
+                Ok(false) => dirs.push(path),
+                Ok(true) => self.note(busy(&path, "a mount is inside")),
+                Err(e) => self.note(e),
+            }
+        }
+        Ok(dirs)
+    }
+
+    fn done(&mut self, r: io::Result<()>) {
+        if let Err(e) = r {
+            self.note(e);
         }
     }
-    Ok(busy)
+
+    fn note(&mut self, e: io::Error) {
+        if e.kind() != io::ErrorKind::NotFound {
+            self.error.get_or_insert(e);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -408,6 +531,125 @@ mod tests {
         opened_whole(&dir, &lock);
         // Held: the tree is in use.
         assert!(forget(&root, &id).is_err());
+    }
+
+    /// The one thing set aside below `root`.
+    fn only_gone(root: &Path) -> PathBuf {
+        let gone = gone_below(root);
+        assert_eq!(gone.len(), 1, "{gone:?}");
+        gone.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn a_session_does_not_wait_for_the_deletion() {
+        let home = tempfile::tempdir().unwrap();
+        let root = work_root(home.path());
+        let id = [6u8; 16];
+        let (dir, lock) = open_tree(&root, &id).unwrap();
+        drop(lock);
+        fs::create_dir_all(dir.join("upper/target")).unwrap();
+        fs::write(dir.join("upper/target/x.o"), "obj").unwrap();
+        let gone = set_aside(&dir, || true).unwrap().unwrap();
+        // In the middle of the deletion the tree opens, empty, and is in use.
+        let mut opened = None;
+        delete_gone(&gone, &mut || {
+            opened.get_or_insert_with(|| open_tree(&root, &id).unwrap());
+        })
+        .unwrap();
+        let (dir, lock) = opened.unwrap();
+        opened_whole(&dir, &lock);
+        assert!(!dir.join("upper").exists() && !gone.exists());
+        assert!(forget(&root, &id).is_err());
+    }
+
+    #[test]
+    fn a_deletion_stopped_halfway_leaves_no_tree() {
+        let home = tempfile::tempdir().unwrap();
+        let root = work_root(home.path());
+        let id = [7u8; 16];
+        let dir = open_tree(&root, &id).unwrap().0;
+        fs::create_dir(dir.join("upper")).unwrap();
+        fs::write(dir.join("upper/a"), "a").unwrap();
+        let gone = set_aside(&dir, || true).unwrap().unwrap();
+        let stopped = std::panic::catch_unwind(|| {
+            let mut steps = 0;
+            let _ = delete_gone(&gone, &mut || {
+                steps += 1;
+                assert!(steps < 3, "stopped");
+            });
+        });
+        assert!(stopped.is_err());
+        assert!(!dir.exists());
+        assert_eq!(only_gone(&root), gone);
+        // No tree to the expiry, however old; anyone may end it.
+        let later = SystemTime::now() + 2 * MAX_AGE;
+        assert!(expire(&root, later, MAX_AGE).unwrap().is_empty());
+        assert!(gone.exists());
+        delete_gone(&gone, &mut || ()).unwrap();
+        assert!(!gone.exists());
+    }
+
+    #[test]
+    fn a_mount_among_the_entries_leaves_the_tree_in_place() {
+        let home = tempfile::tempdir().unwrap();
+        let root = work_root(home.path());
+        let dir = open_tree(&root, &[8; 16]).unwrap().0;
+        fs::create_dir(dir.join("src")).unwrap();
+        fs::write(dir.join("src/f"), "x").unwrap();
+        let src: &IsMount = &|_, name| Ok(name == "src");
+        let e = set_aside_with(&dir, || true, src).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
+        // A mount that cannot be looked at, as of a dead FUSE session.
+        let dead: &IsMount = &|_, _| Err(io::Error::from_raw_os_error(libc::ENOTCONN));
+        set_aside_with(&dir, || true, dead).unwrap_err();
+        assert!(dir.join("src/f").exists() && gone_below(&root).is_empty());
+    }
+
+    #[test]
+    fn a_mount_further_down_stays_and_the_rest_goes() {
+        let home = tempfile::tempdir().unwrap();
+        let root = work_root(home.path());
+        let dir = open_tree(&root, &[9; 16]).unwrap().0;
+        fs::create_dir_all(dir.join("upper/mnt")).unwrap();
+        fs::write(dir.join("upper/mnt/f"), "x").unwrap();
+        fs::write(dir.join("upper/g"), "x").unwrap();
+        let gone = set_aside(&dir, || true).unwrap().unwrap();
+        let mnt: &IsMount = &|_, name| Ok(name == "mnt");
+        let e = delete_gone_with(&gone, &mut || (), mnt).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
+        assert!(gone.join("upper/mnt/f").exists() && !gone.join("upper/g").exists());
+    }
+
+    #[test]
+    fn a_plain_directory_is_no_mount() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join("sub")).unwrap();
+        let open = File::open(d.path()).unwrap();
+        assert!(!is_mount(&open, OsStr::new("sub")).unwrap());
+        let root = File::open("/").unwrap();
+        assert!(is_mount(&root, OsStr::new("dev")).unwrap());
+    }
+
+    #[test]
+    fn only_names_made_by_a_removal_are_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "ab".repeat(16);
+        let gone = format!("gone-{id}-{}", "0".repeat(16));
+        let others = [
+            id.clone(),
+            "gone-".into(),
+            format!("gone-{id}"),
+            format!("gone-{id}-1"),
+            format!("gone-mine-{}", "0".repeat(16)),
+        ];
+        for n in others.iter().chain([&gone]) {
+            fs::create_dir(root.path().join(n)).unwrap();
+        }
+        let link = format!("gone-{id}-{}", "1".repeat(16));
+        std::os::unix::fs::symlink(root.path().join(&id), root.path().join(link)).unwrap();
+        fs::write(root.path().join(gone.replace('0', "2")), "").unwrap();
+        assert_eq!(only_gone(root.path()), root.path().join(&gone));
+        assert!(!is_tree_id(&gone));
     }
 
     #[test]

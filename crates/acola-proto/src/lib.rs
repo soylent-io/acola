@@ -70,6 +70,8 @@ pub const MIN_STORE: u64 = 64 << 20;
 pub const FUSE_QUEUES_MAX: u32 = 256;
 /// The most lanes of a session, lane 0 included (D4).
 pub const LANES_MAX: u32 = 8;
+/// The most tree ids in a DELETED_TREES (change deleted-trees C4).
+pub const DELETED_TREES_MAX: usize = 1024;
 
 /// The longest name, in bytes, either side takes: what Linux and macOS file systems take.
 pub const NAME_MAX: usize = 255;

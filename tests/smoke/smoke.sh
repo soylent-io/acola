@@ -4,6 +4,8 @@
 # (sshfs/acola or native acola) against HOST. Works on copies in a temp dir.
 # Needs timeout(1) and perl locally. HOST needs cargo; a C compiler and GNU make (as gmake where make
 # is another make, as on FreeBSD) for the prototype's checks; go and mvn optional.
+# Native acola gets a home directory of its own with the user's config.toml: the suite's trees
+# never enter the user's tree registry, and no check reports the user's deleted trees to HOST.
 set -u
 [ $# -eq 2 ] || {
 	echo "usage: smoke.sh ACOLA HOST" >&2
@@ -30,6 +32,20 @@ tag=$$ # makes remote command lines unique, for runs side by side
 # The prototype is a shell script; native acola is not.
 proto=false
 if [ "$(head -c 2 "$rb")" = '#!' ] && grep -q sftp-server "$rb"; then proto=true; fi
+
+# client_home DIR: a home directory for acola with the user's settings and an empty registry.
+client_home() {
+	mkdir -p "$1/.config/acola"
+	[ ! -f "$user_home/.config/acola/config.toml" ] ||
+		cp "$user_home/.config/acola/config.toml" "$1/.config/acola/"
+}
+user_home=$HOME
+if ! $proto; then
+	client_home "$tmp/home"
+	HOME=$tmp/home
+	export HOME
+	unset XDG_DATA_HOME
+fi
 
 ok() { echo "ok   $1"; }
 fail() { echo "FAIL $1${2:+ ($2)}"; }
@@ -94,6 +110,10 @@ cleanup() {
 		for d in $trees; do ids="$ids $(proto_id "$d")"; done
 		remote "cd ~/.acola/work && rm -rf$ids" 2>/dev/null
 	fi
+	# The ssh masters of the suite's own home directories.
+	for s in "$tmp"/home*/.config/acola/ssh/*; do
+		[ ! -S "$s" ] || ssh -o "ControlPath=$s" -O exit "$host" 2>/dev/null
+	done
 	rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -438,6 +458,45 @@ git_index_checks() {
 		"$(($(ls -i "$g/d/f1" | sed 's/^ *\([0-9]*\).*/\1/') % 4294967296))"
 }
 
+# State of deleted trees (change deleted-trees): of two deleted trees, the one unused for two
+# days goes after another tree's session. A client of its own, so no other group reports them.
+deleted_checks() {
+	if $proto; then
+		skip "deleted trees" "prototype: no cleanup"
+		return
+	fi
+	client_home "$tmp/home-deleted"
+	HOME=$tmp/home-deleted
+	case $(uname -s) in
+	Darwin) reg="$HOME/Library/Application Support/acola/trees" ;;
+	*) reg=$HOME/.local/share/acola/trees ;;
+	esac
+	for d in del-old del-new del-other; do
+		mkdir "$tmp/$d"
+		run "$d" "$host" true >"$tmp/$d.log" 2>&1 || fail "deleted trees: a build of $d"
+	done
+	id() { awk -F '\t' -v p="$tmp/$1" '$6 == p { print $1 }' "$reg"; }
+	old=$(id del-old) new=$(id del-new) other=$(id del-other)
+	if [ ${#old} -ne 32 ] || [ ${#new} -ne 32 ] || [ ${#other} -ne 32 ]; then
+		fail "deleted trees: three trees in the registry"
+		return
+	fi
+	rm -r "$tmp/del-old" "$tmp/del-new"
+	remote "t=\$(date -d '2 days ago' +%Y%m%d%H%M 2>/dev/null || date -v-2d +%Y%m%d%H%M) &&
+		touch -t \$t ~/.acola/work/$old/used"
+	log=$tmp/deleted.log
+	run del-other --stats "$host" sleep 1 >"$log" 2>&1
+	check "deleted trees: --stats counts the one that goes" grep -q '^ *deleted trees: 1, ' "$log"
+	remote "cd ~/.acola/work && i=0
+		while ls | grep -q $old && [ \$i -lt 300 ]; do i=\$((i + 1)); sleep 0.1; done
+		! ls | grep -q $old"
+	check "deleted trees: its state is gone within 30 s" test "$?" -eq 0
+	remote "cd ~/.acola/work && test -d $new && test -d $other"
+	check "deleted trees: one used today stays, as does the session's own" test "$?" -eq 0
+	remote ".acola/bin/acola-agent forget $new"
+	(cd "$tmp/del-other" && "$rb" --forget "$host") >/dev/null
+}
+
 go_checks() {
 	run hello-go "$host" sh -c 'command -v go >/dev/null || exit 99; go build -o bin/hello .' >"$tmp/go.log" 2>&1
 	if [ $? -eq 99 ]; then skip "Go build" "no go on $host"; else
@@ -463,7 +522,7 @@ lang_checks() { # lang_checks NAME TOOL
 set -m
 ( workspace_checks; : >"$tmp/group0.end" ) | tee "$tmp/group0.out" &
 n=0
-for g in hello_c_checks output_checks overlay_checks delta_checks git_checks git_index_checks go_checks "lang_checks rust cargo" "lang_checks java mvn"; do
+for g in hello_c_checks output_checks overlay_checks delta_checks git_checks git_index_checks deleted_checks go_checks "lang_checks rust cargo" "lang_checks java mvn"; do
 	n=$((n + 1))
 	( $g; : >"$tmp/group$n.end" ) >"$tmp/group$n.out" 2>&1 &
 done
@@ -474,13 +533,9 @@ for i in $(seq 0 "$n"); do
 	[ -e "$tmp/group$i.end" ] || fail "check group $i ended early" | tee -a "$tmp/group$i.out"
 done
 
-if ! $proto; then # clear the remote output dirs named in .acola
-	for d in $trees; do
-		dirs=$("$rb" agent --output-dirs "$tmp/$d") || skip "clearing the output dirs of $d" "agent --output-dirs failed"
-		# shellcheck disable=SC2086 # plain relative paths, one word each
-		[ -z "$dirs" ] ||
-			run "$d" "$host" sh -c 'for p; do [ ! -d "$p" ] || find "$p" -mindepth 1 -delete; done' \
-				sh $dirs 2>/dev/null &
+if ! $proto; then # the suite's registry goes with it: no later session would report its trees
+	for d in $trees delta git-index; do
+		[ ! -d "$tmp/$d" ] || (cd "$tmp/$d" && "$rb" --forget "$host") >/dev/null &
 	done
 	wait
 fi

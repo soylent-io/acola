@@ -347,7 +347,11 @@ can switch between them from one build to the next.
 ### Host state
 
 A tree's state on the host (`~/.acola/work/<tree id>/`: output directories, staged results) is
-removed after 30 days without a build, never while a build of the tree runs there. The tree
+removed after 30 days without a build, never while a build of the tree runs there. Where a tree's
+folder is deleted here, such as a git worktree's, its state goes sooner: a build of any other tree
+on that host removes it, in the background after the build, once the deleted tree is a day without
+a build, or 7 days where an interrupted build left results that never came back. A folder that is
+only unavailable (an unmounted disk, no permission) does not count as deleted. The tree
 id is kept on this machine, not derived from the path: a moved or renamed tree keeps it. To
 forget the tree here and its state on a host (it fails while a build of the tree runs there):
 
@@ -364,7 +368,8 @@ build host's clock offset, the
 time the build waited on the network (metadata and data), requests and misses, content-store
 hits, listings and files pushed ahead of the build (and how many pushed files the build read), results sent and skipped, files of
 `pull_files` sent, unchanged, removed, left and failed (a line only when the tree has some), entries of git's index matched with the build's file
-system (a line only when the build read one), the FUSE options the build host's kernel did not grant (a line
+system (a line only when the build read one), deleted trees whose state the host now
+removes (a line only when there are some), the FUSE options the build host's kernel did not grant (a line
 only when there are some), the FUSE requests that reached the agent per opcode with the time to
 their replies, largest first (summed over requests, so parallel requests can exceed the wall time
 printed beside it), and messages and bytes per priority class each way.

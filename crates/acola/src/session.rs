@@ -20,10 +20,11 @@ use acola_local::serve::Reply;
 use acola_local::{Applier, Breadth, Failure, Op, Pool, Request, Transport, TreeEntry};
 use acola_local::{Tree, breadth, push_path, root_attr};
 use acola_proto::Secret;
-use acola_proto::hello::OFFER;
+use acola_proto::hello::{Codes, OFFER, PROTOCOL_1_LOCAL};
 use acola_proto::{
-    Bye, Class, Cred, Data, EnvVar, GitSource, HelloHead, LocalHello, LocalMsg, Login, Message,
-    PullFile, PullKind, RemoteMsg, Run, SecretBytes, SigNum, Signal, Stream, Wait,
+    Bye, Class, Cred, DELETED_TREES_MAX, Data, DeletedTrees, EnvVar, GitSource, HelloHead,
+    LocalHello, LocalMsg, Login, Message, PullFile, PullKind, RemoteMsg, Run, SecretBytes, SigNum,
+    Signal, Stream, Wait,
 };
 
 use crate::lanes::{Extra, MakeDial, Report};
@@ -95,7 +96,12 @@ pub struct Params {
     /// A commit the agent fetches and builds in its checkout, with this tree its results
     /// directory (change git-source).
     pub git: Option<GitStart>,
+    /// Finds the client's trees whose folder is deleted (change deleted-trees C4).
+    pub deleted: Option<FindDeleted>,
 }
+
+/// Ids of the client's deleted trees; it may take long or never return.
+pub type FindDeleted = Box<dyn FnOnce() -> Vec<[u8; 16]> + Send>;
 
 /// The commit of a git build and what the client answers for it (change git-source G6, G7).
 pub struct GitStart {
@@ -457,6 +463,8 @@ struct State {
     agreed: Option<u64>,
     /// The build host's system, from the agent's HELLO.
     system: String,
+    /// The agent decodes DELETED_TREES.
+    takes_deleted: bool,
     /// CRED_NEEDED's server, until it is answered (change git-source G7).
     cred_needed: Option<String>,
     /// COMMIT: what the agent built, or why not (G6).
@@ -713,6 +721,7 @@ fn run_with(
             refused: None,
             agreed: None,
             system: String::new(),
+            takes_deleted: false,
             cred_needed: None,
             commit: None,
         }),
@@ -859,6 +868,7 @@ fn run_with(
         .map(|f| (f.text(), pull_kind(f.kind)))
         .collect();
     let started = Instant::now();
+    let mut deleted = None;
     if lock(&shared.state).exit.is_none() {
         out.send(&LocalMsg::Run(Run {
             argv: argv.iter().map(|a| &a[..]).collect(),
@@ -891,6 +901,7 @@ fn run_with(
         if let Some(w) = &mut walk {
             w.start(to_agent, waiting, p.breadth)?;
         }
+        deleted = p.deleted.take().and_then(find_deleted);
     }
 
     // Until EXIT or the end of the link, forwarding signals. A second signal ends the session
@@ -917,6 +928,11 @@ fn run_with(
             }
             out.send(&LocalMsg::Signal(Signal { signal: sig }));
             forwarded = true;
+        }
+        if g.takes_deleted
+            && let Some(ids) = deleted.as_ref().and_then(|d| d.try_recv().ok())
+        {
+            send_deleted(&out, &ids);
         }
         g = shared
             .cv
@@ -1085,6 +1101,26 @@ fn run_with(
     })
 }
 
+/// Runs `find` on a thread of its own that nothing waits for: a path on a dead network mount may
+/// hold it forever (change deleted-trees C4).
+fn find_deleted(find: FindDeleted) -> Option<Receiver<Vec<[u8; 16]>>> {
+    let (found, deleted) = channel();
+    std::thread::Builder::new()
+        .name("acola-deleted".into())
+        .spawn(move || found.send(find()))
+        .ok()?;
+    Some(deleted)
+}
+
+/// DELETED_TREES, on lane 0: the extra lanes take file contents only.
+fn send_deleted(out: &Out, ids: &[[u8; 16]]) {
+    for ids in ids.chunks(DELETED_TREES_MAX) {
+        let msg = LocalMsg::DeletedTrees(DeletedTrees { ids: ids.to_vec() });
+        out.note(&msg, msg.priority());
+        out.lanes.zero.send(job_for(&msg));
+    }
+}
+
 /// Starts a git build (change git-source G6, G7): GIT once the agent's HELLO agreed on it, a
 /// credential when the agent asks for one for the repository's server, then the plan from
 /// COMMIT's `.acola`. The error is why the build does not start.
@@ -1227,10 +1263,13 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
     match msg {
         RemoteMsg::Hello(hello) => {
             let agreed = acola_proto::hello::settle::<LocalMsg>(&hello.head, hello.decodes)?;
+            let codes = Codes::peer(hello.decodes, PROTOCOL_1_LOCAL);
+            let deleted = LocalMsg::DeletedTrees(DeletedTrees { ids: Vec::new() }).ty();
             {
                 let mut st = lock(&s.state);
                 st.agreed = Some(agreed.capabilities);
                 st.system = String::from_utf8_lossy(hello.system).into_owned();
+                st.takes_deleted = codes.has(deleted);
             }
             s.cv.notify_all();
             // An agent without the mode runs every build plain and never says so: no result
@@ -1673,6 +1712,7 @@ mod tests {
             outputs: Outputs::default(),
             temp_log: None,
             git: None,
+            deleted: None,
         }
     }
 
@@ -1691,6 +1731,19 @@ mod tests {
         stderr: Box<dyn Write + Send>,
         signal: impl Fn() -> Option<SigNum> + Send + 'static,
         hooks: Hooks,
+    ) -> Harness {
+        let decodes = acola_proto::hello::decodes::<LocalMsg>();
+        start_as(params, stdout, stderr, signal, hooks, decodes)
+    }
+
+    /// [`start_with`] an agent whose HELLO lists `decodes`.
+    fn start_as(
+        params: Params,
+        stdout: Box<dyn Write + Send>,
+        stderr: Box<dyn Write + Send>,
+        signal: impl Fn() -> Option<SigNum> + Send + 'static,
+        hooks: Hooks,
+        decodes: Option<[u8; 32]>,
     ) -> Harness {
         let (from_agent, to_client) = io::pipe().unwrap();
         let (from_client, to_agent) = io::pipe().unwrap();
@@ -1722,7 +1775,7 @@ mod tests {
             cache: None,
             staging_free: 1 << 30,
             lane_token: offer.then_some(LANE_TOKEN),
-            decodes: acola_proto::hello::decodes::<LocalMsg>(),
+            decodes,
             lane_socket: offer.then_some(&b"/run/x.sock"[..]),
             time: Some(acola_proto::wire_time(SystemTime::now())),
         })));
@@ -2842,6 +2895,100 @@ mod tests {
         // After PLAIN only the start's results need the confirmation.
         assert!(confirms(true, 0, &[f(false)]));
         assert!(!confirms(true, 1, &[f(false)]));
+    }
+
+    /// A session of `make` whose search for deleted trees is `find`, with an agent that lists
+    /// `decodes`.
+    fn with_deleted(
+        t: &Path,
+        find: impl FnOnce() -> Vec<[u8; 16]> + Send + 'static,
+        decodes: Option<[u8; 32]>,
+    ) -> Harness {
+        let p = Params {
+            deleted: Some(Box::new(find)),
+            ..params(t, false)
+        };
+        let sink = || Box::new(Sink::default());
+        start_as(p, sink(), sink(), || None, Hooks::default(), decodes)
+    }
+
+    fn ids(n: u32) -> Vec<[u8; 16]> {
+        (0..n).map(|i| u128::from(i).to_be_bytes()).collect()
+    }
+
+    #[test]
+    fn deleted_trees_are_reported_in_messages_of_1024() {
+        let t = tree();
+        let a = with_deleted(
+            t.path(),
+            || ids(1025),
+            acola_proto::hello::decodes::<LocalMsg>(),
+        );
+        let mut got = Vec::new();
+        // The scheduler sends the shorter one first.
+        let mut lens = Vec::new();
+        for _ in 0..2 {
+            let body = next(&a.rx, "DELETED_TREES");
+            let LocalMsg::DeletedTrees(d) = decode("DELETED_TREES", &body) else {
+                unreachable!()
+            };
+            lens.push(d.ids.len());
+            got.extend(d.ids);
+        }
+        lens.sort_unstable();
+        got.sort_unstable();
+        assert_eq!((lens, got), (vec![1, 1024], ids(1025)));
+        a.exit(Some(0), None, vec![]);
+        next(&a.rx, "BYE");
+        assert_eq!(a.end().code(), 0);
+    }
+
+    #[test]
+    fn deleted_trees_are_not_reported_to_an_agent_that_does_not_decode_them() {
+        let t = tree();
+        let all = Codes::table(LocalMsg::MESSAGES);
+        let code = LocalMsg::DeletedTrees(DeletedTrees { ids: vec![] }).ty();
+        let but: Vec<u8> = (0..=255).filter(|&c| all.has(c) && c != code).collect();
+        for decodes in [Some(Codes::of(&but).0), None] {
+            let (found, searched) = mpsc::channel();
+            let find = move || {
+                let _ = found.send(());
+                ids(3)
+            };
+            let a = with_deleted(t.path(), find, decodes);
+            searched.recv_timeout(Duration::from_secs(10)).unwrap();
+            // Several turns of the client's loop.
+            std::thread::sleep(Duration::from_millis(100));
+            a.exit(Some(0), None, vec![]);
+            loop {
+                let (ty, body) = a.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                match LocalMsg::decode(ty, &body).unwrap().name() {
+                    "BYE" => break,
+                    name => assert_ne!(name, "DELETED_TREES"),
+                }
+            }
+            assert_eq!(a.end().code(), 0);
+        }
+    }
+
+    /// A path on a dead network mount.
+    #[test]
+    fn a_search_for_deleted_trees_that_never_returns_holds_nothing_up() {
+        let t = tree();
+        let (_never, wait) = mpsc::channel::<()>();
+        let a = with_deleted(
+            t.path(),
+            move || {
+                let _ = wait.recv();
+                ids(1)
+            },
+            acola_proto::hello::decodes::<LocalMsg>(),
+        );
+        let start = Instant::now();
+        a.exit(Some(3), None, vec![]);
+        next(&a.rx, "BYE");
+        assert_eq!(a.end().code(), 3);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

@@ -1598,7 +1598,8 @@ has is a fast path behind this layer, never something the protocol depends on.
   tree id; the fixed host path above remains with `same_path = false` and where the host cannot do
   it.
 - Host state of a tree unused for 30 days (default) is removed when the agent starts;
-  `acola --forget [HOST]` removes it at once.
+  `acola --forget [HOST]` removes it at once. That of a tree whose folder the client deleted goes a
+  day after its last build, after a session of another tree (change deleted-trees).
 - The registry is the file `trees` in the client's data directory (`~/Library/Application
   Support/acola` on macOS, `$XDG_DATA_HOME/acola` elsewhere), mode 0600, under a lock. The volume
   id is the volume UUID on macOS and `f_fsid` on Linux and on macOS volumes without a UUID (FAT,
@@ -1610,11 +1611,11 @@ has is a fast path behind this layer, never something the protocol depends on.
 - On the host a tree's last use is the mtime of `~/.acola/work/<tree id>/used`; removal follows
   no symlink and leaves a mount inside (a session's `src`) in place.
 - A session holds a shared `flock` on `~/.acola/work/<tree id>/lock` from HELLO to its end. A
-  removal takes it exclusively and removes the tree while holding it, the lock file last; a
-  tree whose lock is held, or one of whose staging locks (D13) is held by a session of an older
+  removal takes it exclusively, renames the tree to `gone-<tree id>-<random>` while holding it, and
+  deletes it under that name without the lock (change deleted-trees C5); a tree whose lock is held, or one of whose staging locks (D13) is held by a session of an older
   agent, is in use: expiry skips it and `--forget` fails, saying so. Expiry checks the last use
-  again under the lock. A session that opens the tree during a removal waits, then makes the
-  tree again.
+  again under the lock. A session that opens the tree during a removal waits for the rename, then
+  makes the tree again.
   - [v] Fixed 2026-12-06: a removal did not know a session used the tree. The mount `src` is
     visible only in the build's namespace, so to another agent it is an empty directory:
     `acola --forget HOST` during a build, or an expiry that read the last use just before a

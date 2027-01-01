@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use acola_link::io::{Handle, Link};
 use acola_link::lane::Config;
@@ -55,6 +55,8 @@ pub struct Options {
     pub read_only: bool,
     /// Added to git's environment (change git-source): a test server's CA file.
     pub git_env: Vec<(OsString, OsString)>,
+    /// Starts the removal of these deleted trees' state ([`crate::sweep::start`]).
+    pub sweep: crate::sweep::Start,
 }
 
 /// git as the agent runs it (change git-source G8).
@@ -169,9 +171,17 @@ struct Shared {
     git: Mutex<Option<(String, String)>>,
     /// CRED's server and credential, until the fetch takes it (G7).
     cred: Mutex<Option<(Vec<u8>, Option<Credential>)>>,
+    /// DELETED_TREES: the client's trees whose folder is deleted.
+    deleted: Mutex<std::collections::BTreeSet<[u8; 16]>>,
 }
 
 impl Shared {
+    /// EXIT's count of the reported trees whose state can go (change deleted-trees C7).
+    fn deleted_trees(&self, home: &Path) -> (&'static str, u64) {
+        let ready = crate::sweep::ready(home, &self.deleted.lock().unwrap(), SystemTime::now());
+        ("deleted_trees", ready.len() as u64)
+    }
+
     fn notify(&self) {
         let _g = self.lock.lock().unwrap();
         self.cv.notify_all();
@@ -304,6 +314,7 @@ pub fn run(
     if let Some(fs) = shared.fs.get() {
         fs.remove_staging();
     }
+    crate::sweep::after_session(&opts, &shared.deleted.lock().unwrap());
     h.close();
     match &result {
         Ok(()) => {
@@ -450,6 +461,7 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
             }
         }
         LocalMsg::Bye(_) => s.bye.store(true, Ordering::SeqCst),
+        LocalMsg::DeletedTrees(d) => s.deleted.lock().unwrap().extend(&d.ids),
         LocalMsg::Git(g) => {
             let text = |b: &[u8]| {
                 String::from_utf8(b.to_vec()).map_err(|_| Error::Peer("GIT: not UTF-8".into()))
@@ -852,6 +864,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     // of the mode taken by default says nothing, here too.
     let refused = want_overlay && run.overlay_explicit && !mounted;
     list.push(("overlay_refused", refused as u64));
+    list.push(s.deleted_trees(&opts.home));
     // One entry per FUSE option the kernel did not grant; an older client ignores them.
     let skipped: Vec<String> = fuse_skipped
         .lock()
@@ -1184,7 +1197,9 @@ fn git_session(h: &Handle, s: &Arc<Shared>, opts: &Options, url: &str, rev: &str
     let same_path = samepath::outcome(&work).map(|got| format!("{}{got}", acola_proto::SAME_PATH));
     let late = signal().filter(|_| counts.stopped.is_some());
     let names: Vec<&String> = same_path.iter().collect();
-    send_exit(h, status, late, &counts.list(), &names, None);
+    let mut list = counts.list().to_vec();
+    list.push(s.deleted_trees(&opts.home));
+    send_exit(h, status, late, &list, &names, None);
     s.wait(h, Duration::from_secs(600), || s.bye.load(Ordering::SeqCst));
     drop(tree_lock);
     Ok(())
@@ -1681,18 +1696,10 @@ mod tests {
         );
     }
 
-    /// The agent reports a client it refuses at HELLO instead of ending quietly.
-    #[test]
-    fn a_refused_client_is_reported() {
+    /// A client's end of `run` with the agent's `opts`.
+    fn client_of(opts: Options) -> (Link, thread::JoinHandle<Result<()>>) {
         let (agent_in, client_out) = std::io::pipe().unwrap();
         let (client_in, agent_out) = std::io::pipe().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let opts = Options {
-            home: home.path().into(),
-            agent: PathBuf::new(),
-            read_only: false,
-            git_env: Vec::new(),
-        };
         let agent = thread::spawn(move || run(opts, agent_in, agent_out));
         let client = Link::start(
             Config::new(true, codec::Config::default()),
@@ -1701,11 +1708,24 @@ mod tests {
             |_, _, _| Ok(()),
         )
         .unwrap();
-        let h = client.handle();
-        h.send(Job::message(&LocalMsg::Hello(LocalHello {
+        (client, agent)
+    }
+
+    fn options(home: &Path, sweep: crate::sweep::Start) -> Options {
+        Options {
+            home: home.into(),
+            agent: PathBuf::new(),
+            read_only: false,
+            git_env: Vec::new(),
+            sweep,
+        }
+    }
+
+    fn hello(tree_id: [u8; 16], decodes: Option<[u8; 32]>) -> LocalMsg<'static> {
+        LocalMsg::Hello(LocalHello {
             head: HelloHead::ours(OFFER),
             session_token: Secret::default(),
-            tree_id: [0; 16],
+            tree_id,
             cache_key: Secret::default(),
             root: NodeRef(1),
             root_attr: Attr {
@@ -1719,14 +1739,74 @@ mod tests {
                 target: b"",
             },
             journal: None,
-            decodes: Some(acola_proto::hello::Codes::of(&[0x01]).0),
+            decodes,
             store_size: None,
             fuse_queues: None,
             lanes: None,
-        })));
+        })
+    }
+
+    /// The agent reports a client it refuses at HELLO instead of ending quietly.
+    #[test]
+    fn a_refused_client_is_reported() {
+        let home = tempfile::tempdir().unwrap();
+        let (client, agent) = client_of(options(home.path(), Box::new(|_, _, _| Ok(()))));
+        let h = client.handle();
+        let decodes = Some(acola_proto::hello::Codes::of(&[0x01]).0);
+        h.send(Job::message(&hello([0; 16], decodes)));
         h.close();
         let e = agent.join().unwrap().unwrap_err().to_string();
         assert!(e.contains("needs required messages"), "{e}");
         let _ = client.join();
+    }
+
+    /// The trees each sweep was started for, in a session of tree 1 that is lost once the client
+    /// reported `deleted`.
+    fn sweeps_after_a_lost_session(home: &Path, deleted: &[u8]) -> Vec<Vec<u8>> {
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let sweeps = started.clone();
+        let (client, agent) = client_of(options(
+            home,
+            Box::new(move |_, _, trees| {
+                let ids = trees.iter().map(|id| id[0]).collect();
+                sweeps.lock().unwrap().push(ids);
+                Ok(())
+            }),
+        ));
+        let h = client.handle();
+        h.send(Job::message(&hello(
+            [1; 16],
+            acola_proto::hello::decodes::<RemoteMsg>(),
+        )));
+        h.send(Job::message(&LocalMsg::DeletedTrees(
+            acola_proto::DeletedTrees {
+                ids: deleted.iter().map(|&i| [i; 16]).collect(),
+            },
+        )));
+        h.close();
+        let _ = agent.join().unwrap();
+        let _ = client.join();
+        std::mem::take(&mut *started.lock().unwrap())
+    }
+
+    #[test]
+    fn a_sweep_starts_after_the_session_when_there_is_work() {
+        let home = tempfile::tempdir().unwrap();
+        let root = workdir::work_root(home.path());
+        for (id, days) in [(1, 9), (2, 2), (3, 0)] {
+            let (dir, _) = workdir::open_tree(&root, &[id; 16]).unwrap();
+            let used = SystemTime::now() - Duration::from_secs(days * 24 * 3600 + 60);
+            let f = std::fs::File::options().write(true).open(dir.join("used"));
+            f.unwrap().set_modified(used).unwrap();
+        }
+        let none: [Vec<u8>; 0] = [];
+        // Nothing reported; the session's own tree, one used today and an unknown one.
+        assert_eq!(sweeps_after_a_lost_session(home.path(), &[]), none);
+        assert_eq!(sweeps_after_a_lost_session(home.path(), &[1, 3, 4]), none);
+        assert_eq!(sweeps_after_a_lost_session(home.path(), &[1, 2, 3]), [[2]]);
+        // An earlier removal that did not end.
+        workdir::set_aside(&workdir::tree_dir(&root, &[3; 16]), || true).unwrap();
+        let nothing_new: [Vec<u8>; 1] = [vec![]];
+        assert_eq!(sweeps_after_a_lost_session(home.path(), &[]), nothing_new);
     }
 }

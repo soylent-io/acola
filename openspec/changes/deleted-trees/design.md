@@ -84,6 +84,7 @@
 
 - `DELETED_TREES`, client to agent, optional, class C5: a list of 16-byte ids, at most 1024 per
   message, several messages if there are more.
+- It goes on lane 0 though C5 may use the extra lanes: the agent takes only file contents there.
 - Sent only when the agent's HELLO lists its code in `decodes`, as for every optional message. No
   capability bit and no reply. An older client never sends it; an older agent never gets it.
 - A client thread started after RUN reads the registry and checks the paths; the session sends
@@ -112,7 +113,9 @@
   that ssh does not wait for it, ids on stdin.
 - It sets the reported trees aside, takes `~/.acola/sweep.lock` or ends if another sweep has it,
   and deletes `gone-*` until there is none, also those set aside meanwhile. A repository cache no
-  tree uses any more goes as with `--forget` (git-source G3).
+  tree uses any more goes as with `--forget` (git-source G3), set aside below `~/.acola/git` as a tree
+  is. A session names its cache in its tree before it fetches, so a removal at that moment keeps
+  the cache.
 - One thread at nice 19, 100 ms of deleting, then 400 ms of rest. Other builds may always be
   running on a shared host, so it is slow at all times instead of waiting for a quiet moment that
   may never come.
@@ -136,8 +139,10 @@
 
 ### C8. Short-lived trees
 
-- Nothing of their own. Test runs and temporary folders go a day after their last build. The smoke
-  suite makes most of them; it needs no cleanup of its own.
+- Nothing of their own. Test runs and temporary folders go a day after their last build.
+- The smoke suite, which makes most of them, runs with a registry of its own, so that no test
+  reports the user's deleted trees. That registry goes with the run, so the suite forgets its trees
+  at its end.
 - Rejected: no wait for trees under the temporary directory. A second rule for small trees.
 
 ## Risks / Trade-offs

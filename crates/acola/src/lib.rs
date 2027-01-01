@@ -35,7 +35,7 @@ const USAGE: &str = "usage: acola [--stats] [--trace-out FILE] [-R] [--keep-seti
        acola --drop-outputs [--ssh CMD | --connect CMD] [--agent PATH] HOST
        acola --version
        acola bench-link [--ssh CMD | --connect CMD] [--agent PATH] [--secs N] [--idle-secs N] HOST
-       acola-agent session [--read-only] | lane SOCKET | forget TREE-ID | drop-outputs TREE-ID | --bench-link | --bench-sink | --bench-source SECS
+       acola-agent session [--read-only] | lane SOCKET | forget TREE-ID | drop-outputs TREE-ID | sweep | --bench-link | --bench-sink | --bench-source SECS
        acola agent ARGS                 (as acola-agent)";
 
 /// The agent's default path on the host, relative to the login directory.
@@ -99,6 +99,7 @@ fn agent(args: &[String]) -> ExitCode {
             }
             ["forget", id] => agent_forget(id),
             ["drop-outputs", id] => agent_drop_outputs(id),
+            ["sweep"] => agent_sweep(),
             _ => return usage(),
         };
     match r {
@@ -184,6 +185,7 @@ fn agent_session(read_only: bool) -> Result<(), Box<dyn std::error::Error>> {
         agent: std::env::current_exe()?,
         read_only,
         git_env: Vec::new(),
+        sweep: Box::new(acola_remote::sweep::start),
     };
     // The lane owns fd 1 itself: closing it is the end of the stream the client waits for.
     // SAFETY: nothing else in the agent writes to stdout.
@@ -238,6 +240,14 @@ fn agent_drop_outputs(id: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `acola-agent sweep`: removes the state of the deleted trees on stdin (change deleted-trees
+/// C6).
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+fn agent_sweep() -> Result<(), Box<dyn std::error::Error>> {
+    let home = home().ok_or("HOME is not set")?;
+    Ok(acola_remote::sweep::main(&home, std::io::stdin())?)
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 const NOT_A_HOST: &str = "build hosts run Linux, FreeBSD or macOS";
 
@@ -269,6 +279,11 @@ fn agent_forget(_: &str) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 fn agent_drop_outputs(_: &str) -> Result<(), Box<dyn std::error::Error>> {
+    Err(NOT_A_HOST.into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+fn agent_sweep() -> Result<(), Box<dyn std::error::Error>> {
     Err(NOT_A_HOST.into())
 }
 
@@ -667,6 +682,10 @@ fn run_build(
                 plan: Box::new(move |c| git::plan(&root, c, &pulls, host_overlay)),
             }
         }),
+        // A registry that cannot be read was an error above already.
+        deleted: Some(Box::new(move || {
+            Registry::at(&data_dir).deleted(now).unwrap_or_default()
+        })),
     };
     let (stdout, stderr) = os::outputs()?;
     let outcome = session::run(
@@ -798,6 +817,12 @@ fn overlay_line(stat: &dyn Fn(&str) -> u64) -> Option<String> {
             "overlay: {mode}, {sent} copied back, {conflicts} conflicts, {reconciled} reconciled, {lost} lost, {failed} failed"
         )
     })
+}
+
+/// The line for the deleted trees whose state the host removes after the session (change
+/// deleted-trees C7); none for 0.
+fn deleted_line(trees: u64) -> Option<String> {
+    (trees > 0).then(|| format!("deleted trees: {trees}, their state on the host is being removed"))
 }
 
 /// The command that drops the tree's host outputs, for a failed build after a power loss of
@@ -1078,6 +1103,7 @@ fn stats_lines(
     lines.extend(pull_line(&o.stats));
     lines.extend(git_index_line(&stat));
     lines.extend(overlay_line(&stat));
+    lines.extend(deleted_line(stat("deleted_trees")));
     lines.extend(fuse_line(&o.stats));
     lines.push(match no_same_path {
         Some(why) => format!("same_path: off: {why}"),
@@ -1504,7 +1530,7 @@ mod tests {
     use super::client_path;
     use super::{
         Duration, Instant, agent_candidates, breadth_threads, clock_line, connections_line,
-        drop_outputs_hint, drop_reasons, exit_or_kill, fuse_line, fuse_queues, fuse_requests_line,
+        deleted_line, drop_outputs_hint, drop_reasons, exit_or_kill, fuse_line, fuse_queues, fuse_requests_line,
         git_index_line, install_command, overlay_line, pull_line, session, store_size,
         tree_outputs, unix_path,
     };
@@ -1705,6 +1731,15 @@ mod tests {
         assert_eq!(
             overlay_line(&refused).unwrap(),
             "overlay: off, refused by the host, 0 copied back, 0 conflicts, 0 reconciled, 0 lost, 0 failed"
+        );
+    }
+
+    #[test]
+    fn the_deleted_trees_line_only_when_some_go() {
+        assert_eq!(deleted_line(0), None);
+        assert_eq!(
+            deleted_line(3).unwrap(),
+            "deleted trees: 3, their state on the host is being removed"
         );
     }
 

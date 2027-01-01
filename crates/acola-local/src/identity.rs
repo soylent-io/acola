@@ -121,6 +121,15 @@ impl Registry {
         self.load()
     }
 
+    /// Ids of the trees whose folder is deleted at `now` (change deleted-trees C2).
+    pub fn deleted(&self, now: u64) -> io::Result<Vec<[u8; 16]>> {
+        Ok(crate::deleted::deleted(
+            &crate::deleted::Real,
+            &self.entries()?,
+            now,
+        ))
+    }
+
     fn lock(&self) -> io::Result<File> {
         platform::private_dir(&self.dir)?;
         let f = platform::private_file(OpenOptions::new().create(true).truncate(false).write(true))

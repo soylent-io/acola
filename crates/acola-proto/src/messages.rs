@@ -398,6 +398,12 @@ protocol! {
             content: u64,
             refetch: bool,
         }
+        /// Trees of the client whose folder is deleted: the agent removes the state it holds of
+        /// them (change deleted-trees C1, C4).
+        DeletedTrees {
+            /// Tree ids, at most `DELETED_TREES_MAX` in a message.
+            ids: Vec<[u8; 16]>,
+        }
         ErrReply {
             req: u64,
             /// Linux errno.
@@ -632,6 +638,7 @@ protocol! {
         /// C2 when it answers a READ, C4 when pushed (the predictor may demote it to C5).
         0x18 DATA Data(Data<'a>) [C2 | C4] required;
         0x20 PLAN Plan(Plan) [C3] required;
+        0x28 DELETED_TREES DeletedTrees(DeletedTrees) [C5] optional;
         0x38 SIGNATURE Signature(Signature<'a>) [C4] optional;
         0x39 DELTA_END DeltaEnd(DeltaEnd) [C0] optional;
         /// Codes 0x50 and up: change git-source.

@@ -25,6 +25,8 @@ pub mod samepath;
 pub mod staging;
 pub mod store;
 pub mod stream;
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+pub mod sweep;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod union;
 pub mod workdir;

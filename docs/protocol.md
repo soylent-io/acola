@@ -113,7 +113,7 @@ Strictly ordered within a direction. Within a class: shortest remaining first, t
 | C2L | yes |  | demand data too large to send whole: DATA answering a READ, paced, cut into bulk frames with PACED_READS (separate-flows F5) |
 | C3 | yes | DIR, PLAN | predicted metadata: cheapest bytes, highest hit value |
 | C4 | yes | DATA, SIGNATURE | predicted data within the horizon (D12) |
-| C5 | yes |  | speculative: pushes below the confidence threshold, only into idle bandwidth; the predictor demotes C4 pushes here |
+| C5 | yes | DELETED_TREES | speculative: pushes below the confidence threshold, only into idle bandwidth; the predictor demotes C4 pushes here |
 | U0 |  | HELLO, ACK, PING, PONG, BYE, AUTH, EXIT, PLAIN, CRED_NEEDED, COMMIT | control |
 | U1 |  | IO, GETDIR, LOOKUP, GETATTR, READ, PROMOTE, VALIDATE | demand: a process is blocked, or the user watches its output (D21) |
 | U2 |  | TOUCH, HAVE, DECLINE | hints: steer pushes; worthless when late, harmless when lost |
@@ -143,6 +143,7 @@ Strictly ordered within a direction. Within a class: shortest remaining first, t
 | `0x14` | ERR | C1 | `ErrReply` | yes |
 | `0x18` | DATA | C2 or C4 | `Data` | yes |
 | `0x20` | PLAN | C3 | `Plan` | yes |
+| `0x28` | DELETED_TREES | C5 | `DeletedTrees` | no |
 | `0x38` | SIGNATURE | C4 | `Signature` | no |
 | `0x39` | DELTA_END | C0 | `DeltaEnd` | no |
 | `0x50` | GIT | C0 | `GitSource` | no |
@@ -382,6 +383,16 @@ Class C3, body `Plan`.
 | Field | Encoding | Notes |
 |---|---|---|
 | `items` | list of [`PlanItem`](#planitem) |  |
+
+### 0x28 DELETED_TREES
+
+Trees of the client whose folder is deleted: the agent removes the state it holds of them (change deleted-trees C1, C4).
+
+Class C5, body `DeletedTrees`.
+
+| Field | Encoding | Notes |
+|---|---|---|
+| `ids` | list of [u8; 16] | Tree ids, at most `DELETED_TREES_MAX` in a message. |
 
 ### 0x38 SIGNATURE
 

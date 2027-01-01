@@ -318,15 +318,21 @@ fn no_access(server: &str, rejected: bool) -> String {
 /// The exclusive lock at `path`, held until dropped; none when `wait` is false and another
 /// holds it.
 fn lock(path: &Path, wait: bool) -> io::Result<Option<Lock>> {
-    let f = crate::workdir::open_lock_at(path)?;
-    if wait {
-        f.lock()?;
-        return Ok(Some(f));
-    }
-    match f.try_lock() {
-        Ok(()) => Ok(Some(f)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(e),
+    loop {
+        let f = crate::workdir::open_lock_at(path)?;
+        if wait {
+            f.lock()?;
+        } else {
+            match f.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        // The cache's removal takes the lock file with it: lock the new one.
+        if crate::workdir::same_file(&f, path)? {
+            return Ok(Some(f));
+        }
     }
 }
 
@@ -600,6 +606,11 @@ pub fn prepare(
     // Dropped, and the credential with it, when this returns.
     let mut creds = Creds::new(server, asker);
     let cache = Cache::open(home, url).map_err(|e| format!("git cache: {e}"))?;
+    // Before the fetch: the removal of another tree keeps the cache from here on.
+    if uses_of(work).as_deref() != Some(&cache_name(url)) {
+        fs::write(work.join(USES), format!("{} fetching\n", cache_name(url)))
+            .map_err(|e| format!("{USES}: {e}"))?;
+    }
     let fetched = cache.fetch(git, url, rev, &mut creds)?;
     let hash = fetched.hash.clone();
     // No `.gitmodules`: no output.
@@ -773,22 +784,41 @@ pub fn expire_all(git: &Git, home: &Path, now: SystemTime) {
 /// After `acola --forget` removed the tree at `work`, which used `uses`: its repository's cache
 /// goes too when no other tree uses it (spec "Fetched source at rest").
 pub fn forget_cache(home: &Path, uses: Option<String>) -> io::Result<()> {
-    let Some(name) = uses else {
-        return Ok(());
-    };
-    if name.contains('/') || !name.ends_with(".git") || in_use(home).contains_key(&name) {
-        return Ok(());
+    match set_cache_aside(home, uses)? {
+        Some(gone) => crate::workdir::delete_gone(&gone, &mut || ()),
+        None => Ok(()),
     }
+}
+
+/// Renames the cache `uses` names for deletion, as a tree is (change deleted-trees C5), when no
+/// tree uses it.
+pub(crate) fn set_cache_aside(home: &Path, uses: Option<String>) -> io::Result<Option<PathBuf>> {
+    let Some(name) = uses else {
+        return Ok(None);
+    };
+    let Some(id) = name
+        .strip_suffix(".git")
+        .filter(|n| crate::workdir::is_tree_id(n))
+    else {
+        return Ok(None);
+    };
     let cache = Cache {
         dir: cache_root(home).join(&name),
     };
-    let _lock = lock(&cache.lock_path(), true)?;
-    match fs::remove_dir_all(&cache.dir) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+    if in_use(home).contains_key(&name) || !cache.dir.is_dir() {
+        return Ok(None);
     }
+    let _lock = lock(&cache.lock_path(), true)?;
+    // Again under the lock: a session names its cache before it fetches.
+    if in_use(home).contains_key(&name) {
+        return Ok(None);
+    }
+    let gone = match crate::workdir::rename_gone(&cache.dir, id) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        r => Some(r?),
+    };
     let _ = fs::remove_file(cache.lock_path());
-    Ok(())
+    Ok(gone)
 }
 
 /// The cache the tree at `work` uses, read before the tree is removed.

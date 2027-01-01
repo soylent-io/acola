@@ -96,7 +96,7 @@ fn code(table: &[docs::MessageInfo], name: &str) -> u8 {
 fn design_messages_present() {
     // design.md "Messages", both tables, and delta-copy-back's.
     let local = "HELLO RUN SIGNAL CONNECT AUTH CACHE_DELTA DIR ENTRY ATTR DATA PLAN INVAL VALID \
-                 APPLIED ERR ACK PING PONG BYE SIGNATURE DELTA_END GIT CRED";
+                 APPLIED ERR ACK PING PONG BYE SIGNATURE DELTA_END GIT CRED DELETED_TREES";
     let remote = "HELLO AUTH IO GETDIR LOOKUP GETATTR READ PROMOTE VALIDATE TOUCH HAVE DECLINE \
                   CREATE MKDIR SYMLINK LINK UNLINK RMDIR RENAME SETATTR CLOSE_WRITE WDATA EXIT \
                   PLAIN ACK PING PONG BYE DELTA CRED_NEEDED COMMIT";
