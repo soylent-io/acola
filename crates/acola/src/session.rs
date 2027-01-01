@@ -5,7 +5,6 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, LineWriter, Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
@@ -16,6 +15,7 @@ use acola_link::io::Link;
 use acola_link::lane::Config;
 use acola_link::lanes::Router;
 use acola_link::{DataOut, Error, Job, Result, codec};
+use acola_local::platform::{self, name_bytes, path_bytes};
 use acola_local::serve::Reply;
 use acola_local::{Applier, Breadth, Failure, Op, Pool, Request, Transport, TreeEntry};
 use acola_local::{Tree, breadth, push_path, root_attr};
@@ -849,40 +849,34 @@ fn run_with(
         }
     }
     let cwd = push_path(&p.tree, &*served, &p.cwd)?;
-    let argv: Vec<&[u8]> = p.argv.iter().map(|a| a.as_bytes()).collect();
-    let env = p
-        .env
-        .iter()
-        .map(|(k, v)| EnvVar {
-            name: k.as_bytes(),
-            value: v.as_bytes(),
-        })
+    let argv: Vec<_> = p.argv.iter().map(|a| name_bytes(a)).collect();
+    let env: Vec<_> = (p.env.iter())
+        .map(|(k, v)| (name_bytes(k), name_bytes(v)))
         .collect();
+    let same_path = p.same_path.as_deref().map(path_bytes);
+    let output_dirs: Vec<_> = p.outputs.dirs.iter().map(|d| path_bytes(d)).collect();
     let pull_text: Vec<(String, PullKind)> = (p.pull_files.iter())
         .map(|f| (f.text(), pull_kind(f.kind)))
         .collect();
     let started = Instant::now();
     if lock(&shared.state).exit.is_none() {
         out.send(&LocalMsg::Run(Run {
-            argv,
+            argv: argv.iter().map(|a| &a[..]).collect(),
             cwd,
-            env,
+            env: (env.iter())
+                .map(|(name, value)| EnvVar { name, value })
+                .collect(),
             umask: Some(p.umask),
             log_waits: p.log_waits.then_some(true),
             git_index: p.git_index,
-            same_path: p.same_path.as_ref().map(|s| s.as_os_str().as_bytes()),
+            same_path: same_path.as_deref(),
             same_path_explicit: p.same_path_explicit.then_some(true),
             host_overlay: p.host_overlay.then_some(true),
             // Sent whenever `.acola` loaded: it tells the agent this client sends its outputs.
             overlay: p.outputs.known.then_some(p.outputs.overlay),
             overlay_explicit: p.outputs.overlay_explicit.then_some(true),
-            outputs: (!p.outputs.dirs.is_empty()).then(|| {
-                p.outputs
-                    .dirs
-                    .iter()
-                    .map(|d| d.as_os_str().as_bytes())
-                    .collect()
-            }),
+            outputs: (!output_dirs.is_empty())
+                .then(|| output_dirs.iter().map(|d| &d[..]).collect()),
             output_globs: (!p.outputs.globs.is_empty())
                 .then(|| p.outputs.globs.iter().map(|g| g.as_bytes()).collect()),
             pull_files: (!pull_text.is_empty()).then(|| {
@@ -998,7 +992,7 @@ fn run_with(
         Some(a) => a.finish().to_vec(),
         None => vec![Failure {
             seq: 0,
-            errno: libc::EIO as u32,
+            errno: platform::linux_errno(&platform::err(platform::errno::EIO)),
             detail: "applying the results: the applier thread panicked".into(),
             kept: false,
         }],
@@ -1324,7 +1318,8 @@ fn confirms(durable: bool, plain_after: u64, failures: &[Failure]) -> bool {
     !durable || failures.iter().all(|f| f.kept || f.seq > plain_after)
 }
 
-#[cfg(test)]
+// On socket pairs.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use acola_link::io::Handle;

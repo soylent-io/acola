@@ -4,7 +4,7 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use acola_link::settings::GitSettings;
 use zeroize::Zeroizing;
@@ -170,8 +170,7 @@ impl Runner for Processes {
         env: &[(&str, &str)],
         input: &[u8],
     ) -> io::Result<Option<Vec<u8>>> {
-        let mut child = Command::new(argv[0])
-            .args(&argv[1..])
+        let mut child = crate::os::command(argv)
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -209,8 +208,9 @@ pub fn credential(
     runner: &dyn Runner,
 ) -> Result<Option<Login>, String> {
     if let Some(cmd) = &settings.credential_command {
+        let [shell, option] = crate::os::SHELL;
         let out = runner
-            .run(&["sh", "-c", cmd], &[], b"")
+            .run(&[shell, option, cmd], &[], b"")
             .map_err(|e| format!("credential_command for {server}: {e}"))?
             .ok_or_else(|| format!("credential_command for {server} failed"))?;
         let out = Zeroizing::new(out);
@@ -234,6 +234,24 @@ pub fn credential(
         .run(&["git", "credential", "fill"], &env, input.as_bytes())
         .map_err(|e| format!("git credential fill: {e}"))?;
     Ok(out.map(Zeroizing::new).and_then(|o| parse_fill(&o)))
+}
+
+/// What to say of a checkout git gave CRLF line ends (change windows-client W8), once per tree:
+/// `warned` is made then.
+pub fn crlf_warning(root: &Path, warned: &Path, runner: &dyn Runner) -> Option<String> {
+    if warned.exists() || acola_local::git_top(root).is_none() {
+        return None;
+    }
+    let argv = ["git", "-C", root.to_str()?, "config", "core.autocrlf"];
+    let set = runner.run(&argv, &[], b"").ok()??;
+    if !set.trim_ascii().eq_ignore_ascii_case(b"true") {
+        return None;
+    }
+    let _ = std::fs::write(warned, "");
+    Some(
+        "git's core.autocrlf is true: this checkout may have CRLF line ends, which scripts and tools on the build host may not take (core.autocrlf=input and a new checkout give LF)"
+            .into(),
+    )
 }
 
 /// What COMMIT said of the commit.
@@ -410,7 +428,8 @@ mod tests {
             (&l.user[..], &l.secret[..]),
             (&b"x-access-token"[..], &b"tok123"[..])
         );
-        assert_eq!(f.ran.borrow()[0], "sh -c gh auth token [] ");
+        let shell = crate::os::SHELL.join(" ");
+        assert_eq!(f.ran.borrow()[0], format!("{shell} gh auth token [] "));
         assert_eq!(format!("{l:?}"), "Login(<hidden>)");
         let empty = Fake {
             out: Some(b"\n".to_vec()),
@@ -455,6 +474,26 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn crlf_line_ends_are_warned_of_once() {
+        let d = tempfile::tempdir().unwrap();
+        let warned = d.path().join("warned");
+        let git = |out: &[u8]| Fake {
+            out: Some(out.to_vec()),
+            ..Default::default()
+        };
+        // No repository here: git is not asked.
+        let f = git(b"true\n");
+        assert_eq!(crlf_warning(d.path(), &warned, &f), None);
+        assert!(f.ran.borrow().is_empty());
+        std::fs::create_dir(d.path().join(".git")).unwrap();
+        assert_eq!(crlf_warning(d.path(), &warned, &git(b"input\n")), None);
+        assert_eq!(crlf_warning(d.path(), &warned, &Fake::default()), None);
+        let text = crlf_warning(d.path(), &warned, &git(b"true\r\n")).unwrap();
+        assert!(text.contains("core.autocrlf"), "{text}");
+        assert_eq!(crlf_warning(d.path(), &warned, &git(b"true\n")), None);
     }
 
     #[test]

@@ -19,6 +19,7 @@
 //! breadth = false                     # no listings pushed ahead (native-protocol D12)
 //! git_index = false                   # git indexes as they are on the client (git-index GI6)
 //! push_files = ["**/Kconfig*", "!scripts/**"]  # contents pushed with their listing (D12)
+//! exec = ["tools/*.sh"]               # executable files of a Windows client, beside git's
 //!
 //! [preset.cargo]                       # each key replaces the preset's own; vars merge
 //! pull_files = ["!target/", "!target-alt/"]
@@ -87,6 +88,11 @@ pub struct Config {
     /// file below it.
     #[serde(default)]
     pub push_files: Vec<String>,
+    /// Files that are executable on the build host though Windows has no such bit and git's index
+    /// does not say so (change windows-client W4): patterns like `push_files`'. Other clients
+    /// take the files' own modes.
+    #[serde(default)]
+    pub exec: Vec<String>,
 }
 
 /// Keys `.acola` no longer takes, and what replaced them: added to the unknown key's error.
@@ -123,11 +129,11 @@ pub struct PresetOverride {
     pub vars: BTreeMap<String, String>,
 }
 
-/// `push_files` compiled ([`Patterns`]).
+/// `push_files` or `exec` compiled ([`Patterns`]).
 #[derive(Clone, Debug)]
-pub struct PushFiles(Patterns);
+pub struct PathPatterns(Patterns);
 
-impl PushFiles {
+impl PathPatterns {
     /// Whether `path`, relative to the tree root, is named: by the last entry that names it or
     /// a directory above it.
     pub fn matches(&self, path: &Path) -> bool {
@@ -147,8 +153,8 @@ impl PushFiles {
     }
 
     /// One pattern compiled, as `push_files` would compile it.
-    pub(crate) fn of(pattern: &str) -> Result<PushFiles, Error> {
-        Patterns::new([entry(pattern)]).map(PushFiles)
+    pub(crate) fn of(pattern: &str) -> Result<PathPatterns, Error> {
+        Patterns::new([entry(pattern)]).map(PathPatterns)
     }
 }
 
@@ -284,6 +290,7 @@ impl Config {
             }
         }
         self.push_files()?;
+        self.exec()?;
         for o in self.preset.values() {
             if let Some(l) = &o.pull_files {
                 check_rules(l)?;
@@ -293,14 +300,13 @@ impl Config {
     }
 
     /// The matcher of `push_files`; None when it is empty.
-    pub fn push_files(&self) -> Result<Option<PushFiles>, Error> {
-        if self.push_files.is_empty() {
-            return Ok(None);
-        }
-        for p in &self.push_files {
-            relative("push_files", p.strip_prefix('!').unwrap_or(p))?;
-        }
-        Patterns::new(self.push_files.iter().map(|p| entry(p))).map(|p| Some(PushFiles(p)))
+    pub fn push_files(&self) -> Result<Option<PathPatterns>, Error> {
+        patterns("push_files", &self.push_files)
+    }
+
+    /// The matcher of `exec`; None when it is empty.
+    pub fn exec(&self) -> Result<Option<PathPatterns>, Error> {
+        patterns("exec", &self.exec)
     }
 
     /// The tree's settings over the host's.
@@ -313,6 +319,16 @@ impl Config {
             store_fallback: pick(self, host, |c| c.output_store_fallback).unwrap_or_default(),
         }
     }
+}
+
+fn patterns(key: &str, list: &[String]) -> Result<Option<PathPatterns>, Error> {
+    if list.is_empty() {
+        return Ok(None);
+    }
+    for p in list {
+        relative(key, p.strip_prefix('!').unwrap_or(p))?;
+    }
+    Patterns::new(list.iter().map(|p| entry(p))).map(|p| Some(PathPatterns(p)))
 }
 
 fn check_rules(list: &PullList) -> Result<(), Error> {

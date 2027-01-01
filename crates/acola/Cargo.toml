@@ -17,9 +17,16 @@ acola-proto.workspace = true
 acola-link.workspace = true
 acola-local.workspace = true
 acola-tools.workspace = true
-libc.workspace = true
 aws-lc-rs.workspace = true
 zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Its assembler is rarely at hand on Windows.
+aws-lc-rs = { workspace = true, features = ["prebuilt-nasm"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies]
 acola-remote.workspace = true

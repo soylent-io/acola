@@ -3,7 +3,6 @@
 
 use std::ffi::OsStr;
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -105,25 +104,26 @@ fn download(tmp: &Path, base: &str, name: &str, zip: bool, fetch: &dyn Fetch) ->
     }
     let member = format!("{name}/acola");
     let (p, m) = (path.as_os_str(), OsStr::new(&member));
-    let (tool, args) = match zip {
+    let (tool, args) = match zip && crate::os::HAS_UNZIP {
         true => (
-            "unzip",
+            PathBuf::from("unzip"),
             [OsStr::new("-q"), p, m, OsStr::new("-d"), tmp.as_os_str()],
         ),
         false => (
-            "tar",
+            crate::os::tar(),
             [OsStr::new("-xzf"), p, OsStr::new("-C"), tmp.as_os_str(), m],
         ),
     };
-    let status = (Command::new(tool).args(args).status()).map_err(|e| format!("{tool}: {e}"))?;
+    let shown = tool.display();
+    let status = (Command::new(&tool).args(args).status()).map_err(|e| format!("{shown}: {e}"))?;
     if !status.success() {
-        return Err(format!("{tool}: {archive}: no {member} ({status})").into());
+        return Err(format!("{shown}: {archive}: no {member} ({status})").into());
     }
     let bin = tmp.join(&member);
     if !std::fs::symlink_metadata(&bin)?.is_file() {
         return Err(format!("{archive}: {member} is not a regular file").into());
     }
-    std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o755))?;
+    crate::os::make_executable(&bin)?;
     Ok(bin)
 }
 
@@ -157,6 +157,7 @@ mod tests {
         std::fs::create_dir_all(stage.join(name)).unwrap();
         let bin = stage.join(name).join("acola");
         if agent.is_empty() {
+            #[cfg(unix)]
             std::os::unix::fs::symlink("/etc/hosts", bin).unwrap();
         } else {
             std::fs::write(bin, agent).unwrap();
@@ -216,8 +217,12 @@ mod tests {
         let cache = home.path().join(".acola/agents/1.2.3");
         assert_eq!(got, cache.join("acola-linux-x86_64"));
         assert_eq!(std::fs::read(&got).unwrap(), b"agent");
-        let mode = got.metadata().unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o755);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = got.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
         assert_eq!(
             *r.urls.borrow(),
             [
@@ -267,6 +272,7 @@ mod tests {
         assert!(entries(&home.path().join(".acola/agents/1.2.3")).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_agent_that_is_not_a_regular_file_fails() {
         let r = release(b"", None);

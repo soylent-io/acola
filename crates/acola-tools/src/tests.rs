@@ -720,11 +720,22 @@ fn push_files_refuses_bad_patterns() {
     assert!(e.0.contains("push_files"), "{e}");
 }
 
+#[test]
+fn exec_patterns() {
+    let c = Config::parse(r#"exec = ["tools/*.sh", "gradlew"]"#).unwrap();
+    let m = c.exec().unwrap().unwrap();
+    assert!(m.matches(Path::new("tools/a.sh")) && m.matches(Path::new("gradlew")));
+    assert!(!m.matches(Path::new("tools/a.txt")));
+    assert!(Config::default().exec().unwrap().is_none());
+    let e = Config::parse(r#"exec = ["../x"]"#).unwrap_err();
+    assert!(e.0.contains("exec"), "{e}");
+}
+
 mod hints {
     use std::path::PathBuf;
 
     use crate::hints::{Context, Input, Report, Wait, analyse};
-    use crate::{Config, PushFiles};
+    use crate::{Config, PathPatterns};
 
     const RTT: u64 = 113_000;
 
@@ -788,8 +799,8 @@ mod hints {
             c.push_files().unwrap().unwrap()
         };
         // A matching directory names every file below it.
-        let names = |m: &PushFiles, p: &std::path::Path| p.ancestors().any(|a| m.matches(a));
-        let mut before: Vec<PushFiles> = input.pushed.into_iter().cloned().collect();
+        let names = |m: &PathPatterns, p: &std::path::Path| p.ancestors().any(|a| m.matches(a));
+        let mut before: Vec<PathPatterns> = input.pushed.into_iter().cloned().collect();
         for h in &report.hints {
             let m = matcher(&h.pattern);
             let (n, bytes) = input

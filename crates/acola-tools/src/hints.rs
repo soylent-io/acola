@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Sub;
 use std::path::{Path, PathBuf};
 
-use crate::PushFiles;
+use crate::PathPatterns;
 
 /// A wait of the build on the link.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +26,7 @@ pub struct Input<'a> {
     /// The tree's regular files with their sizes, relative to the root.
     pub files: &'a [(PathBuf, u64)],
     /// `.acola`'s `push_files`: files it names are pushed already.
-    pub pushed: Option<&'a PushFiles>,
+    pub pushed: Option<&'a PathPatterns>,
     /// The link's rate to the agent, bytes per second.
     pub rate: Option<f64>,
     /// The build's time.
@@ -229,12 +229,12 @@ fn candidates(path: &str) -> Vec<Candidate<'_>> {
 /// Whether `push_files` names a path or a directory above it, remembering each directory's
 /// deciding entry.
 struct Named<'a> {
-    pushed: Option<&'a PushFiles>,
+    pushed: Option<&'a PathPatterns>,
     dirs: HashMap<&'a str, Option<usize>>,
 }
 
 impl<'a> Named<'a> {
-    fn new(pushed: Option<&'a PushFiles>) -> Named<'a> {
+    fn new(pushed: Option<&'a PathPatterns>) -> Named<'a> {
         Named {
             pushed,
             dirs: HashMap::new(),
@@ -249,12 +249,12 @@ impl<'a> Named<'a> {
     }
 
     /// The last entry that names `path` or a directory above it.
-    fn last(&mut self, p: &PushFiles, path: &'a str) -> Option<usize> {
+    fn last(&mut self, p: &PathPatterns, path: &'a str) -> Option<usize> {
         let above = dir_name(path).0.and_then(|d| self.dir(p, d));
         p.last(Path::new(path), above)
     }
 
-    fn dir(&mut self, p: &PushFiles, dir: &'a str) -> Option<usize> {
+    fn dir(&mut self, p: &PathPatterns, dir: &'a str) -> Option<usize> {
         if let Some(&n) = self.dirs.get(dir) {
             return n;
         }
@@ -407,7 +407,7 @@ fn exact<'a>(
     costs: &Costs<'a>,
     chosen: &HashSet<&'a str>,
 ) -> Option<(Cost, Vec<&'a str>)> {
-    let p = PushFiles::of(&c.pattern()).ok()?;
+    let p = PathPatterns::of(&c.pattern()).ok()?;
     let mut by = Named::new(Some(&p));
     let mut cost = Cost::default();
     let mut pushes = Vec::new();

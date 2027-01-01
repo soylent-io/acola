@@ -3,6 +3,7 @@
 
 mod git;
 mod lanes;
+mod os;
 mod queue;
 mod release;
 mod session;
@@ -13,7 +14,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use acola_link::bench;
@@ -21,9 +21,12 @@ use acola_link::cipher::HostCpus;
 use acola_link::settings;
 use acola_link::ssh::{self, Launcher};
 use acola_link::words;
+use acola_local::exec::{Executables, Names};
+use acola_local::platform::{self, home_dir as home};
 use acola_local::{Registry, Tree, tree_root};
-use acola_proto::{ItemKind, NodeRef, SigNum};
+use acola_proto::{ItemKind, NodeRef};
 use acola_tools::hints;
+use os::{catch_signals, pending_signal, raw_stdout, umask};
 
 const USAGE: &str = "usage: acola [--stats] [--trace-out FILE] [-R] [--keep-setid] [--lanes N] [--ssh CMD | --connect CMD] [--agent PATH] HOST [--] CMD [ARG...]
        acola --git REPO@REV [--out DIR] [--pull PATTERN]... [OPTIONS] HOST [--] CMD [ARG...]
@@ -64,18 +67,6 @@ fn usage() -> ExitCode {
 pub fn fail(prog: &str, e: impl std::fmt::Display) -> ExitCode {
     let _ = writeln!(std::io::stderr(), "{prog}: {e}");
     ExitCode::from(255)
-}
-
-/// Stdout without `Stdout`'s line buffering, which would split binary writes at each newline.
-fn raw_stdout() -> std::io::Result<std::fs::File> {
-    use std::os::fd::AsFd;
-    Ok(std::io::stdout().as_fd().try_clone_to_owned()?.into())
-}
-
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
 }
 
 /// `acola-agent`: the host's side.
@@ -189,7 +180,7 @@ fn output_dir_lines(dirs: &[PathBuf]) -> Result<String, String> {
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 fn agent_session(read_only: bool) -> Result<(), Box<dyn std::error::Error>> {
     let opts = acola_remote::agent::Options {
-        home: home().ok_or("HOME is not set")?,
+        home: home()?,
         agent: std::env::current_exe()?,
         read_only,
         git_env: Vec::new(),
@@ -229,7 +220,7 @@ fn agent_exec(argv: &[OsString]) -> ExitCode {
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 fn agent_forget(id: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let home = home().ok_or("HOME is not set")?;
+    let home = home()?;
     if !acola_remote::agent::forget(&home, id)? {
         eprintln!("acola-agent: no state for tree {id}");
     }
@@ -238,7 +229,7 @@ fn agent_forget(id: &str) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 fn agent_drop_outputs(id: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let home = home().ok_or("HOME is not set")?;
+    let home = home()?;
     if acola_remote::agent::drop_outputs(&home, id)? {
         println!("dropped the host outputs of tree {id}");
     } else {
@@ -353,40 +344,6 @@ fn run_remote(
     Ok(())
 }
 
-static PENDING: AtomicI32 = AtomicI32::new(0);
-
-/// The process's umask. Reading it sets it for a moment, so this runs while acola has one
-/// thread.
-fn umask() -> u32 {
-    // SAFETY: umask has no preconditions; the old value is put back at once.
-    let m = unsafe { libc::umask(0o022) };
-    // SAFETY: as above.
-    unsafe { libc::umask(m) };
-    #[allow(clippy::useless_conversion, reason = "mode_t is u16 on macOS")]
-    u32::from(m)
-}
-
-extern "C" fn on_signal(sig: libc::c_int) {
-    PENDING.store(sig, Ordering::SeqCst);
-}
-
-/// Ctrl-C, SIGTERM and SIGHUP are forwarded to the build (D21).
-fn catch_signals() {
-    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: the handler only stores to an atomic.
-        unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
-    }
-}
-
-fn pending_signal() -> Option<SigNum> {
-    match PENDING.swap(0, Ordering::SeqCst) {
-        libc::SIGINT => Some(SigNum::Int),
-        libc::SIGTERM => Some(SigNum::Term),
-        libc::SIGHUP => Some(SigNum::Hup),
-        _ => None,
-    }
-}
-
 /// The options of `acola HOST CMD` that shape the run.
 #[derive(Default)]
 struct RunOptions {
@@ -486,16 +443,30 @@ pub fn run_on(host: &str, argv: &[OsString]) -> ExitCode {
 
 fn build(host: &str, reach: &Reach, argv: &[OsString], opts: RunOptions) -> ExitCode {
     // Copy-back and pulls write many files at once; a shell may start at 256.
-    if let Err(e) = acola_remote::platform::raise_nofile() {
+    if let Err(e) = os::raise_nofile() {
         eprintln!("acola: open files limit: {e}");
     }
-    let Some(home) = home() else {
-        return fail("acola", "HOME is not set");
+    let home = match home() {
+        Ok(h) => h,
+        Err(e) => return fail("acola", e),
     };
     match run_build(&home, host, reach, argv, opts) {
         Ok(code) => ExitCode::from(code),
         Err(e) => fail("acola", e),
     }
+}
+
+/// The local tree, with the files that are executable where the system does not say (change
+/// windows-client W4).
+fn open_tree(root: &Path, config: &acola_tools::Config) -> std::io::Result<Tree> {
+    let tree = Tree::open(root)?;
+    if platform::EXEC_BIT {
+        return Ok(tree);
+    }
+    // The agent reports an invalid `exec`.
+    let names = config.exec().ok().flatten();
+    let names = names.map(|n| -> Names { Box::new(move |p: &Path| n.matches(p)) });
+    Ok(tree.with_executables(Executables::new(root, names)))
 }
 
 fn run_build(
@@ -532,7 +503,6 @@ fn run_build(
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let entry = Registry::at(&data_dir).identify(&root, now)?;
-    let tree = Arc::new(Tree::open(&root)?);
     // A connection of the session's own (separate-flows F1); with every slot held, slot 0's
     // master, shared.
     let shared = reach.launcher(home, host)?;
@@ -545,6 +515,7 @@ fn run_build(
     };
     let tree_config_ok = tree_config.is_ok() && source.is_none();
     let tree_config = tree_config.ok().flatten().unwrap_or_default();
+    let tree = Arc::new(open_tree(&root, &tree_config)?);
     let settings_file = settings::Config::load(&settings::config_path(home))?;
     let host_config = settings_file.host(host);
     // Nothing of a results directory is worth pushing.
@@ -567,10 +538,16 @@ fn run_build(
         bulk.iter().filter_map(Launcher::slot).collect::<Vec<_>>(),
     );
     let same_path_set = tree_config.same_path.or(host_config.same_path);
-    let same_path = same_path_set
-        .unwrap_or(true)
-        .then(|| client_path(&root))
+    // None when turned off, else the path or why the build host cannot have it.
+    let same_path = (same_path_set != Some(false))
+        .then(|| client_path(&root).map(unix_path))
         .transpose()?;
+    let no_same_path = same_path.as_ref().and_then(|p| p.as_ref().err()).cloned();
+    let same_path_wanted = same_path_set == Some(true) && no_same_path.is_none();
+    // Without the setting only `--stats` says so.
+    if let (Some(true), Some(why)) = (same_path_set, &no_same_path) {
+        eprintln!("acola: same_path is off: {why}");
+    }
     // The agent reports an invalid `push_files`; here it only means none. The hints leave out
     // what it names even with the walk off.
     let push_files = tree_config.push_files().ok().flatten();
@@ -621,6 +598,16 @@ fn run_build(
             "session"
         },
     );
+    // It runs git, which nothing waits for.
+    if os::CRLF_CHECKOUTS && source.is_none() {
+        let root = root.clone();
+        let warned = data_dir.join(format!("crlf-{}", entry.id_hex()));
+        std::thread::spawn(move || {
+            if let Some(text) = git::crlf_warning(&root, &warned, &git::Processes) {
+                eprintln!("acola: {text}");
+            }
+        });
+    }
     let mut child = launcher.spawn(&remote, ssh::Terminal::Session)?;
     catch_signals();
     let params = session::Params {
@@ -645,8 +632,8 @@ fn run_build(
         fuse_queues,
         git_index: tree_config.git_index,
         lanes,
-        same_path,
-        same_path_explicit: same_path_set == Some(true),
+        same_path: same_path.and_then(Result::ok),
+        same_path_explicit: same_path_wanted,
         host_overlay: host_config.overlay == Some(true),
         // The bulk lanes' own connections (separate-flows F2), brought up once the agent has
         // answered, a few at a time over all sessions: sshd drops logins when too many come at
@@ -681,12 +668,13 @@ fn run_build(
             }
         }),
     };
+    let (stdout, stderr) = os::outputs()?;
     let outcome = session::run(
         params,
         child.stdout,
         child.stdin,
-        Box::new(raw_stdout()?),
-        Box::new(std::io::stderr()),
+        stdout,
+        stderr,
         pending_signal,
     )?;
     if outcome.gave_up {
@@ -712,7 +700,7 @@ fn run_build(
     if let session::End::Refused(why) = &outcome.end {
         let _ = writeln!(err, "acola: {why}");
     }
-    if same_path_set == Some(true)
+    if same_path_wanted
         && matches!(outcome.end, session::End::Exit { .. })
         && same_path_got(&outcome.stats).is_none()
     {
@@ -738,7 +726,7 @@ fn run_build(
         }
     }
     if stats {
-        let mut lines = stats_lines(&outcome, &launcher);
+        let mut lines = stats_lines(&outcome, &launcher, no_same_path.as_deref());
         lines.insert(1, connections_line(launcher.transport(), slots));
         if let Some(b) = &outcome.built {
             lines.insert(0, git::stats_line(b));
@@ -894,7 +882,7 @@ fn exit_or_kill(child: &mut std::process::Child, t: Duration, stop: impl Fn() ->
 fn push_hints(
     o: &session::Outcome,
     tree: &Tree,
-    pushed: Option<&acola_tools::PushFiles>,
+    pushed: Option<&acola_tools::PathPatterns>,
     output_dirs: &[PathBuf],
 ) -> Option<(Vec<hints::Wait>, hints::Report)> {
     // A file read in pieces waits once per piece: each node is resolved once.
@@ -952,7 +940,7 @@ fn drop_reasons(stat: impl Fn(&str) -> u64) -> String {
 }
 
 /// `push_files` for the walk.
-struct Pushed(acola_tools::PushFiles);
+struct Pushed(acola_tools::PathPatterns);
 
 impl acola_local::breadth::Named for Pushed {
     fn last(&self, path: &Path, above: Option<usize>) -> Option<usize> {
@@ -998,7 +986,11 @@ fn connections_line(transport: &str, (zero, bulk): (Option<u32>, Vec<u32>)) -> S
 }
 
 /// `--stats` (D15), for stderr after the build's output.
-fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
+fn stats_lines(
+    o: &session::Outcome,
+    launcher: &Launcher,
+    no_same_path: Option<&str>,
+) -> Vec<String> {
     let stat = |name: &str| o.stat(name);
     let transport = launcher.transport();
     let cipher = launcher.cipher().unwrap_or_else(|| "-".into());
@@ -1087,10 +1079,13 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
     lines.extend(git_index_line(&stat));
     lines.extend(overlay_line(&stat));
     lines.extend(fuse_line(&o.stats));
-    lines.push(format!(
-        "same_path: {}",
-        same_path_got(&o.stats).unwrap_or("off: not reported by the agent")
-    ));
+    lines.push(match no_same_path {
+        Some(why) => format!("same_path: off: {why}"),
+        None => format!(
+            "same_path: {}",
+            same_path_got(&o.stats).unwrap_or("off: not reported by the agent")
+        ),
+    });
     lines.extend(fuse_requests_line(&o.stats, o.elapsed));
     for c in &o.classes {
         lines.push(format!(
@@ -1105,6 +1100,18 @@ fn stats_lines(o: &session::Outcome, launcher: &Launcher) -> Vec<String> {
 /// `getcwd` gives it, with the spelling stored on disk on a case-insensitive volume.
 fn client_path(root: &Path) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(root)
+}
+
+/// `path` if a build host can have it: not one of Windows (same-path P2).
+fn unix_path(path: PathBuf) -> Result<PathBuf, String> {
+    if path.to_string_lossy().starts_with('/') {
+        return Ok(path);
+    }
+    let shown = platform::plain_path(&path);
+    Err(format!(
+        "{} cannot be a path on the build host",
+        shown.display()
+    ))
 }
 
 /// What the build got for the client's path (change same-path), as the agent's `same_path`
@@ -1218,7 +1225,7 @@ fn host_agent(
         return Ok(p);
     }
     let version = env!("CARGO_PKG_VERSION");
-    let home = home().ok_or("HOME is not set")?;
+    let home = home()?;
     let base = release::release_url(env!("CARGO_PKG_REPOSITORY"), version);
     release::agent(&home, &base, version, (os, arch), &release::Curl).map_err(|e| {
         format!(
@@ -1276,7 +1283,7 @@ fn install_agent(
     file: Option<PathBuf>,
     self_is_agent: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let home = home().ok_or("HOME is not set")?;
+    let home = home()?;
     let launcher = reach.launcher(&home, host)?;
     let file = match file {
         Some(f) => f,
@@ -1326,8 +1333,9 @@ fn tree_command(args: &[String], drop: bool) -> ExitCode {
     if drop && host.is_none() {
         return usage();
     }
-    let Some(home) = home() else {
-        return fail("acola", "HOME is not set");
+    let home = match home() {
+        Ok(h) => h,
+        Err(e) => return fail("acola", e),
     };
     let r = (|| -> Result<(), Box<dyn std::error::Error>> {
         let cwd = std::env::current_dir()?;
@@ -1390,7 +1398,7 @@ fn bench_link(args: &[String]) -> ExitCode {
             _ => return usage(),
         }
     }
-    let (Some(host), Some(home)) = (host, home()) else {
+    let (Some(host), Some(home)) = (host, home().ok()) else {
         return usage();
     };
     let report = match run_bench(&home, &host, &reach, &opt) {
@@ -1488,14 +1496,33 @@ pub fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::client_path;
     use super::{
-        Duration, Instant, agent_candidates, breadth_threads, client_path, clock_line,
-        connections_line, drop_outputs_hint, drop_reasons, exit_or_kill, fuse_line, fuse_queues,
-        fuse_requests_line, git_index_line, install_command, overlay_line, pull_line, session,
-        store_size, tree_outputs,
+        Duration, Instant, agent_candidates, breadth_threads, clock_line, connections_line,
+        drop_outputs_hint, drop_reasons, exit_or_kill, fuse_line, fuse_queues, fuse_requests_line,
+        git_index_line, install_command, overlay_line, pull_line, session, store_size,
+        tree_outputs, unix_path,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    #[test]
+    fn a_windows_path_is_none_of_the_build_hosts() {
+        let unix = PathBuf::from("/home/me/src");
+        assert_eq!(unix_path(unix.clone()), Ok(unix));
+        for (path, shown) in [
+            (r"C:\src\app", r"C:\src\app"),
+            (r"\\?\C:\src", r"C:\src"),
+            (r"\\server\share\src", r"\\server\share\src"),
+            (r"\\?\UNC\server\share", r"\\server\share"),
+        ] {
+            assert_eq!(
+                unix_path(path.into()),
+                Err(format!("{shown} cannot be a path on the build host"))
+            );
+        }
+    }
 
     #[test]
     fn connections_line_names_the_slots() {
@@ -1532,6 +1559,7 @@ mod tests {
 
     /// The client path is the one `getcwd` gives for each spelling of the root, on a
     /// case-insensitive volume and on a case-sensitive one (`TMPDIR` on each).
+    #[cfg(unix)]
     #[test]
     fn the_client_path_is_the_spelling_on_disk() {
         let t = tempfile::tempdir().unwrap();
