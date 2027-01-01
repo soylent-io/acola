@@ -9,19 +9,21 @@ task's "Built" line. `crates/acola-local/src/windows_tests.rs` holds the tests f
 
 ## 1. Groundwork and checks
 
-- [ ] 1.1 Windows builds of acola's workspace (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`), cross-built or built on the Windows machine, with `windows-sys` (no `notify` or `gix`: design.md W1); verify that `acola --version` runs on Windows 11; record the method and the crates in design.md
-  - Built: both targets pass `cargo xwin clippy --all-targets` on a Linux build host. Left: run it.
+- [x] 1.1 Windows builds of acola's workspace (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`), cross-built or built on the Windows machine, with `windows-sys` (no `notify` or `gix`: design.md W1); verify that `acola --version` runs on Windows 11; record the method and the crates in design.md
+  - `.github/workflows/windows.yml` builds and tests both on Windows: arm64 on Windows 11, x86-64 on Windows Server 2025.
 - [ ] 1.2 On NTFS and on a ReFS Dev Drive, as a standard user: read the USN journal with `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`; check file-id stability across renames and ReFS's 128-bit ids; check `FileIdExtdDirectoryInfo`; record in design.md W2, W3 and W6
+  - Done in CI, as an administrator: ids keep across renames on NTFS and ReFS. Left: the journal, a standard user, which listing class each volume answers.
 - [ ] 1.3 Windows' OpenSSH: version, whether `ControlMaster` works, its crypto library; send 64 MiB of random data to a Linux build host with each cipher and record the CPU per GB in native-protocol design.md D20; record in W7
+  - Done: the version (W7). Left: the rest, which needs a build host.
 
 ## 2. Platform layer for Windows
 
-- [ ] 2.1 Identity, listings and opens (design.md W2, W3) behind native-protocol's platform layer (D22); verify the "Junction out of the tree" scenario, and that a listing matches one made with `dir /a` for a tree of 10,000 files
-  - Built, with the rules unit-tested. Left: `windows_tests.rs`, and the 10,000 files.
+- [x] 2.1 Identity, listings and opens (design.md W2, W3) behind native-protocol's platform layer (D22); verify the "Junction out of the tree" scenario, and that a listing matches one made with `dir /a` for a tree of 10,000 files
+  - `windows_tests.rs` passes on NTFS, ReFS and FAT32 (no junctions there).
 - [ ] 2.2 Attributes (W4) and names (W5): modes, the executable bit from git's index and `exec` patterns, symlinks, UTF-16 names; verify the "Wrapper script from git" scenario and that a name with an unpaired surrogate is left out with a warning
-  - Built, with the rules and the index unit-tested. Left: `windows_tests.rs`.
+  - Built; `windows_tests.rs` passes on NTFS, ReFS and FAT32. Left: `gradlew` in a build.
 - [ ] 2.3 Applier (W5): name checks, POSIX-semantics rename, retry on FAT; verify the "Reserved name" scenario, a case collision, and replacing an output an editor holds open
-  - Built, with the rules unit-tested. Left: `windows_tests.rs`, and FAT.
+  - Built; `windows_tests.rs` passes on NTFS, ReFS and FAT32. Left: exit 70 in a build.
 - [ ] 2.4 Journal and watcher (W6): USN token, CACHE_DELTA, `notify` live events, VALIDATE on gaps and on volumes without a journal; verify the "Warm start on Windows" and "Volume without a journal" scenarios
   - Blocked: the token and CACHE_DELTA on native-protocol's metadata cache (its group 6), live events
     on persistent-mode. Neither exists, so there is nothing to plug into.

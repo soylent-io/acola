@@ -46,7 +46,7 @@ the remote sees NodeRefs, UTF-8 names and POSIX attributes from every client.
 - Opens are relative to the parent's handle (`NtCreateFile` with a root directory handle) with
   `FILE_OPEN_REPARSE_POINT`, so no symlink or junction is followed, and `MAX_PATH` never applies.
   `OBJ_DONT_REPARSE` opens a path below the root in one call and refuses a reparse point anywhere
-  in it [?] task 1.2.
+  in it [v] task 2.1.
 - Handles are opened with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`, so acola never
   stops an editor from saving or renaming. An open file still blocks a rename of every directory
   above it, so uploads wait in temporary files in the tree's root, not beside their targets, and a
@@ -112,7 +112,8 @@ events need persistent-mode. Until then a session on Windows lists directories l
 
 - Without a master, each lane starts an ssh of its own, on every platform's code path for lanes, and
   acola passes no `Control*` options.
-- acola uses Windows' OpenSSH client (`System32\OpenSSH\ssh.exe`), or the `ssh` the user's
+- acola uses Windows' OpenSSH client (`System32\OpenSSH\ssh.exe`; 9.5p2 with LibreSSL 3.8.2 on
+  Windows 11 25H2 [v] task 1.3), or the `ssh` the user's
   configuration names.
 - Windows' OpenSSH has no connection multiplexing (`ControlMaster`) [?] task 1.3. Each one-shot run
   then opens a new connection (1.8 s to a 2-CPU build host at 121 ms, against ≈ 275 ms over a master [v]
