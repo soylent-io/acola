@@ -40,10 +40,17 @@ client_home() {
 		cp "$user_home/.config/acola/config.toml" "$1/.config/acola/"
 }
 user_home=$HOME
+# A short path: ssh's sockets are below it.
+homes=$(mktemp -d /tmp/acola-home.XXXXXX) || exit 1
 if ! $proto; then
-	client_home "$tmp/home"
-	HOME=$tmp/home
-	export HOME
+	client_home "$homes/0"
+	# ssh keeps the user's, which a ProxyCommand may need.
+	mkdir "$tmp/bin"
+	printf '#!/bin/sh\nHOME="%s" exec "%s" "$@"\n' "$HOME" "$(command -v ssh)" >"$tmp/bin/ssh"
+	chmod +x "$tmp/bin/ssh"
+	PATH=$tmp/bin:$PATH
+	HOME=$homes/0
+	export HOME PATH
 	unset XDG_DATA_HOME
 fi
 
@@ -111,10 +118,10 @@ cleanup() {
 		remote "cd ~/.acola/work && rm -rf$ids" 2>/dev/null
 	fi
 	# The ssh masters of the suite's own home directories.
-	for s in "$tmp"/home*/.config/acola/ssh/*; do
+	for s in "$homes"/*/.config/acola/ssh/*; do
 		[ ! -S "$s" ] || ssh -o "ControlPath=$s" -O exit "$host" 2>/dev/null
 	done
-	rm -rf "$tmp"
+	rm -rf "$tmp" "$homes"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -465,8 +472,8 @@ deleted_checks() {
 		skip "deleted trees" "prototype: no cleanup"
 		return
 	fi
-	client_home "$tmp/home-deleted"
-	HOME=$tmp/home-deleted
+	client_home "$homes/1"
+	HOME=$homes/1
 	case $(uname -s) in
 	Darwin) reg="$HOME/Library/Application Support/acola/trees" ;;
 	*) reg=$HOME/.local/share/acola/trees ;;
