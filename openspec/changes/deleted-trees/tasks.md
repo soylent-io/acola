@@ -1,8 +1,5 @@
 # Tasks
 
-**Status: work in progress, not decided**; the open questions are in proposal.md. No task starts before the
-plan is accepted.
-
 Needs native-protocol S5 and overlay-mode's session marker, both in place. No performance gate and
 no corpus run. After every task that changes behaviour the smoke suite runs from the client at hand
 to a Linux build host.

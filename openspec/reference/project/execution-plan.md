@@ -86,7 +86,7 @@ specs are read, not documents. So the order lives here, in `openspec/reference/`
 | S25 | Git source: a repository's commit built without a local clone, private repositories included | git-source 1.1–4.2 | S6 | the smoke suite with a public commit (2.9) | 3.1 (against a local clone over a WAN link) | — |
 | S26 | Git index: git in a build finds unchanged files unchanged without reading them | git-index 1.1–5.1 (archive 2026-12-28-git-index) | S5 | the smoke suite with a `git status` check (4.1) | 4.2 (no-op builds over a WAN link) | the decision after 1.1's prototype if it misses its target |
 | S27 | (Work in progress, not decided) A build survives a lost connection: the same client resumes it, without a daemon | reconnect 1.1–5.2 | S5; S24's groups 1 and 2 | the smoke suite with connections killed during builds (3.7, 4.3) | 5.2 (outages over a slow link) | — |
-| S28 | (Work in progress, not decided) Host state of deleted source trees removed by itself | deleted-trees 1.1–3.3 | S5; 2.2 also overlay-mode's session marker | the smoke suite with a deleted-tree check (3.1) | — | — |
+| S28 | Host state of deleted source trees removed by itself | deleted-trees 1.1–3.3 | S5; 2.2 also overlay-mode's session marker | the smoke suite with a deleted-tree check (3.1) | — | — |
 | X | Checks across modes, and the README | project-requirements 1.1–2.1 | at the gates below | below | 1.4 (older profile) | — |
 
 Critical path: S1 → S2 → S3 → S5 → S6 → S7 (and S24 → S27) → S13 → S14 → S15. S4 runs beside S3.

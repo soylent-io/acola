@@ -1,12 +1,5 @@
 # Proposal: Host state of deleted source trees goes by itself
 
-**Status: work in progress, not decided.** The maintainer has not accepted this plan, and nothing of
-it is built. Open questions:
-
-- the waits before a deleted tree's state goes: 1 day, and 7 days with results not copied back;
-- whether there is a setting that turns the cleanup off (none, as written here, or a key per host in
-  `config.toml`).
-
 ## Why
 
 A build host keeps each tree's output directories and overlay upper layer until the tree is

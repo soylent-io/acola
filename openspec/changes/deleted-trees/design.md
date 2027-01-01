@@ -1,7 +1,5 @@
 # Design: Host state of deleted source trees goes by itself
 
-**Status: work in progress, not decided**; the open questions are in proposal.md.
-
 ## Context
 
 - See proposal.md for the motivation. Tree ids, the client's registry and the host's directories
