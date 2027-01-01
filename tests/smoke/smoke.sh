@@ -389,6 +389,10 @@ git_checks() {
 		skip "git source" "prototype: no --git"
 		return
 	fi
+	if [ "$hostos" != Linux ]; then
+		skip "git source" "$hostos hosts have no --git"
+		return
+	fi
 	g=$tmp/git-out
 	# gitrun REV OUT CMD: a build of the commit into OUT, with --stats.
 	# shellcheck disable=SC2086
