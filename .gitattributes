@@ -1,0 +1,2 @@
+# LF everywhere, on Windows too: tests and scripts read these files.
+* text=auto eol=lf

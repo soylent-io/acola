@@ -378,7 +378,7 @@ mod tests {
         );
         assert_eq!(
             via(None, None, &HostSettings::default(), None).unwrap(),
-            Via::Ssh(vec!["ssh".into()])
+            Via::Ssh(vec![default_ssh()])
         );
     }
 

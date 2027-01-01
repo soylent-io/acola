@@ -476,6 +476,17 @@ mod tests {
         );
     }
 
+    /// Quotes in a command line reach the shell as they are.
+    #[test]
+    fn a_command_line_runs_in_the_shell() {
+        let [shell, option] = crate::os::SHELL;
+        let argv = [shell, option, "echo \"a  b\" && echo c"];
+        let out = Processes.run(&argv, &[], b"").unwrap().unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = out.lines().map(|l| l.trim().trim_matches('"')).collect();
+        assert_eq!(lines, ["a  b", "c"]);
+    }
+
     #[test]
     fn crlf_line_ends_are_warned_of_once() {
         let d = tempfile::tempdir().unwrap();

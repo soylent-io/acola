@@ -13,7 +13,7 @@ use acola_proto::{Kind, NodeRef};
 
 use crate::apply::{Applier, Op, OpKind};
 use crate::exec::Executables;
-use crate::node::Tree;
+use crate::node::{Opened, Tree};
 use crate::platform::{self, AsFd, RawEntry, Stat};
 
 const R: u64 = NodeRef::REMOTE;
@@ -39,13 +39,19 @@ fn names(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-fn junction(link: &Path, target: &Path) {
-    let ok = Command::new("cmd")
+/// Makes a junction; false on a volume that has none.
+fn junction(link: &Path, target: &Path) -> bool {
+    let made = Command::new("cmd")
         .args(["/c", "mklink", "/J"])
         .args([link, target])
         .output()
         .unwrap();
-    assert!(ok.status.success(), "{ok:?}");
+    let ok = made.status.success();
+    assert!(
+        ok || std::env::var_os("ACOLA_TEST_DIR").is_some(),
+        "{made:?}"
+    );
+    ok
 }
 
 /// What a listing and an open must agree on.
@@ -92,7 +98,10 @@ fn an_object_keeps_its_id_across_a_rename() {
 fn a_junction_out_of_the_tree_is_not_followed() {
     let (t, outside) = (temp(), temp());
     fs::write(outside.path().join("secret"), "s").unwrap();
-    junction(&t.path().join("j"), outside.path());
+    if !junction(&t.path().join("j"), outside.path()) {
+        eprintln!("no junctions here");
+        return;
+    }
     let root = platform::open_root(t.path()).unwrap();
     let mount = platform::fstat(root.as_fd()).unwrap().mount;
     for path in [&[&b"j"[..], b"secret"][..], &[b"j"]] {
@@ -100,7 +109,32 @@ fn a_junction_out_of_the_tree_is_not_followed() {
     }
     let j = &list(t.path())[0];
     assert_eq!(j.stat.kind, Kind::Dir);
-    assert_ne!(j.stat.mount, mount, "shown as another mount");
+    assert!(j.mount_point);
+    // The build sees an empty directory.
+    let tree = Tree::open(t.path()).unwrap();
+    let node = tree.learn_shown(tree.root(), j).unwrap();
+    assert!(matches!(tree.open_dir(node), Ok(Opened::MountPoint(_))));
+}
+
+/// windows-client 2.1: as `dir /a` lists it, over many buffers of records.
+#[test]
+fn a_large_listing_matches_dir() {
+    let t = temp();
+    for i in 0..10_000 {
+        fs::write(t.path().join(format!("file-{i}.txt")), "").unwrap();
+    }
+    fs::create_dir(t.path().join("dir")).unwrap();
+    let out = Command::new("cmd")
+        .args(["/c", "dir", "/a", "/b"])
+        .current_dir(t.path())
+        .output()
+        .unwrap();
+    let mut want: Vec<_> = (String::from_utf8(out.stdout).unwrap().lines())
+        .map(String::from)
+        .collect();
+    want.sort();
+    assert_eq!(want.len(), 10_001);
+    assert_eq!(names(t.path()), want);
 }
 
 // ---- names and attributes ----
@@ -260,6 +294,8 @@ fn an_output_held_open_is_replaced() {
         .open(&out)
         .unwrap();
     let (tree, mut a) = applier(&t);
+    // The build saw it.
+    tree.learn_shown(tree.root(), &list(t.path())[0]).unwrap();
     output(&mut a, 1, tree.root(), "out.tmp", "new");
     a.journal(rename(3, tree.root(), "out.tmp", "out"));
     assert!(a.finish().is_empty(), "{:?}", a.failures());

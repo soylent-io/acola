@@ -44,7 +44,7 @@ jobs:
       - run: cargo clippy $CRATES --all-targets --locked -- -D warnings
       - run: cargo build $CRATES --locked
       - run: target/debug/acola.exe --version
-      - run: cargo test $CRATES --locked --no-fail-fast
+      - run: cargo test $CRATES --locked --no-fail-fast -- --show-output
       - name: A Dev Drive and a FAT32 volume
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -64,10 +64,10 @@ jobs:
           Format-Volume -DriveLetter F -FileSystem FAT32
       - name: Platform layer on ReFS
         if: ${{ !cancelled() }}
-        run: ACOLA_TEST_DIR='R:\' cargo test -p acola-local --locked --no-fail-fast windows_tests
+        run: ACOLA_TEST_DIR='R:\' cargo test -p acola-local --locked --no-fail-fast windows_tests -- --show-output
       - name: Platform layer on FAT32
         if: ${{ !cancelled() }}
-        run: ACOLA_TEST_DIR='F:\' cargo test -p acola-local --locked --no-fail-fast windows_tests
+        run: ACOLA_TEST_DIR='F:\' cargo test -p acola-local --locked --no-fail-fast windows_tests -- --show-output
       - name: Windows' OpenSSH
         if: ${{ !cancelled() }}
         run: |

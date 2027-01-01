@@ -1003,6 +1003,7 @@ mod tests {
         assert!(pattern_matches("A?C*", "ABCDE") && !pattern_matches("A?C", "AC"));
     }
 
+    #[cfg(unix)] // With a master.
     #[test]
     fn ssh_plan_keeps_the_users_words_and_adds_acolas_options() {
         let ssh = words(&["ssh", "-F", "build_config"]);
@@ -1081,6 +1082,7 @@ mod tests {
     }
 
     /// separate-flows 2.2: two launchers to one host at once use two masters.
+    #[cfg(unix)] // With a master.
     #[test]
     fn two_concurrent_launchers_use_two_masters() {
         let home = tempfile::tempdir().unwrap();
@@ -1121,6 +1123,7 @@ mod tests {
     }
 
     /// separate-flows 2.5: at most `LOGINS` bulk logins at once, and a turn ends with its ssh.
+    #[cfg(unix)] // With a master.
     #[test]
     fn bulk_logins_take_turns() {
         let home = tempfile::tempdir().unwrap();
@@ -1144,6 +1147,7 @@ mod tests {
     }
 
     /// separate-flows 2.5: a login goes on without its session, and keeps its slot and turn.
+    #[cfg(unix)] // With a master.
     #[test]
     fn a_started_login_is_not_broken_off() {
         let home = tempfile::tempdir().unwrap();
