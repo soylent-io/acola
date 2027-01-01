@@ -15,6 +15,8 @@ task's "Built" line. `crates/acola-local/src/windows_tests.rs` holds the tests f
   - Done in CI, as an administrator: ids keep across renames on NTFS and ReFS. Left: the journal, a standard user, which listing class each volume answers.
 - [ ] 1.3 Windows' OpenSSH: version, whether `ControlMaster` works, its crypto library; send 64 MiB of random data to a Linux build host with each cipher and record the CPU per GB in native-protocol design.md D20; record in W7
   - Done: the version (W7). Left: the rest, which needs a build host.
+- [ ] 1.4 Release downloads: `acola.exe` for both architectures, the C runtime linked in, as .zip files with the agents beside it (`release.yml`, `scripts/package.sh`); verify that an unpacked .zip runs and installs its agent from a Windows 11 without the Visual C++ runtime
+  - Built. Left: a run of the workflow, and the check.
 
 ## 2. Platform layer for Windows
 

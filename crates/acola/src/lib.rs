@@ -1218,10 +1218,7 @@ fn host_agent(
         return Ok(exe);
     }
     let dir = exe.parent().ok_or("no directory")?;
-    if let Some(p) = agent_candidates(dir, os, arch)
-        .into_iter()
-        .find(|p| p.is_file())
-    {
+    if let Some(p) = local_agent(dir, os, arch) {
         return Ok(p);
     }
     let version = env!("CARGO_PKG_VERSION");
@@ -1243,6 +1240,13 @@ fn agent_candidates(dir: &std::path::Path, os: &str, arch: &str) -> [PathBuf; 3]
         dir.join(format!("../{os}-{arch}/acola")),
         dir.join(format!("../../dist/{os}-{arch}/acola")),
     ]
+}
+
+/// The agent for `os` and `arch` that came with the client in `dir`.
+fn local_agent(dir: &Path, os: &str, arch: &str) -> Option<PathBuf> {
+    agent_candidates(dir, os, arch)
+        .into_iter()
+        .find(|p| p.is_file())
 }
 
 /// `acola --install HOST [FILE]`: copies the agent (this binary by default) to the host.
@@ -1902,6 +1906,26 @@ mod tests {
         );
         assert_eq!(super::output_dir_lines(&[]).unwrap(), "");
         assert!(super::output_dir_lines(&d(&["build-\nx"])).is_err());
+    }
+
+    /// As a release archive is unpacked (scripts/package.sh), on Windows too.
+    #[test]
+    fn an_unpacked_release_has_its_agents() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("acola_1.2.3_windows_x86_64");
+        std::fs::create_dir(&dir).unwrap();
+        let hosts = [
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+            ("freebsd", "x86_64"),
+        ];
+        for (os, arch) in hosts {
+            assert_eq!(super::local_agent(&dir, os, arch), None);
+            let agent = dir.join(format!("acola-{os}-{arch}"));
+            std::fs::write(&agent, "").unwrap();
+            assert_eq!(super::local_agent(&dir, os, arch), Some(agent));
+        }
+        assert_eq!(super::local_agent(&dir, "macos", "aarch64"), None);
     }
 
     #[test]

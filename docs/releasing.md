@@ -1,9 +1,9 @@
 # Releasing
 
 A tag `v<version>` matching `[workspace.package] version` in `Cargo.toml` runs
-`.github/workflows/release.yml`: the unit tests, the Linux and macOS packages, a draft GitHub
-release with `SHA256SUMS` (a prerelease for `X.Y.Z-rcN`), then the crates.io publish once that is
-switched on. A version bump changes `[workspace.package] version` and the `=<version>` of every
+`.github/workflows/release.yml`: the unit tests, the Linux, FreeBSD, macOS and Windows packages
+(the Windows ones are experimental and not signed), a draft GitHub release with `SHA256SUMS` (a
+prerelease for `X.Y.Z-rcN`), then the crates.io publish once that is switched on. A version bump changes `[workspace.package] version` and the `=<version>` of every
 internal dependency in `[workspace.dependencies]`; `scripts/version.sh` fails when they differ.
 
 Publish the draft GitHub release before announcing the crates: a client installed from

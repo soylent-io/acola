@@ -14,11 +14,16 @@ acola buildhost -- make        # or cargo build, mvn package, npm run build, ./b
 Download a release, or install with cargo; then put the agent on each build host.
 
 **A release** from [GitHub](https://github.com/soylent-io/acola/releases/latest), for Linux
-(x86_64, aarch64) and macOS (Intel, Apple silicon), and the FreeBSD (x86_64) agent:
+(x86_64, aarch64), macOS (Intel, Apple silicon) and, experimental, Windows (x86_64, aarch64), and
+the FreeBSD (x86_64) agent:
 
 - macOS: `acola_<version>_macos_<arch>.zip`; Linux: `acola_<version>_linux_<arch>.tar.gz`. Unpack
   it and put `acola` on your PATH, keeping the `acola-linux-*` and `acola-freebsd-*` agents
   beside it.
+- Windows 11, **experimental**: `acola_<version>_windows_<arch>.zip`.
+  Unpack it and put its directory on your PATH. The client passes its tests on Windows, but no
+  build from a real Windows machine has been checked yet: see
+  [what is open](docs/usage.md#windows-experimental).
 - Linux packages: `sudo apt install ./acola_<version>_linux_<arch>.deb` (Ubuntu 22.04+,
   Debian 12+), or `sudo dnf install ./acola_<version>_linux_<arch>.rpm` (Fedora 40+).
 - `SHA256SUMS` lists every file's checksum: `sha256sum -c --ignore-missing SHA256SUMS`
@@ -268,7 +273,7 @@ build over a WAN link waits on the network as little as possible.
 - Builders on demand: a Docker or Podman container, or a Kubernetes pod, started from an image on
   the first build, reused while warm and removed when idle; work directories kept in volumes.
 
-🗓️ **Windows client** ([windows-client](openspec/changes/windows-client/proposal.md))
+🧪 **Windows client**, experimental ([windows-client](openspec/changes/windows-client/proposal.md))
 
 - A native client on Windows 10/11 (x86-64 and arm64), trees on NTFS and ReFS, Windows' own
   OpenSSH; Linux build hosts.

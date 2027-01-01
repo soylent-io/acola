@@ -18,7 +18,8 @@ below are relative to the repository root.
 
 Releases are on [GitHub](https://github.com/soylent-io/acola/releases): static Linux binaries
 for x86_64 and arm64 (aarch64) as .deb (Ubuntu 22.04+, Debian 12+), .rpm (Fedora 40+) and
-.tar.gz, the FreeBSD x86_64 agent as .tar.gz, and macOS .zip files. The .tar.gz and .zip
+.tar.gz, the FreeBSD x86_64 agent as .tar.gz, and .zip files for macOS and, experimental,
+[Windows](#windows-experimental). The .tar.gz and .zip
 archives carry the other agents as `acola-linux-x86_64`, `acola-linux-aarch64` and
 `acola-freebsd-x86_64` beside `acola`, so `acola --install buildhost` works as it is for any kind
 of host.
@@ -74,6 +75,29 @@ target/release/acola --install buildhost
 
 The copy replaces the installed agent only after it has run `agent --version` on the host,
 which fails for a binary of the wrong system or a broken crypto build.
+
+### Windows (experimental)
+
+`acola_<version>_windows_x86_64.zip` and `acola_<version>_windows_aarch64.zip` hold `acola.exe`
+and the agents, and need nothing else installed but Windows' OpenSSH client (an optional feature
+of Windows). `acola.exe` is not signed: SmartScreen may warn when it first runs (More info → Run
+anyway); compare the download with `SHA256SUMS` first (`Get-FileHash` in PowerShell).
+
+Where Windows differs:
+
+- `config.toml` is in `%APPDATA%\acola`, not `~/.config/acola`.
+- Files have no executable bit there: one is executable on the build host when git's index says so,
+  or when `exec = ["tools/*.sh"]` in `.acola` names it (patterns like `push_files`').
+- The build runs at a path of the build host: `same_path` needs a client path that host can have.
+- Every run opens new ssh connections: acola shares none there.
+- Creating symlinks needs Developer Mode; names Windows cannot hold (`aux.txt`, `a:b`) are reported
+  and acola exits 70.
+
+The client's tests pass on Windows 11 and Windows Server 2025, on NTFS, ReFS and FAT32. Not
+checked yet on a real Windows machine: whole builds to a Linux build host, Ctrl-C and closing the
+console, UTF-8 output in a console, running as a standard user, and speed.
+
+### The build host
 
 The build host needs:
 
@@ -398,7 +422,7 @@ acola suggests `push_files` patterns; `pull_files` you choose yourself.
 ## Limits
 
 - Build hosts run Linux on x86_64 or arm64 (aarch64), FreeBSD on x86_64, or macOS with macFUSE;
-  the client runs on macOS and Linux.
+  the client runs on macOS, Linux and, experimental, Windows.
 - ssh or a connect command only; direct sockets come later.
 - Sources carry the client's mtimes and outputs the build host's: make, cargo and other tools that
   compare them need both clocks in step. With the build host's clock more than a second ahead of

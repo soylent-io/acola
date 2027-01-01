@@ -1,9 +1,9 @@
 name: Release
 
 # On a v<version> tag: after the unit tests pass, builds the Linux packages (.deb, .rpm, .tar.gz)
-# for x86_64 and arm64, the FreeBSD .tar.gz and the macOS .zip files, and creates a draft GitHub release (a prerelease
-# for X.Y.Z-rcN), then publishes the crates to crates.io (crates-io). Run by hand, it only tests
-# and builds.
+# for x86_64 and arm64, the FreeBSD .tar.gz and the macOS and Windows .zip files, and creates a
+# draft GitHub release (a prerelease for X.Y.Z-rcN), then publishes the crates to crates.io
+# (crates-io). Run by hand, it only tests and builds.
 on:
   push:
     tags: ["v*"]
@@ -72,8 +72,33 @@ jobs:
           path: dist/freebsd-x86_64/acola
           if-no-files-found: error
 
+  # The Windows client, built natively per architecture.
+  windows-binary:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: windows-2025 }
+          - { arch: aarch64, runner: windows-11-arm }
+    name: windows-binary (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: scripts/version.sh "$GITHUB_REF_NAME"
+      - run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          cargo build --release --locked -p acola
+          target/release/acola.exe --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ matrix.arch }}
+          path: target/release/acola.exe
+          if-no-files-found: error
+
   package:
-    needs: [linux-binary, freebsd-binary]
+    needs: [linux-binary, freebsd-binary, windows-binary]
     strategy:
       fail-fast: false
       matrix:
@@ -85,13 +110,15 @@ jobs:
           # Cross-compiled on Apple Silicon: Intel runners are being retired.
           - { target: macos-x86_64, runner: macos-latest }
           - { target: freebsd-x86_64, runner: ubuntu-latest }
+          - { target: windows-x86_64, runner: ubuntu-latest }
+          - { target: windows-aarch64, runner: ubuntu-latest }
     name: package (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: "{linux,freebsd}-*"
+          pattern: "{linux,freebsd,windows}-*"
           path: dist
       - if: runner.os == 'macOS'
         name: Build
