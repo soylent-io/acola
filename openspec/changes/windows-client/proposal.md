@@ -37,8 +37,8 @@ lists Windows among the client platforms.
 ## Impact
 
 - Code: the Windows part of `acola-local`'s platform layer, the applier's name checks, console
-  handling in `acola`, and the Windows daemon socket. Crates: `windows-sys`, `notify`, `gix` (the
-  git index) [?] task 1.1.
+  handling in `acola`, and the Windows daemon socket. `exec` is a new key of
+  `.acola`. Crates: `windows-sys`; `notify` with live watching.
 - Builds: `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` binaries.
 - Hosts: a Windows 11 machine from the user for the tests; build hosts are unchanged.
 - Order: after native-protocol's M1 (`openspec/reference/project/execution-plan.md`, step S17);
