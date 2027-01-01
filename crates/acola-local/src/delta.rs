@@ -3,9 +3,10 @@
 
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 
 use acola_proto::DeltaPiece;
+
+use crate::platform::FileExt;
 
 /// Outputs and client files of at least this size come back as a delta (D2): `HASH_MIN`.
 pub const MIN: u64 = 1 << 20;

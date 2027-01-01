@@ -13,12 +13,9 @@
 //! runs as the user's group or as the user. Setgid stays on a directory, where it only gives new
 //! files the directory's group.
 
-use acola_proto::system_time;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{File, FileTimes, Permissions};
+use std::fs::File;
 use std::io::{self, Read, Seek, Write};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -29,7 +26,9 @@ use acola_proto::{
 
 use crate::delta;
 use crate::node::{Located, Tree};
-use crate::platform::{self, RawEntry, Stat, err, rename_flags};
+use crate::platform::{
+    self, AsFd, BorrowedFd, FileExt, OwnedFd, RawEntry, Stat, err, errno, rename_flags,
+};
 use crate::serve::Transport;
 
 /// A journal operation (U3), owned.
@@ -297,6 +296,8 @@ struct Pending {
 /// The client file a delta is built against (delta-copy-back D3), open since its signature.
 struct Base {
     file: File,
+    /// Its directory.
+    parent: NodeRef,
     /// Size, mtime and ctime when it was summed: a change since asks for the whole file.
     seen: (u64, i64, i64),
     block: u32,
@@ -352,15 +353,13 @@ fn fail_at(e: io::Error, path: String) -> Fail {
 
 fn collision(path: String, other: String) -> Fail {
     Fail::Err(
-        err(libc::EEXIST),
+        err(errno::EEXIST),
         format!("{path} and {other}: names that differ only in case"),
     )
 }
 
 pub struct Applier {
     tree: Arc<Tree>,
-    /// Whether the tree's volume tells names apart by case; else EEXIST may be a collision.
-    case_sensitive: bool,
     next_seq: u64,
     queued: BTreeMap<u64, Op>,
     objects: HashMap<NodeRef, Object>,
@@ -419,7 +418,6 @@ impl Applier {
     /// The journal's first sequence number is 1.
     pub fn new(tree: Arc<Tree>) -> Applier {
         Applier {
-            case_sensitive: platform::case_sensitive(tree.root_fd()),
             tree,
             next_seq: 1,
             queued: BTreeMap::new(),
@@ -624,6 +622,26 @@ impl Applier {
         }
     }
 
+    /// Asks for the whole file where a delta's base is open below `dir`, which would keep `dir`
+    /// from being renamed.
+    fn close_bases(&mut self, dir: NodeRef) {
+        let Ok(mut above) = self.tree.path_bytes(dir) else {
+            return;
+        };
+        above.push(b'/');
+        let below = |b: &Base| {
+            let parent = self.tree.path_bytes(b.parent);
+            parent.is_ok_and(|p| [&p[..], b"/"].concat().starts_with(&above))
+        };
+        let open: Vec<u64> = (self.bases.iter())
+            .filter(|(_, b)| below(b))
+            .map(|(c, _)| *c)
+            .collect();
+        for content in open {
+            self.refetch(content);
+        }
+    }
+
     /// The delta of `content`, if it comes as one, is over: DELTA_END tells the agent.
     fn end_delta(&mut self, content: u64, refetch: bool) {
         if self.bases.remove(&content).is_some() {
@@ -662,6 +680,7 @@ impl Applier {
             c.id,
             Base {
                 file,
+                parent,
                 seen: (st.size, st.mtime, st.ctime),
                 block,
                 hash,
@@ -741,7 +760,7 @@ impl Applier {
         let waiting: Vec<NodeRef> = self.pending.keys().copied().collect();
         for obj in waiting {
             let detail = format!("{}: content never arrived", self.pending_path(obj));
-            self.fail_pending(obj, Fail::Err(err(libc::EIO), detail));
+            self.fail_pending(obj, Fail::Err(err(errno::EIO), detail));
         }
         // Removing a temporary file needs its directory's write permission.
         self.discard_all();
@@ -772,7 +791,7 @@ impl Applier {
                 .and_then(|l| platform::set_mode_at(l.dir.as_fd(), &l.name, mode));
             // A directory removed here meanwhile has no mode to get.
             match set {
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESTALE)) => {}
+                Err(e) if matches!(e.raw_os_error(), Some(errno::ENOENT | errno::ESTALE)) => {}
                 set => self.report_fail(seq, set.at(|| self.tree.display(node))),
             }
         }
@@ -792,7 +811,7 @@ impl Applier {
     fn report_fail(&mut self, seq: u64, result: Step) {
         let (errno, detail, kept) = match result {
             Err(Fail::Err(e, detail)) => (platform::linux_errno(&e), detail, false),
-            Err(Fail::Kept(detail)) => (platform::linux_errno(&err(libc::ESTALE)), detail, true),
+            Err(Fail::Kept(detail)) => (platform::linux_errno(&err(errno::ESTALE)), detail, true),
             Ok(()) | Err(Fail::Skip) => return,
         };
         self.failures.push(Failure {
@@ -861,7 +880,7 @@ impl Applier {
         let mut put = put_at(&aside);
         while put
             .as_ref()
-            .is_err_and(|e| e.raw_os_error() == Some(libc::EEXIST))
+            .is_err_and(|e| e.raw_os_error() == Some(errno::EEXIST))
         {
             put = random_part().and_then(|r| {
                 aside = named(format!(".acola-build-{content:x}-{r}"));
@@ -878,9 +897,21 @@ impl Applier {
         self.kept_here(parent, name, Some(then))
     }
 
-    /// A temporary file in directory `parent` for the pending file made by operation `seq`
-    /// (`None`: not known yet). One after PLAIN's is not synced, so it needs no record either.
+    /// Where the upload of a file in `parent` waits: beside it, or, where an open file blocks
+    /// renames of the directories above it, in the root, which is never renamed.
+    fn upload_dir(&self, parent: NodeRef) -> NodeRef {
+        if platform::HOLDS_DIRS {
+            self.tree.root()
+        } else {
+            parent
+        }
+    }
+
+    /// A temporary file, in [`Self::upload_dir`] of `parent`, for the pending file made by
+    /// operation `seq` (`None`: not known yet). One after PLAIN's is not synced, so it needs no
+    /// record either.
     fn temp(&self, parent: NodeRef, content: u64, seq: Option<u64>) -> io::Result<Upload> {
+        let parent = self.upload_dir(parent);
         let dir = self.tree.dir_fd(parent)?;
         if let Some(d) = (self.durable.as_ref())
             .filter(|d| seq.is_none_or(|s| s <= d.plain_after.load(Ordering::Relaxed)))
@@ -904,7 +935,7 @@ impl Applier {
                         received: 0,
                     });
                 }
-                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => continue,
+                Err(e) if e.raw_os_error() == Some(errno::EEXIST) => continue,
                 Err(e) => return Err(e),
             }
         }
@@ -941,7 +972,7 @@ impl Applier {
             Some(Object::Failed | Object::Gone) => Err(Fail::Skip),
             None if !node.is_remote() => Ok(node),
             None => Err(Fail::Err(
-                err(libc::ESTALE),
+                err(errno::ESTALE),
                 format!("unknown object {:x}", node.0),
             )),
         }
@@ -1139,7 +1170,7 @@ impl Applier {
     /// be a case collision, which names both paths (D13).
     fn exists_error(&self, e: io::Error, parent: NodeRef, dir: BorrowedFd, name: &[u8]) -> Fail {
         let path = self.tree.display_in(parent, name);
-        if e.raw_os_error() == Some(libc::EEXIST)
+        if e.raw_os_error() == Some(errno::EEXIST)
             && let Some(other) = self.case_twin(dir, name)
         {
             return collision(path, self.tree.display_in(parent, &other));
@@ -1148,9 +1179,9 @@ impl Applier {
     }
 
     /// The name of another entry of `dir` that is the object `name` finds: on a case-insensitive
-    /// volume, `Out.txt` for `out.txt`. None if `name` itself is listed, or nothing is there.
+    /// directory, `Out.txt` for `out.txt`. None if `name` itself is listed, or nothing is there.
     fn case_twin(&self, dir: BorrowedFd, name: &[u8]) -> Option<Vec<u8>> {
-        if self.case_sensitive {
+        if platform::case_sensitive(dir) {
             return None;
         }
         let st = platform::stat_at(dir, name).ok()?;
@@ -1175,7 +1206,7 @@ impl Applier {
         }
         if let Some(Object::Gone) = self.objects.get(&object) {
             return Err(Fail::Err(
-                err(libc::ENOENT),
+                err(errno::ENOENT),
                 format!(
                     "{}: a link to a file removed before its content arrived",
                     self.tree.display_in(parent, &key.1)
@@ -1269,7 +1300,7 @@ impl Applier {
         let unknown = rename_flags::unknown(flags);
         if unknown != 0 {
             return Err(Fail::Err(
-                err(libc::EINVAL),
+                err(errno::EINVAL),
                 format!("{}: unknown rename flags {unknown:#x}", to_path()),
             ));
         }
@@ -1277,7 +1308,7 @@ impl Applier {
         let source = self.by_name.get(&from).copied();
         if exchange && (source.is_some() || self.by_name.contains_key(&to)) {
             return Err(Fail::Err(
-                err(libc::EOPNOTSUPP),
+                err(errno::EOPNOTSUPP),
                 format!("{}: exchange with a file still uploading", to_path()),
             ));
         }
@@ -1285,18 +1316,28 @@ impl Applier {
         // What is on disk at the target.
         let target = match platform::stat_at(to_dir.as_fd(), new_name) {
             Ok(st) => Some(st),
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => None,
+            Err(e) if e.raw_os_error() == Some(errno::ENOENT) => None,
             Err(e) => return Err(fail_at(e, to_path())),
         };
         let source_on_disk = source.is_none_or(|o| self.pending[&o].replaced.contains(&from));
         if !source_on_disk && target.is_some() && flags & rename_flags::NOREPLACE != 0 {
             return Err(Fail::Err(
-                err(libc::EEXIST),
+                err(errno::EEXIST),
                 format!("{}: exists", to_path()),
             ));
         }
         let source_ino = if source_on_disk {
-            Some(self.stat_in(from_dir.as_fd(), parent, name)?.ino)
+            let st = self.stat_in(from_dir.as_fd(), parent, name)?;
+            if platform::HOLDS_DIRS {
+                // An exchange renames the target too.
+                let moved = [Some(&st), target.as_ref().filter(|_| exchange)];
+                for dir in moved.into_iter().flatten() {
+                    if dir.kind == Kind::Dir {
+                        self.close_bases(NodeRef(dir.ino));
+                    }
+                }
+            }
+            Some(st.ino)
         } else {
             None
         };
@@ -1369,7 +1410,7 @@ impl Applier {
         let (Some(c), Some((parent, _))) = (p.content, p.names.first()) else {
             return;
         };
-        let parent = *parent;
+        let parent = self.upload_dir(*parent);
         let Some(up) = self.uploads.get(&c.id) else {
             return;
         };
@@ -1694,7 +1735,7 @@ impl Applier {
             .place_upload(p, &up, parent, &name)
             .inspect_err(|_| drop(platform::unlink_at(up.dir.as_fd(), &up.name, false)))?;
         let placed = NodeRef::local(stat.ino)
-            .ok_or_else(|| err(libc::EOVERFLOW))
+            .ok_or_else(|| err(errno::EOVERFLOW))
             .at(|| self.tree.display_in(parent, &name))?;
         self.outputs.push(AppliedOutput {
             content: c.id,
@@ -1757,7 +1798,7 @@ impl Applier {
         // alone. Only this object is made writable, and it gets its mode back on any failure.
         let mut made_writable = None;
         let restore = |w: &Option<Writable>| match w {
-            Some(Writable::Fd(ro, mode)) => drop(ro.set_permissions(Permissions::from_mode(*mode))),
+            Some(Writable::Fd(ro, mode)) => drop(platform::set_file_mode(ro, *mode)),
             Some(Writable::Name(mode)) => {
                 if let Ok(ours) = self.tree.locate(inode)
                     && platform::stat_at(ours.dir.as_fd(), &ours.name)
@@ -1774,7 +1815,7 @@ impl Applier {
         }
         let opened = match open() {
             // Read-only: writable for the moment, its mode set again below.
-            Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
+            Err(e) if e.raw_os_error() == Some(errno::EACCES) => {
                 self.make_writable(d, n, inode).and_then(|w| {
                     made_writable = Some(w);
                     #[cfg(test)]
@@ -1789,7 +1830,7 @@ impl Applier {
         let opened = opened.and_then(|f| {
             let st = platform::fstat(f.as_fd())?;
             if st.ino != inode.0 {
-                return Err(err(libc::ESTALE));
+                return Err(err(errno::ESTALE));
             }
             Ok((f, st))
         });
@@ -1811,7 +1852,7 @@ impl Applier {
             // Root's writes keep set-id bits: they go before the build's content comes in.
             if !self.keep_setid && l.stat.mode & (S_ISUID | S_ISGID) != 0 {
                 let mode = self.allowed(l.stat.mode, Kind::File);
-                f.set_permissions(Permissions::from_mode(mode))?;
+                platform::set_file_mode(&f, mode)?;
             }
             f.set_len(0)?;
             truncated = true;
@@ -1827,11 +1868,11 @@ impl Applier {
         })();
         written.at(path).inspect_err(|_| {
             let back = if truncated { mode } else { l.stat.mode };
-            drop(f.set_permissions(Permissions::from_mode(back)));
+            drop(platform::set_file_mode(&f, back));
         })?;
         set_attrs(&f, p.truncate, Some(mode), p.atime, p.mtime)
             .and_then(|()| self.sync(&f, p.seq))
-            .inspect_err(|_| drop(f.set_permissions(Permissions::from_mode(mode))))
+            .inspect_err(|_| drop(platform::set_file_mode(&f, mode)))
             .at(path)?;
         platform::fstat(f.as_fd()).at(path)
     }
@@ -1844,16 +1885,16 @@ impl Applier {
             if st.ino == inode.0 {
                 Ok(st.mode)
             } else {
-                Err(err(libc::ESTALE))
+                Err(err(errno::ESTALE))
             }
         };
         match platform::open_read_at(dir, name) {
             Ok(ro) => {
                 let mode = ours(&platform::fstat(ro.as_fd())?)?;
-                ro.set_permissions(Permissions::from_mode(mode | 0o200))?;
+                platform::set_file_mode(&ro, mode | 0o200)?;
                 Ok(Writable::Fd(ro, mode))
             }
-            Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
+            Err(e) if e.raw_os_error() == Some(errno::EACCES) => {
                 let mode = ours(&platform::stat_at(dir, name)?)?;
                 platform::set_mode_at(dir, name, mode | 0o200)?;
                 Ok(Writable::Name(mode))
@@ -1905,7 +1946,7 @@ fn random_part() -> io::Result<String> {
 }
 
 /// A name for a temporary file of content `content`, `.acola-<content id>-<12 hex>.tmp`.
-fn temp_name(content: u64) -> io::Result<Box<[u8]>> {
+pub(crate) fn temp_name(content: u64) -> io::Result<Box<[u8]>> {
     Ok(format!(".acola-{content:x}-{}.tmp", random_part()?)
         .into_bytes()
         .into())
@@ -1924,7 +1965,7 @@ fn link_over(
         let tmp = temp_name(content)?;
         match platform::link_at(dir, name, new_dir, &tmp) {
             Ok(()) => break tmp,
-            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => continue,
+            Err(e) if e.raw_os_error() == Some(errno::EEXIST) => continue,
             Err(e) => return Err(e),
         }
     };
@@ -1944,17 +1985,10 @@ fn set_attrs(
         f.set_len(size)?;
     }
     if let Some(mode) = mode {
-        f.set_permissions(Permissions::from_mode(mode & 0o7777))?;
+        platform::set_file_mode(f, mode & 0o7777)?;
     }
     if atime.is_some() || mtime.is_some() {
-        let mut times = FileTimes::new();
-        if let Some(t) = atime {
-            times = times.set_accessed(system_time(t));
-        }
-        if let Some(t) = mtime {
-            times = times.set_modified(system_time(t));
-        }
-        f.set_times(times)?;
+        f.set_times(platform::file_times(atime, mtime))?;
     }
     Ok(())
 }

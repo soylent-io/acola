@@ -1,10 +1,8 @@
 //! Request executor (design.md D9): a pool of threads answering GETDIR, LOOKUP, GETATTR and READ
 //! from the tree, each reply handed to the transport as it completes.
 
+use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -19,7 +17,7 @@ use acola_proto::{
 
 use crate::apply::is_temp;
 use crate::node::{Opened, Resolved, Tree, mount_shown};
-use crate::platform::{self, Stat, err};
+use crate::platform::{self, AsFd, BorrowedFd, FileExt, Stat, err, errno};
 
 /// Entries per DIR page (D1).
 pub const PAGE: usize = 4096;
@@ -192,7 +190,11 @@ fn attr<'a>(st: &Stat, target: &'a [u8]) -> Attr<'a> {
     Attr {
         kind: st.kind,
         mode: st.mode,
-        size: st.size,
+        // Windows gives a symlink no size.
+        size: match target {
+            [] => st.size,
+            t => t.len() as u64,
+        },
         mtime: st.mtime,
         ctime: st.ctime,
         nlink: st.nlink,
@@ -220,7 +222,7 @@ fn consistent<T>(
             return Ok((before, value));
         }
     }
-    Err(err(libc::EAGAIN))
+    Err(err(errno::EAGAIN))
 }
 
 /// A listed entry: its NodeRef, attributes as shown and symlink target.
@@ -236,8 +238,8 @@ struct Listed {
 pub fn push_path(tree: &Tree, out: &dyn Transport, path: &Path) -> io::Result<NodeRef> {
     let mut dir = tree.root();
     for name in path.components() {
-        let name = name.as_os_str().as_bytes();
-        dir = match get_dir(tree, out, None, dir, Some(name), false) {
+        let name = platform::name_bytes(name.as_os_str());
+        dir = match get_dir(tree, out, None, dir, Some(&name), false) {
             Ok(Some(node)) => node,
             Ok(None) => {
                 return Err(io::Error::new(
@@ -293,6 +295,7 @@ fn get_dir(
     let (st, mut raw) = consistent(fd.as_fd(), |st| platform::list(fd.as_fd(), st.mount))?;
     raw.retain(|e| !is_temp(&e.name));
     let nodes = tree.learn_all(dir, &raw, afresh)?;
+    tree.mark_executable(dir, raw.iter_mut().map(|e| (&e.name[..], &mut e.stat)));
     let entries: Vec<Listed> = raw
         .into_iter()
         .zip(nodes)
@@ -351,7 +354,7 @@ fn lookup(
     name: &[u8],
 ) -> Result<(), Fail> {
     if !platform::valid_name(name) {
-        return Err(err(libc::EINVAL).into());
+        return Err(err(errno::EINVAL).into());
     }
     let found = match tree.open_dir(dir)? {
         Opened::MountPoint(_) => None,
@@ -361,11 +364,12 @@ fn lookup(
             Some(e) => {
                 let node = tree.learn_shown(dir, &e)?;
                 let target = platform::target_of(fd.as_fd(), name, e.stat.kind)?;
-                let stat = if e.mount_point {
+                let mut stat = if e.mount_point {
                     mount_shown(e.stat)
                 } else {
                     e.stat
                 };
+                tree.mark_executable(dir, [(name, &mut stat)]);
                 Some((node, stat, target))
             }
         },
@@ -388,9 +392,10 @@ fn lookup(
 fn get_attr(tree: &Tree, out: &dyn Transport, req: u64, node: NodeRef) -> Result<(), Fail> {
     let (stat, target) = match tree.resolve(node)? {
         Resolved::Root(st) | Resolved::MountPoint(st) => (st, Vec::new()),
-        Resolved::Object(l) => {
+        Resolved::Object(mut l) => {
             let target = platform::target_of(l.dir.as_fd(), &l.name, l.stat.kind)?;
             tree.shown(node, &l.stat);
+            tree.mark_executable(l.parent, [(&*l.name, &mut l.stat)]);
             (l.stat, target)
         }
     };
@@ -402,6 +407,20 @@ fn get_attr(tree: &Tree, out: &dyn Transport, req: u64, node: NodeRef) -> Result
             attr: attr(&stat, &target),
         }),
     )
+}
+
+/// The file `node` open for reading, and its attributes as it was found.
+fn open_file(tree: &Tree, node: NodeRef) -> Result<(File, Stat), Fail> {
+    let l = match tree.resolve(node)? {
+        Resolved::Object(l) => l,
+        Resolved::Root(_) | Resolved::MountPoint(_) => return Err(err(errno::EISDIR).into()),
+    };
+    match l.stat.kind {
+        Kind::File => {}
+        Kind::Dir => return Err(err(errno::EISDIR).into()),
+        _ => return Err(err(errno::EINVAL).into()),
+    }
+    Ok((platform::open_read_at(l.dir.as_fd(), &l.name)?, l.stat))
 }
 
 /// Sends the file's bytes in `[offset, offset + length)`, or all of them with `whole`, as DATA
@@ -424,16 +443,7 @@ fn read(
     length: u64,
     whole: bool,
 ) -> Result<u64, Fail> {
-    let l = match tree.resolve(node)? {
-        Resolved::Object(l) => l,
-        Resolved::Root(_) | Resolved::MountPoint(_) => return Err(err(libc::EISDIR).into()),
-    };
-    match l.stat.kind {
-        Kind::File => {}
-        Kind::Dir => return Err(err(libc::EISDIR).into()),
-        _ => return Err(err(libc::EINVAL).into()),
-    }
-    let file = platform::open_read_at(l.dir.as_fd(), &l.name)?;
+    let mut opened = Some(open_file(tree, node)?);
     let mut buf = Vec::new();
     let mut at = if whole { 0 } else { offset };
     // A whole read's version and size, from its first piece.
@@ -444,12 +454,20 @@ fn read(
     let (mut sent, mut restarts) = (0, 0);
     loop {
         if whole && sent >= FREE_PIECES {
+            // The wait may be long, and an open file would hold up a rename above it.
+            if platform::HOLDS_DIRS {
+                opened = None;
+            }
             out.wait_room().map_err(Fail::Link)?;
         }
+        let (file, located) = match &mut opened {
+            Some(o) => o,
+            none => none.insert(open_file(tree, node)?),
+        };
         let (st, (from, end, limit)) = consistent(file.as_fd(), |st| {
             // The same object as located: the name was not replaced in between.
-            if (st.ino, st.birth) != (l.stat.ino, l.stat.birth) {
-                return Err(err(libc::ESTALE));
+            if (st.ino, st.birth) != (located.ino, located.birth) {
+                return Err(err(errno::ESTALE));
             }
             let limit = if whole {
                 st.size
@@ -471,12 +489,12 @@ fn read(
                 Whole::Restart => {
                     restarts += 1;
                     if restarts > ATTEMPTS {
-                        return Err(err(libc::EAGAIN).into());
+                        return Err(err(errno::EAGAIN).into());
                     }
                     (at, first) = (0, None);
                     continue;
                 }
-                Whole::Fail => return Err(err(libc::EAGAIN).into()),
+                Whole::Fail => return Err(err(errno::EAGAIN).into()),
             }
         }
         if whole {
@@ -606,5 +624,26 @@ fn worker(tree: &Tree, out: &dyn Transport, rx: &Mutex<Receiver<Request>>, waiti
         waiting.fetch_sub(1, Ordering::Relaxed);
         // A failed send means the link is gone; the session ends through it, not here.
         let _ = serve(tree, out, &r);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_symlink_is_as_long_as_its_target() {
+        let st = Stat {
+            ino: 1,
+            mount: 0,
+            kind: Kind::Symlink,
+            mode: 0o777,
+            size: 0,
+            mtime: 0,
+            ctime: 0,
+            nlink: 1,
+            birth: None,
+        };
+        assert_eq!(attr(&st, b"a/b").size, 3);
     }
 }

@@ -12,9 +12,7 @@
 //! queue the threads take before directories, so their contents follow the listing.
 
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsStr;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -24,6 +22,7 @@ use std::time::Duration;
 use acola_proto::{Class as Priority, Entry, Kind, LocalMsg, NodeRef};
 
 use crate::node::Tree;
+use crate::platform::{name_bytes, name_os};
 use crate::serve::{CHUNK, Reply, Transport, push_dir, push_file};
 
 /// Entries pushed before the walk stops (D2: about 10 MB compressed, est.).
@@ -193,7 +192,7 @@ impl Queue {
     fn mark(&mut self, path: &Path) -> &mut Mark {
         let mut at = 0;
         for c in path.components() {
-            let name: Box<[u8]> = c.as_os_str().as_bytes().into();
+            let name: Box<[u8]> = (*name_bytes(c.as_os_str())).into();
             at = match self.marks[at].children.get(&name) {
                 Some(&m) => m,
                 None => {
@@ -226,10 +225,7 @@ impl Queue {
         if mark.is_some_and(|m| self.marks[m].output) {
             return None;
         }
-        let path = parent
-            .path
-            .as_ref()
-            .map(|p| p.join(OsStr::from_bytes(name)));
+        let path = parent.path.as_ref().map(|p| p.join(name_os(name)));
         let named = match (&self.matcher, &path) {
             (Some(m), Some(p)) => m.last(p, place.named),
             _ => None,
@@ -313,7 +309,7 @@ impl Queue {
             {
                 continue;
             }
-            if m.names(m.last(&path.join(OsStr::from_bytes(e.name)), place.named)) {
+            if m.names(m.last(&path.join(name_os(e.name)), place.named)) {
                 self.named.insert(node, File::Queued);
                 self.files.push_back(node);
                 queued = true;

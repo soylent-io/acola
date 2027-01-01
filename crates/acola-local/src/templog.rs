@@ -5,16 +5,17 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::apply::is_temp;
+use crate::platform;
 
 /// The list of a tree's directories with temporary files: one hex-encoded path, relative to
 /// the tree root, per line.
 pub struct TempLog {
     file: File,
+    /// Keeps the lock until the log is dropped.
+    _lock: File,
     noted: HashSet<Vec<u8>>,
 }
 
@@ -31,13 +32,11 @@ impl TempLog {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)?;
+        let file =
+            platform::private_file(OpenOptions::new().create(true).append(true)).open(path)?;
+        let lock = platform::lock_of(path, &file)?;
         // Held shared for the session: a session that finds it held leaves the list alone.
-        let removed = match file.try_lock() {
+        let removed = match lock.try_lock() {
             Ok(()) => {
                 let removed = clean(path, root)?;
                 // Usually empty; a truncate lost to a power cut only lists files gone.
@@ -45,17 +44,18 @@ impl TempLog {
                     file.set_len(0)?;
                     file.sync_all()?;
                 }
-                file.lock_shared()?;
+                platform::downgrade(&lock)?;
                 removed
             }
             Err(std::fs::TryLockError::WouldBlock) => {
-                file.lock_shared()?;
+                lock.lock_shared()?;
                 0
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         };
         let log = TempLog {
             file,
+            _lock: lock,
             noted: HashSet::new(),
         };
         Ok((log, removed))
@@ -91,12 +91,14 @@ fn clean(path: &Path, root: &Path) -> io::Result<usize> {
         if rel.split(|&b| b == b'/').any(|c| c == b"..") {
             continue;
         }
-        let dir = root.join(std::ffi::OsStr::from_bytes(&rel));
+        let dir = root.join(platform::name_os(&rel));
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for e in entries.flatten() {
-            if is_temp(e.file_name().as_bytes()) && std::fs::remove_file(e.path()).is_ok() {
+            if is_temp(&platform::name_bytes(&e.file_name()))
+                && std::fs::remove_file(e.path()).is_ok()
+            {
                 removed += 1;
             }
         }

@@ -27,6 +27,7 @@ fuser = { version = "0.19", default-features = false }
 # on, use this line instead of the one above and build with RUSTFLAGS='--cfg acola_fuse_uring'.
 # fuser = { git = "https://github.com/Skory/fuser", rev = "842615a1237b8a411651ab007053a342e1e5098e", default-features = false, features = ["io-uring"] }
 libc = "0.2"
+windows-sys = "0.61"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acola_fuse_uring)'] }

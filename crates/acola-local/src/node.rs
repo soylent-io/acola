@@ -6,16 +6,14 @@
 //! (file id, birth time). Mount points get ids of their own and show as empty directories.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use acola_proto::{Kind, NodeRef};
 
-use crate::platform::{self, RawEntry, Stat, err};
+use crate::exec::Executables;
+use crate::platform::{self, AsFd, BorrowedFd, OwnedFd, RawEntry, Stat, err, errno};
 
 /// Names remembered per hard-linked file.
 const MAX_LINKS: usize = 4;
@@ -119,6 +117,7 @@ pub struct Tree {
     root: OwnedFd,
     root_stat: Stat,
     nodes: RwLock<Nodes>,
+    executables: Option<Executables>,
 }
 
 /// An object found by its NodeRef: its parent directory, its name there and its attributes.
@@ -149,13 +148,42 @@ impl Tree {
         let root = platform::open_root(path)?;
         let root_stat = platform::fstat(root.as_fd())?;
         if NodeRef::local(root_stat.ino).is_none() {
-            return Err(err(libc::EOVERFLOW));
+            return Err(err(errno::EOVERFLOW));
         }
         Ok(Tree {
             root,
             root_stat,
             nodes: RwLock::default(),
+            executables: None,
         })
+    }
+
+    /// Shows the files `e` says are executable so, whatever their modes here.
+    #[must_use]
+    pub fn with_executables(mut self, e: Executables) -> Tree {
+        self.executables = Some(e);
+        self
+    }
+
+    /// Marks the executable files among `entries` of directory `dir`, names and attributes as
+    /// they are about to be shown.
+    pub(crate) fn mark_executable<'a>(
+        &self,
+        dir: NodeRef,
+        entries: impl IntoIterator<Item = (&'a [u8], &'a mut Stat)>,
+    ) {
+        let Some(e) = &self.executables else { return };
+        let mut files = (entries.into_iter())
+            .filter(|(_, st)| st.kind == Kind::File)
+            .peekable();
+        if files.peek().is_some()
+            && let Ok(path) = self.path_bytes(dir)
+        {
+            let here = e.of(&path);
+            for (name, st) in files {
+                here.mark(name, st);
+            }
+        }
     }
 
     pub fn root(&self) -> NodeRef {
@@ -243,7 +271,7 @@ impl Tree {
             }
             return Ok(id);
         }
-        let id = NodeRef::local(e.stat.ino).ok_or_else(|| err(libc::EOVERFLOW))?;
+        let id = NodeRef::local(e.stat.ino).ok_or_else(|| err(errno::EOVERFLOW))?;
         if id == self.root() {
             return Ok(id);
         }
@@ -377,11 +405,11 @@ impl Tree {
         let mut path = Vec::new();
         let mut cur = node;
         while cur != self.root() {
-            let n = nodes.map.get(&cur).ok_or_else(|| err(libc::ESTALE))?;
-            let link = n.links.first().ok_or_else(|| err(libc::ENOENT))?;
+            let n = nodes.map.get(&cur).ok_or_else(|| err(errno::ESTALE))?;
+            let link = n.links.first().ok_or_else(|| err(errno::ENOENT))?;
             // A mount point has a path but nothing below it does.
             if (n.mount.is_some() && cur != node) || path.len() >= MAX_DEPTH {
-                return Err(err(libc::ENOENT));
+                return Err(err(errno::ENOENT));
             }
             path.push(link.name.clone());
             cur = link.parent;
@@ -422,7 +450,7 @@ impl Tree {
                     let path = self.path_in(&nodes, link.parent).ok();
                     path.filter(|_| !mount).map(|p| joined(&p))
                 });
-                let path = dir.as_ref()?.join(OsStr::from_bytes(&link.name));
+                let path = dir.as_ref()?.join(platform::name_os(&link.name));
                 Some((path, std::cmp::Reverse(seen.ctime), seen.size))
             })
             .collect::<Vec<_>>();
@@ -435,9 +463,9 @@ impl Tree {
     /// A real object's names and birth time.
     fn links(&self, node: NodeRef) -> io::Result<(Vec<Link>, Option<i64>)> {
         let nodes = self.nodes.read().unwrap();
-        let n = nodes.map.get(&node).ok_or_else(|| err(libc::ESTALE))?;
+        let n = nodes.map.get(&node).ok_or_else(|| err(errno::ESTALE))?;
         if n.mount.is_some() {
-            return Err(err(libc::EXDEV));
+            return Err(err(errno::EXDEV));
         }
         Ok((n.links.clone(), n.birth))
     }
@@ -485,7 +513,7 @@ impl Tree {
             return Ok(Opened::MountPoint(st));
         }
         let (links, birth) = self.links(node)?;
-        let mut last = err(libc::ENOENT);
+        let mut last = err(errno::ENOENT);
         for link in links {
             let opened = self.path(link.parent).and_then(|mut path| {
                 path.push(link.name);
@@ -505,7 +533,7 @@ impl Tree {
     pub fn dir_fd(&self, node: NodeRef) -> io::Result<OwnedFd> {
         match self.open_dir(node)? {
             Opened::Dir(fd, _) => Ok(fd),
-            Opened::MountPoint(_) => Err(err(libc::EXDEV)),
+            Opened::MountPoint(_) => Err(err(errno::EXDEV)),
         }
     }
 
@@ -513,10 +541,10 @@ impl Tree {
     /// attributes.
     pub fn locate(&self, node: NodeRef) -> io::Result<Located> {
         if node == self.root() {
-            return Err(err(libc::EINVAL));
+            return Err(err(errno::EINVAL));
         }
         let (links, birth) = self.links(node)?;
-        let mut last = err(libc::ENOENT);
+        let mut last = err(errno::ENOENT);
         for link in links {
             let found = self.dir_fd(link.parent).and_then(|dir| {
                 let stat = platform::stat_at(dir.as_fd(), &link.name)?;
@@ -531,7 +559,7 @@ impl Tree {
             match found {
                 Ok(l) => return Ok(l),
                 Err(e) => {
-                    if e.raw_os_error() == Some(libc::ENOENT) {
+                    if e.raw_os_error() == Some(errno::ENOENT) {
                         self.unlearn(node, link.parent, &link.name);
                     }
                     last = e;
@@ -555,7 +583,7 @@ impl Tree {
 
 /// Names joined into a relative path.
 fn joined(names: &[Box<[u8]>]) -> PathBuf {
-    PathBuf::from(OsStr::from_bytes(&names.join(&b'/')))
+    PathBuf::from(&*platform::name_os(&names.join(&b'/')))
 }
 
 /// A mount point shows as an empty, read-only directory.
@@ -577,7 +605,7 @@ fn same_birth(a: Option<i64>, b: Option<i64>) -> bool {
 /// (file id, birth time) identity (D3): a reused file id is another object.
 pub fn check(node: NodeRef, birth: Option<i64>, st: &Stat) -> io::Result<()> {
     if st.ino != node.0 || !same_birth(birth, st.birth) {
-        return Err(err(libc::ESTALE));
+        return Err(err(errno::ESTALE));
     }
     Ok(())
 }

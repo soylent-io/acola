@@ -5,12 +5,9 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::platform;
+use crate::platform::{self, AsFd};
 use acola_proto::{Secret, hex, unhex};
 
 /// The file that marks a tree root: the project config. A directory of that name (`~/.acola`)
@@ -22,12 +19,18 @@ const MARKER: &str = ".acola";
 /// another tree (a git worktree, a submodule) is a tree of its own.
 pub fn tree_root(cwd: &Path) -> PathBuf {
     cwd.ancestors()
-        .find(|a| {
-            fs::metadata(a.join(MARKER)).is_ok_and(|m| m.is_file())
-                || fs::symlink_metadata(a.join(".git")).is_ok()
-        })
+        .find(|a| fs::metadata(a.join(MARKER)).is_ok_and(|m| m.is_file()) || has_git(a))
         .unwrap_or(cwd)
         .to_path_buf()
+}
+
+/// The git work tree `path` is in.
+pub fn git_top(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|a| has_git(a))
+}
+
+fn has_git(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join(".git")).is_ok()
 }
 
 /// A tree as the registry knows it.
@@ -63,15 +66,10 @@ impl Registry {
     }
 
     /// The client's data directory: `~/Library/Application Support/acola` on macOS,
-    /// `$XDG_DATA_HOME/acola` or `~/.local/share/acola` elsewhere.
+    /// `%LOCALAPPDATA%\acola` on Windows, `$XDG_DATA_HOME/acola` or `~/.local/share/acola`
+    /// elsewhere.
     pub fn default_dir() -> io::Result<PathBuf> {
-        let home = || {
-            std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(PathBuf::from)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))
-        };
-        Ok(platform::data_dir(home()?))
+        Ok(platform::data_dir(platform::home_dir()?))
     }
 
     /// The tree rooted at `root`: its entry, found by (volume id, file id), taken over by path
@@ -124,15 +122,8 @@ impl Registry {
     }
 
     fn lock(&self) -> io::Result<File> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)?;
-        let f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
+        platform::private_dir(&self.dir)?;
+        let f = platform::private_file(OpenOptions::new().create(true).truncate(false).write(true))
             .open(self.dir.join("trees.lock"))?;
         f.lock()?;
         Ok(f)
@@ -185,16 +176,13 @@ impl Registry {
                 e.file_id,
                 hex(&e.key.0),
                 e.used,
-                escape(e.path.as_os_str().as_bytes())
+                escape(&platform::name_bytes(e.path.as_os_str()))
             ));
         }
         let tmp = self.dir.join("trees.tmp");
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut f =
+            platform::private_file(OpenOptions::new().create(true).truncate(true).write(true))
+                .open(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
         fs::rename(tmp, self.dir.join("trees"))
@@ -224,7 +212,7 @@ fn parse(line: &str) -> Option<TreeEntry> {
     let file_id = f.next()?.parse().ok()?;
     let key = Secret(unhex(f.next()?)?);
     let used = f.next()?.parse().ok()?;
-    let path = PathBuf::from(std::ffi::OsString::from_vec(unescape(f.next()?)?));
+    let path = PathBuf::from(&*platform::name_os(&unescape(f.next()?)?));
     Some(TreeEntry {
         id,
         key,
@@ -278,7 +266,7 @@ fn unescape(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn escape_round_trip(b: &[u8]) -> Option<Vec<u8>> {
     unescape(&escape(b))
 }
