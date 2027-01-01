@@ -128,15 +128,13 @@ pub fn send(
     stop: &dyn Fn() -> bool,
 ) -> Result<Counts, String> {
     let dir = work.join(CHECKOUT);
-    let found = walk(git, &dir, rules, warn)?;
+    let mut unread = 0;
+    let found = walk(git, &dir, rules, &mut |w| {
+        unread += 1;
+        warn(w);
+    })?;
     let scope = pull::Checkout { dir: &dir };
-    Ok(pull::sync(
-        &scope,
-        &work.join(SENT),
-        found,
-        &[],
-        client,
-        warn,
-        stop,
-    ))
+    let mut counts = pull::sync(&scope, &work.join(SENT), found, &[], client, warn, stop);
+    counts.failed += unread;
+    Ok(counts)
 }

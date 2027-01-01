@@ -94,6 +94,7 @@ pub struct Counts {
     pub left: u64,
     /// Changed locally, and the build wrote it again: kept, the build's version beside it.
     pub aside: u64,
+    /// Not read on the host, not sent or not removed: acola exits 70.
     pub failed: u64,
     /// Requests the pull sent to the client.
     pub round_trips: u64,
@@ -144,16 +145,21 @@ pub fn pull_until(
     stop: &dyn Fn() -> bool,
 ) -> Counts {
     let mut found = Vec::new();
+    let mut unread = 0;
+    let mut missed = |w| {
+        unread += 1;
+        warn(w);
+    };
     for dir in rules.dirs() {
-        scan(work, rules, dir, &mut found, warn);
+        scan(work, rules, dir, &mut found, &mut missed);
     }
     // Files kept by file globs, outside output directories (P8): the scan from the root skips
     // the output directories.
     if rules.has_globs() {
-        scan(work, rules, Path::new(""), &mut found, warn);
+        scan(work, rules, Path::new(""), &mut found, &mut missed);
     }
     let scope = Outputs { work, rules };
-    sync(
+    let mut counts = sync(
         &scope,
         &manifest_path(work),
         found,
@@ -161,7 +167,9 @@ pub fn pull_until(
         client,
         warn,
         stop,
-    )
+    );
+    counts.failed += unread;
+    counts
 }
 
 /// Where the files of a sync are on the host, and what a file that came back before and is not

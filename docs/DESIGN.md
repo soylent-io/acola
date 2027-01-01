@@ -181,9 +181,9 @@ while 1 MiB of output waits, as a slow terminal would, and a stdout that blocks 
 of further output, so the agent waits too; Ctrl-C still reaches the build. A stream that fails
 takes no more output and the build goes on; a closed pipe is not a failure. EXIT, with the exit
 code and the statistics, leaves only after the last output frame and the last result. acola's
-exit code is the build's, 128 + N for signal N, 70 when a result could not be applied or the
-output could not be written, 255 when the connection was lost or EXIT carries a code outside
-0–255 (or none).
+exit code is the build's, 128 + N for signal N, 70 when a result could not be sent back or
+applied or the output could not be written, 255 when the connection was lost or EXIT carries a
+code outside 0–255 (or none).
 
 ## Results: copying back
 

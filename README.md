@@ -95,10 +95,10 @@ With that `.acola`, `cargo acola build`, `cargo acola test` or `cargo acola clip
 
 ### Building a commit without a clone
 
-`acola --git REPO@REV HOST -- CMD` builds a repository's commit without a local clone: the build
-host fetches it itself, in one compressed transfer over its own link, and only the results cross
-yours. `REPO` is `OWNER/REPO` on GitHub or an `https://` URL; `REV` is a full commit hash, a
-branch or a tag (acola prints the hash a branch or tag names now).
+`acola --git REPO@REV HOST -- CMD` builds a repository's commit without a local clone, on a Linux
+build host for now: the host fetches it itself, in one compressed transfer over its own link, and
+only the results cross yours. `REPO` is `OWNER/REPO` on GitHub or an `https://` URL; `REV` is a
+full commit hash, a branch or a tag (acola prints the hash a branch or tag names now).
 
 ```sh
 acola --git antirez/kilo@master buildhost -- make   # results in ./kilo

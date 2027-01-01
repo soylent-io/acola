@@ -1069,7 +1069,10 @@ fn git_session(h: &Handle, s: &Arc<Shared>, opts: &Options, url: &str, rev: &str
         Ok(c) => c,
         Err(e) => {
             say(h, &format!("acola: results: {e}"));
-            Default::default()
+            crate::pull::Counts {
+                failed: 1,
+                ..Default::default()
+            }
         }
     };
     if let Some(n) = counts.stopped {

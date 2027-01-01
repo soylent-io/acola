@@ -31,12 +31,16 @@ sent.
 
 ### Requirement: Results applied before exit
 acola SHALL exit only after every result has been applied to the local tree. When a result cannot
-be applied, acola SHALL exit 70 and list the paths, even if the build succeeded.
+be sent back or applied, acola SHALL exit 70 and list the paths, even if the build succeeded.
 
 #### Scenario: Case collision on a case-insensitive Mac
 - **WHEN** the build creates `Out.txt` and `out.txt` in one directory and the local file system
   ignores case
 - **THEN** acola exits 70 and names both paths
+
+#### Scenario: The build host's disk is full
+- **WHEN** the build succeeds and the agent cannot stage a result to send it back
+- **THEN** acola exits 70 and names the path, and the next build sends the result
 
 ### Requirement: Kept outputs
 The build host SHALL keep the outputs a build wrote, encrypted with a key only the client holds,

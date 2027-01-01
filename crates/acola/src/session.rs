@@ -247,13 +247,19 @@ impl Outcome {
             .map_or(0, |&(_, v)| v)
     }
 
+    /// Results the agent could not send back, in the copy-back or the pull; its stderr lines
+    /// name them.
+    fn unsent(&self) -> bool {
+        self.stat("overlay_failed") > 0 || self.stat("pull_failed") > 0
+    }
+
     /// acola's exit status (D13, D21): 255 for a lost connection, 70 when results failed to
-    /// apply or the build's output could not be written, else the build's status, 128 + N for
-    /// signal N; 255 for a status outside 0–255 or none.
+    /// come back or apply or the build's output could not be written, else the build's status,
+    /// 128 + N for signal N; 255 for a status outside 0–255 or none.
     pub fn code(&self) -> u8 {
         match self.end {
             End::Lost(_) | End::Refused(_) => 255,
-            _ if !self.failures.is_empty() || self.output_error.is_some() => 70,
+            _ if !self.failures.is_empty() || self.output_error.is_some() || self.unsent() => 70,
             End::Exit {
                 code: Some(c),
                 signal: _,
@@ -449,6 +455,8 @@ struct State {
     refused: Option<String>,
     /// The capabilities agreed at the agent's HELLO.
     agreed: Option<u64>,
+    /// The build host's system, from the agent's HELLO.
+    system: String,
     /// CRED_NEEDED's server, until it is answered (change git-source G7).
     cred_needed: Option<String>,
     /// COMMIT: what the agent built, or why not (G6).
@@ -479,6 +487,21 @@ struct Shared {
     keeps: bool,
     /// Both sides offered PACED_READS ([`Out::parts`]).
     parts: Arc<AtomicBool>,
+}
+
+/// Why an agent without [`acola_proto::hello::caps::GIT`] builds no commit: only Linux agents
+/// do so far (change git-source), and an old one needs an update.
+fn no_git(host: &str, system: &str) -> String {
+    let system = match system {
+        "macos" => "macOS",
+        "freebsd" => "FreeBSD",
+        _ => {
+            return format!(
+                "the agent on {host} does not build commits; update it with acola --install {host}"
+            );
+        }
+    };
+    format!("--git needs a Linux build host; {host} runs {system}")
 }
 
 /// The warning for an agent of a release before `pull_files` named what stays on the host: it
@@ -689,6 +712,7 @@ fn run_with(
             skew: None,
             refused: None,
             agreed: None,
+            system: String::new(),
             cred_needed: None,
             commit: None,
         }),
@@ -1094,10 +1118,7 @@ fn git_start(
         match st.agreed {
             None => {}
             Some(caps) if caps & acola_proto::hello::caps::GIT == 0 => {
-                return Err(format!(
-                    "the agent on {0} does not build commits; update it with acola --install {0}",
-                    g.host
-                ));
+                return Err(no_git(&g.host, &st.system));
             }
             Some(_) if !sent => {
                 out.send(&LocalMsg::Git(GitSource {
@@ -1212,7 +1233,11 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
     match msg {
         RemoteMsg::Hello(hello) => {
             let agreed = acola_proto::hello::settle::<LocalMsg>(&hello.head, hello.decodes)?;
-            lock(&s.state).agreed = Some(agreed.capabilities);
+            {
+                let mut st = lock(&s.state);
+                st.agreed = Some(agreed.capabilities);
+                st.system = String::from_utf8_lossy(hello.system).into_owned();
+            }
             s.cv.notify_all();
             // An agent without the mode runs every build plain and never says so: no result
             // needs a sync (journal operations start at 1).
@@ -2866,6 +2891,17 @@ mod tests {
         assert_eq!(o(exit(None, Some(200)), vec![]).code(), 255);
         assert_eq!(o(End::Lost("x".into()), vec![f.clone()]).code(), 255);
         assert_eq!(o(exit(None, Some(9)), vec![f]).code(), 70);
+        // So do results the agent could not send back.
+        let unsent = |end, name: &str, n| Outcome {
+            stats: vec![(name.into(), n)],
+            ..o(end, vec![])
+        };
+        for name in ["overlay_failed", "pull_failed"] {
+            assert_eq!(unsent(exit(Some(0), None), name, 1).code(), 70);
+            assert_eq!(unsent(exit(Some(3), None), name, 2).code(), 70);
+            assert_eq!(unsent(exit(Some(0), None), name, 0).code(), 0);
+            assert_eq!(unsent(End::Lost("x".into()), name, 1).code(), 255);
+        }
         // Output that could not be written counts as a result that could not be applied.
         let unwritten = |end| Outcome {
             output_error: Some("writing the build's stdout: x".into()),
@@ -3121,6 +3157,17 @@ mod tests {
         assert_eq!(o.end, End::Refused("h:1 has no branch or tag main".into()));
         assert_eq!(o.code(), 255);
         assert!(!sent.contains(&"RUN"), "{sent:?}");
+    }
+
+    #[test]
+    fn git_on_another_system_needs_a_linux_host_not_an_update() {
+        for (system, name) in [("macos", "macOS"), ("freebsd", "FreeBSD")] {
+            assert_eq!(
+                no_git("bh", system),
+                format!("--git needs a Linux build host; bh runs {name}")
+            );
+        }
+        assert!(no_git("bh", "linux").contains("acola --install bh"));
     }
 
     #[test]

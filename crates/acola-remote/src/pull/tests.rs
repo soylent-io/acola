@@ -442,7 +442,8 @@ fn an_unreadable_directory_leaves_the_rest_and_the_manifest() {
     fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(w.len() == 1 && w[0].contains("target/release/sub"), "{w:?}");
     assert_eq!(c.take_log(), ["put target/release/z"]);
-    assert_eq!((n.sent, n.removed), (1, 0));
+    // A failure, for exit 70.
+    assert_eq!((n.sent, n.removed, n.failed), (1, 0, 1));
     // `sub/b` stays acola's: removed on the host, it goes here too.
     fs::remove_file(h.path("target/release/sub/b")).unwrap();
     let (n, _) = h.pull(&rules, &mut c);

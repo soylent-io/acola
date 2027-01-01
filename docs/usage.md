@@ -125,7 +125,8 @@ acola [--stats] [--trace-out FILE] [-R] [--keep-setid] [--ssh CMD | --connect CM
   the current directory. An `.acola` above the git work tree does not count, so a git worktree
   or submodule inside another tree is a tree of its own.
 - acola's exit status is the build's, 128 + N when signal N ended it or stopped the copy-back
-  or the pull after it (255 for N of 127 or more), 70 when a result or the build's output could
+  or the pull after it (255 for N of 127 or more), 70 when a result could not be sent back (the
+  build host's disk is full, say) or written locally, or the build's output could
   not be written locally (what failed goes to standard error; a closed pipe, as in
   `acola … | head`, is not a failure), and 255 when the
   connection was lost, the agent sent an exit code outside 0–255, or acola failed here before

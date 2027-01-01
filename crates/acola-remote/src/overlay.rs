@@ -613,7 +613,7 @@ impl Started {
 }
 
 /// The mode's counters for `--stats`: whether the build ran in it, its start and its copy-back.
-pub fn stats(mounted: bool, st: &Started, back: Option<&Report>) -> [(&'static str, u64); 7] {
+pub fn stats(mounted: bool, st: &Started, back: Option<&Report>) -> [(&'static str, u64); 8] {
     let r = &st.reconciled;
     let n = |v: usize| v as u64;
     [
@@ -623,6 +623,8 @@ pub fn stats(mounted: bool, st: &Started, back: Option<&Report>) -> [(&'static s
             "overlay_conflicts",
             n(r.conflict_count() + back.map_or(0, Report::conflict_count)),
         ),
+        // The copy-back tries again what the start could not send.
+        ("overlay_failed", n(back.unwrap_or(r).failed.len())),
         ("overlay_reconciled", n(r.sent + r.dropped)),
         ("overlay_lost", n(st.lost.len())),
         ("overlay_power_loss", st.power_loss as u64),

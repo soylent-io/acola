@@ -1350,6 +1350,14 @@ fn a_result_not_copied_back_waits_for_the_next_start() {
     c.puts_left = Some(1);
     let r = h.copy_back(&mut c, &|_| Base::Absent).unwrap();
     assert_eq!(r.failed.len(), 1);
+    // The client exits 70 on it, unless a copy-back after the start's failure sent it.
+    assert!(stats(true, &Started::default(), Some(&r)).contains(&("overlay_failed", 1)));
+    let start = Started {
+        reconciled: r,
+        ..Started::default()
+    };
+    assert!(stats(false, &start, None).contains(&("overlay_failed", 1)));
+    assert!(stats(true, &start, Some(&Report::default())).contains(&("overlay_failed", 0)));
     c.bye();
     h.confirm().unwrap();
     let missing = if c.get("a").is_some() { "b" } else { "a" };
