@@ -742,9 +742,12 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         let _running = running;
         if stream_results {
             let (host, pulls) = (&mut host, &mut pulls);
-            thread::Builder::new()
+            let started = thread::Builder::new()
                 .name("acola-stream".into())
-                .spawn_scoped(scope, move || streaming.run(host, pulls))?;
+                .spawn_scoped(scope, move || streaming.run(host, pulls));
+            if let Err(e) = started {
+                warn(format!("results wait for the build's end: {e}"));
+            }
         }
         wait_build(s, h, &mut build.child, || {
             if let Some((f, fd)) = fuse.take_if(|(f, _)| f.is_finished()) {

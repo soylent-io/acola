@@ -705,8 +705,10 @@ fn a_streamed_file_written_again_goes_again() {
             let o = h.stream(&mut s, &rules, &mut c, &[app]);
             assert_eq!(o, [Offer::Left]);
         }
-        let n = h.end(&s, &rules, &mut c);
+        let mut said = Vec::new();
+        let n = pull_until(&s, &rules, &[], &mut c, &mut |w| said.push(w), &|| false);
         assert_eq!((n.sent, n.aside), (1, refused as u64), "{n:?}");
+        assert_eq!(said.len(), refused as usize, "{said:?}");
         let (here, beside) = match refused {
             true => ("one", 1),
             false => ("two", 0),
@@ -718,4 +720,66 @@ fn a_streamed_file_written_again_goes_again() {
         });
         assert_eq!(asides.count(), beside);
     }
+}
+
+/// A version logged may not have reached the client: the one it has is acola's too, for the
+/// removal and for the overlay's check of kept files.
+#[test]
+fn an_earlier_version_on_the_client_is_known() {
+    for first_streamed in [false, true] {
+        let h = Host::new(&["target"]);
+        let app = "target/debug/app";
+        h.write(app, "one", 0o755);
+        let rules = h.rules(CARGO);
+        let mut c = Fake::default();
+        if first_streamed {
+            let mut s = Streamed::new(h.work.path());
+            h.stream(&mut s, &rules, &mut c, &[app]);
+        } else {
+            h.end(&Streamed::new(h.work.path()), &rules, &mut c);
+        }
+        let Some(Attr { size, mtime, .. }) = c.stat(app.as_bytes()).unwrap() else {
+            panic!("not here");
+        };
+        // Logged, but never sent.
+        let e = Entry::File {
+            mode: 0o755,
+            size: 5,
+            mtime: 7,
+        };
+        let mut line = Vec::new();
+        write_line(&mut line, app.as_bytes(), &e).unwrap();
+        let log = streamed_path(h.work.path());
+        RealDisk.append(&log, &line).unwrap();
+        let known = known(&RealDisk, h.work.path()).unwrap();
+        assert!(pulled_as(&known, app.as_bytes(), size, mtime));
+        assert!(pulled_as(&known, app.as_bytes(), 5, 7));
+
+        fs::remove_file(h.path(app)).unwrap();
+        let n = h.end(&Streamed::new(h.work.path()), &rules, &mut c);
+        assert_eq!((n.removed, n.left), (1, 0), "{first_streamed}");
+        assert_eq!(c.file(app), None);
+    }
+}
+
+/// Another plain build of the tree streams while this one's pull runs: its record stays.
+#[test]
+fn a_log_another_session_added_to_stays() {
+    let h = Host::new(&["target"]);
+    h.write("target/debug/app", "one", 0o755);
+    let rules = h.rules(CARGO);
+    let mut c = Fake::default();
+    let mut s = Streamed::new(h.work.path());
+    h.stream(&mut s, &rules, &mut c, &["target/debug/app"]);
+    let log = streamed_path(h.work.path());
+    let other = || {
+        RealDisk.append(&log, b"F 493 3 7 74\n").unwrap();
+        false
+    };
+    pull_until(&s, &rules, &[], &mut c, &mut |w| panic!("{w}"), &other);
+    assert!(
+        known(&RealDisk, h.work.path())
+            .unwrap()
+            .contains_key(&b"t"[..])
+    );
 }

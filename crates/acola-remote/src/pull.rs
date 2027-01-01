@@ -36,25 +36,34 @@ fn streamed_path(work: &Path) -> PathBuf {
     work.join("pull/streamed")
 }
 
+/// The versions of each file that may have come back, oldest first: one logged may not have
+/// reached the client.
+pub(crate) type Versions = BTreeMap<Vec<u8>, Vec<Entry>>;
+
 /// What came back to the client, as the host state `work` on `disk` says.
-pub(crate) fn known(disk: &dyn Disk, work: &Path) -> io::Result<Manifest> {
-    let mut m = (disk.read(&manifest_path(work))?)
+pub(crate) fn known(disk: &dyn Disk, work: &Path) -> io::Result<Versions> {
+    let m = (disk.read(&manifest_path(work))?)
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|t| parse_manifest(&t).ok())
         .unwrap_or_default();
-    m.extend(parse_streamed(
-        &disk.read(&streamed_path(work))?.unwrap_or_default(),
-    ));
-    Ok(m)
+    let mut all: Versions = m.into_iter().map(|(rel, e)| (rel, vec![e])).collect();
+    for (rel, more) in parse_streamed(&disk.read(&streamed_path(work))?.unwrap_or_default()) {
+        all.entry(rel).or_default().extend(more);
+    }
+    Ok(all)
 }
 
 /// The lines of `text` before one that is torn, as a power loss leaves the last.
-fn parse_streamed(text: &[u8]) -> Manifest {
-    text.split_inclusive(|&b| b == b'\n')
+fn parse_streamed(text: &[u8]) -> Versions {
+    let mut all = Versions::new();
+    let lines = text
+        .split_inclusive(|&b| b == b'\n')
         .filter(|l| l.ends_with(b"\n"))
-        .map_while(|l| parse_manifest(std::str::from_utf8(l).ok()?).ok())
-        .flatten()
-        .collect()
+        .map_while(|l| parse_manifest(std::str::from_utf8(l).ok()?).ok());
+    for (rel, e) in lines.flatten() {
+        all.entry(rel).or_default().push(e);
+    }
+    all
 }
 
 /// The pulls of this session's build while it ran (P4).
@@ -415,17 +424,27 @@ pub(crate) fn sync(
 ) -> Counts {
     let mut old = read_manifest(manifest).unwrap_or_default();
     let log = scope.streamed().map(|s| streamed_path(&s.work));
-    let logged = (log.as_ref())
-        .and_then(|p| RealDisk.read(p).ok().flatten())
-        .map(|b| parse_streamed(&b));
+    let read_log = || log.as_ref().and_then(|p| RealDisk.read(p).ok().flatten());
+    let logged = read_log();
     // Else the manifest on disk is `old`.
     let merged = logged.is_some();
-    old.extend(logged.into_iter().flatten());
+    let requests = client.requests();
+    for (rel, versions) in parse_streamed(logged.as_deref().unwrap_or_default()) {
+        if (scope.streamed()).is_some_and(|s| s.files.contains_key(&rel)) {
+            continue;
+        }
+        // The one the client has: the last may not have reached it.
+        let seen = client.stat(&rel).ok().flatten();
+        let mut all = old.remove(&rel).into_iter().chain(versions).rev();
+        let last = all.next();
+        let here = (last.iter().cloned().chain(all))
+            .find(|e| has(client, &rel, seen.as_ref(), e).unwrap_or(false));
+        old.extend(here.or(last).map(|e| (rel, e)));
+    }
     old.retain(|rel, _| !dropped.contains(rel));
     for (rel, (entry, _)) in scope.streamed().iter().flat_map(|s| &s.files) {
         old.insert(rel.clone(), entry.clone());
     }
-    let requests = client.requests();
     found.sort_by(|a, b| a.0.cmp(&b.0));
     let mut counts = Counts::default();
     let mut new = Manifest::new();
@@ -499,9 +518,9 @@ pub(crate) fn sync(
         && let Err(e) = write_manifest(manifest, &new)
     {
         warn(format!("pull: {}: {e}", manifest.display()));
-    } else if let Some(log) = log.filter(|_| merged) {
-        // The manifest has it all now.
-        let _ = fs::remove_file(log);
+    } else if merged && read_log() == logged {
+        // The manifest has it all now. Else a session beside this one added to it.
+        let _ = log.as_ref().map(fs::remove_file);
     }
     counts.round_trips = client.requests() - requests;
     counts
@@ -632,30 +651,28 @@ fn put(
         }
         return Ok(());
     }
-    let mut target = rel.to_vec();
-    if streamed == Some(false) && !client.wait_taken(rel)? {
-        // The local file changed during the build, and stays.
-        target = aside(rel);
-        counts.aside += 1;
-    }
+    // The client did not take the one streamed: its file changed during the build, and stays.
+    let mut kept = streamed == Some(false) && !client.wait_taken(rel)?;
     if scope.guards_local() && seen.is_some() {
         let ours = match old {
             Some(o) => has(client, rel, seen.as_ref(), o)?,
             None => false,
         };
-        if !ours {
-            if old == Some(entry) {
-                counts.unchanged += 1;
-                return Ok(());
-            }
-            target = aside(rel);
-            counts.aside += 1;
-            warn(format!(
-                "{}: changed here; kept; the build's version is in {}",
-                show(rel),
-                show(&target)
-            ));
+        if !ours && old == Some(entry) {
+            counts.unchanged += 1;
+            return Ok(());
         }
+        kept |= !ours;
+    }
+    let mut target = rel.to_vec();
+    if kept {
+        target = aside(rel);
+        counts.aside += 1;
+        warn(format!(
+            "{}: changed here; kept; the build's version is in {}",
+            show(rel),
+            show(&target)
+        ));
     }
     match entry {
         Entry::File { mode, size, mtime } => {
@@ -736,9 +753,10 @@ pub(crate) fn parse_manifest(text: &str) -> io::Result<Manifest> {
     Ok(m)
 }
 
-/// Whether the client's file of `size` and `mtime` at `rel` is the copy a pull left there.
-pub(crate) fn pulled_as(m: &Manifest, rel: &[u8], size: u64, mtime: i64) -> bool {
-    matches!(m.get(rel), Some(Entry::File { size: s, mtime: t, .. }) if *s == size && *t == mtime)
+/// Whether the client's file of `size` and `mtime` at `rel` is a copy a pull left there.
+pub(crate) fn pulled_as(all: &Versions, rel: &[u8], size: u64, mtime: i64) -> bool {
+    (all.get(rel).into_iter().flatten())
+        .any(|e| matches!(e, Entry::File { size: s, mtime: t, .. } if *s == size && *t == mtime))
 }
 
 fn write_line(f: &mut impl Write, rel: &[u8], e: &Entry) -> io::Result<()> {

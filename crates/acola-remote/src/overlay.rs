@@ -2138,7 +2138,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 struct Check {
     old: BTreeMap<Vec<u8>, Bases>,
     /// The pull manifest: local copies a pull left.
-    pulled: crate::pull::Manifest,
+    pulled: crate::pull::Versions,
     seen: Vec<u8>,
     drop: Vec<Vec<u8>>,
 }
