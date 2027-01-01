@@ -23,6 +23,7 @@ use acola_proto::{
 use crate::git_index::{Index, Owner, Shown};
 use crate::staging::{Blob, Staging};
 use crate::store::{CHUNK, Refused, Store};
+use crate::stream::Stamp;
 
 pub type Ino = u64;
 /// The root's inode.
@@ -50,7 +51,7 @@ const INDEX_MAX: u64 = 64 << 20;
 pub const WAIT_LOG_MAX: usize = 262_144;
 
 /// A path's directory, empty at the top, and its name.
-fn split_path(path: &[u8]) -> (&[u8], &[u8]) {
+pub(crate) fn split_path(path: &[u8]) -> (&[u8], &[u8]) {
     match path.iter().rposition(|&b| b == b'/') {
         Some(i) => (&path[..i], &path[i + 1..]),
         None => (b"", path),
@@ -387,6 +388,8 @@ struct Node {
     torn: Option<Torn>,
     /// Set once the build reads it as a git index.
     index: Option<Box<GitIndex>>,
+    /// Made by a streamed result: the kernel is not told of it (overlay-mode V3).
+    veiled: bool,
 }
 
 /// A file edited on the client in a way its readers cannot see: they may have taken the old size
@@ -720,6 +723,7 @@ pub struct State {
     index_wait: HashMap<Ino, Vec<IndexWait>>,
     /// By index.
     rechecks: HashMap<Ino, Recheck>,
+    streaming: Streaming,
 }
 
 /// What the build reads of a git index at one version, the same for as long as the kernel may
@@ -763,7 +767,7 @@ fn stored_as(set: i64, got: i64) -> bool {
         .any(|unit| set - set.rem_euclid(*unit) == got)
 }
 
-fn now_ns() -> i64 {
+pub(crate) fn now_ns() -> i64 {
     acola_proto::wire_time(SystemTime::now())
 }
 
@@ -867,6 +871,7 @@ impl Fs {
             git_owner: HashMap::new(),
             index_wait: HashMap::new(),
             rechecks: HashMap::new(),
+            streaming: Streaming::default(),
         };
         let ino = s.learn(root, attr);
         debug_assert_eq!(ino, ROOT);
@@ -1029,7 +1034,13 @@ impl Fs {
         let done = counted(timed(ItemKind::Listing, Some(parent), done), |a| {
             a.as_ref().map(|a| a.ino)
         });
-        self.with(|s, up| s.lookup(up, parent, name, done));
+        self.with(|s, up| s.lookup(up, parent, name, false, done));
+    }
+
+    /// [`Fs::lookup`] for the agent itself, which also sees what streaming hides from the kernel.
+    pub fn lookup_all(&self, parent: Ino, name: &[u8], done: Done<Option<Attr>>) {
+        let done = timed(ItemKind::Listing, None, done);
+        self.with(|s, up| s.lookup(up, parent, name.into(), true, done));
     }
 
     /// The kernel dropped `n` lookups of `ino` (FORGET).
@@ -1087,7 +1098,54 @@ impl Fs {
 
     /// Opens a directory once its listing is whole; the handle reads a snapshot of it.
     pub fn opendir(&self, ino: Ino, done: Done<u64>) {
-        self.with(|s, up| s.opendir(up, ino, timed(ItemKind::Listing, Some(ino), done)));
+        self.with(|s, up| s.opendir(up, ino, false, timed(ItemKind::Listing, Some(ino), done)));
+    }
+
+    /// [`Fs::opendir`] as [`Fs::lookup_all`].
+    pub fn opendir_all(&self, ino: Ino, done: Done<u64>) {
+        self.with(|s, up| s.opendir(up, ino, true, timed(ItemKind::Listing, None, done)));
+    }
+
+    /// Results are sent from now on while the build runs (overlay-mode V3). With `veil`, the
+    /// kernel is not told of what they make: the build's overlay reads this file system below,
+    /// and would show a file there again once the build removed it.
+    pub fn stream(&self, veil: bool) {
+        self.lock().streaming.veil = veil;
+    }
+
+    /// Gives `name` in `parent` the whole content `blob`, which `stamp` describes, made where it is missing, and has it
+    /// uploaded at once. Fails where something other than a file is there.
+    pub fn put_whole(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        blob: Arc<Blob>,
+        stamp: Stamp,
+        done: Done<()>,
+    ) {
+        let done = timed(ItemKind::Listing, None, done);
+        self.with(|s, up| s.put_whole(up, parent, name.into(), blob, stamp, done));
+    }
+
+    /// Whether the client took the last streamed result of `ino`; none while it has not said.
+    /// True for a file that was not streamed.
+    pub fn taken(&self, ino: Ino) -> Option<bool> {
+        match self.lock().streaming.results.get(&ino) {
+            None => Some(true),
+            Some(Answer::Waiting(_)) => None,
+            Some(Answer::Refused) => Some(false),
+        }
+    }
+
+    /// Whether the kernel may hold content of the client's file `ino`: a reader of it would meet
+    /// what replaces it.
+    pub fn is_served(&self, ino: Ino) -> bool {
+        self.lock().nodes.get(&ino).is_some_and(|n| n.served)
+    }
+
+    /// The session's staging, for content to hand to [`Fs::put_whole`].
+    pub fn staging(&self) -> &Arc<Staging> {
+        &self.staging
     }
 
     pub fn readdir(&self, fh: u64) -> Option<Arc<Vec<DirItem>>> {
@@ -1457,6 +1515,29 @@ impl Fs {
     }
 }
 
+/// Results sent while the build runs (overlay-mode V3).
+#[derive(Default)]
+struct Streaming {
+    /// What they make is hidden from the kernel: an overlay reads this file system below.
+    veil: bool,
+    /// What the client said of each file's last result; nothing for one it took.
+    results: HashMap<Ino, Answer>,
+}
+
+enum Answer {
+    /// Nothing yet.
+    Waiting(Carrier),
+    Refused,
+}
+
+/// The journal operations of a streamed file's result, once they are sent.
+#[derive(Default, Clone, Copy)]
+struct Carrier {
+    create: Option<u64>,
+    /// CLOSE_WRITE's sequence number and content.
+    close: Option<(u64, u64)>,
+}
+
 /// SETATTR's changes.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SetAttrs {
@@ -1559,6 +1640,7 @@ impl State {
             served: false,
             torn: None,
             index: None,
+            veiled: false,
         }
     }
 
@@ -1748,6 +1830,7 @@ impl State {
                 }
             }
             LocalMsg::Applied(a) => {
+                self.streamed_applied(a);
                 for h in &a.hashed {
                     let Some(i) = self.uploads.iter().position(|u| u.content == h.content) else {
                         continue;
@@ -2102,6 +2185,7 @@ impl State {
         up: &dyn Upstream,
         parent: Ino,
         name: Box<[u8]>,
+        all: bool,
         done: Then<Option<Attr>>,
     ) {
         if let Err(e) = check_name(&name) {
@@ -2112,14 +2196,22 @@ impl State {
             && let Some(l) = &n.listing
             && let Some(&child) = l.entries.get(&name)
         {
-            let a = self.attr(child);
-            return done(self, a.map(Some));
+            let a = self.shown_attr(child, all);
+            return done(self, a);
         }
         let wanted = name.clone();
         self.with_listing(up, parent, Some(&wanted), done, move |s, _| {
-            let child = s.child(parent, &name);
-            child.map(|c| s.attr(c)).transpose()
+            match s.child(parent, &name) {
+                Some(c) => s.shown_attr(c, all),
+                None => Ok(None),
+            }
         });
+    }
+
+    /// The attributes of `ino`; none for one hidden from the kernel, unless `all`.
+    fn shown_attr(&self, ino: Ino, all: bool) -> Result<Option<Attr>, Errno> {
+        let n = self.node(ino)?;
+        Ok((all || !n.veiled).then(|| n.attr(ino)))
     }
 
     fn child(&self, parent: Ino, name: &[u8]) -> Option<Ino> {
@@ -2131,7 +2223,7 @@ impl State {
             .copied()
     }
 
-    fn opendir(&mut self, up: &dyn Upstream, ino: Ino, done: Then<u64>) {
+    fn opendir(&mut self, up: &dyn Upstream, ino: Ino, all: bool, done: Then<u64>) {
         self.with_listing(up, ino, None, done, move |s, _| {
             s.nodes.get_mut(&ino).unwrap().opened = true;
             let l = s.nodes[&ino].listing.as_ref().unwrap();
@@ -2147,10 +2239,13 @@ impl State {
                 },
             ];
             for (name, &child) in &l.entries {
-                items.push(DirItem {
-                    name: name.clone(),
-                    attr: s.nodes[&child].attr(child),
-                });
+                let n = &s.nodes[&child];
+                if all || !n.veiled {
+                    items.push(DirItem {
+                        name: name.clone(),
+                        attr: n.attr(child),
+                    });
+                }
             }
             let fh = s.next_fh;
             s.next_fh += 1;
@@ -3071,11 +3166,81 @@ impl State {
         up.send(&msg(self.seq));
     }
 
+    fn put_whole(
+        &mut self,
+        up: &dyn Upstream,
+        parent: Ino,
+        name: Box<[u8]>,
+        blob: Arc<Blob>,
+        stamp: Stamp,
+        done: Then<()>,
+    ) {
+        if let Err(e) = self.changeable(parent, &name) {
+            return done(self, Err(e));
+        }
+        let wanted = name.clone();
+        self.with_listing(up, parent, Some(&wanted), done, move |s, up| {
+            let mut carrier = Carrier::default();
+            let ino = match s.child(parent, &name) {
+                Some(ino) if s.node(ino)?.kind != Kind::File => return Err(libc::EISDIR),
+                Some(ino) if s.copies.contains_key(&ino) => return Err(libc::EBUSY),
+                Some(ino) => {
+                    s.stage(ino, blob);
+                    s.mark_dirty(ino);
+                    ino
+                }
+                None => {
+                    let ino = s.new_file(up, parent, name, stamp.mode, blob);
+                    carrier.create = Some(s.seq);
+                    ino
+                }
+            };
+            let n = s.nodes.get_mut(&ino).unwrap();
+            n.size = stamp.size;
+            // Its delay is over: streaming waited.
+            n.staged.as_mut().unwrap().closed = Instant::now().checked_sub(UPLOAD_DELAY);
+            let set = SetAttrs {
+                mode: (n.mode != stamp.mode).then_some(stamp.mode),
+                mtime: Some(stamp.mtime),
+                ..SetAttrs::default()
+            };
+            s.setattr(up, ino, set, Box::new(|_, _| {}));
+            (s.streaming.results).insert(ino, Answer::Waiting(carrier));
+            Ok(())
+        });
+    }
+
+    /// What APPLIED says of streamed results: a file placed reports its content, a failure the
+    /// operation; one passed without either was skipped, as an object it needs had failed.
+    fn streamed_applied(&mut self, a: &acola_proto::Applied<'_>) {
+        let results = &mut self.streaming.results;
+        if results.is_empty() {
+            return;
+        }
+        let failed: HashSet<u64> = a.errors.iter().map(|e| e.seq).collect();
+        let placed: HashSet<u64> = a.outputs.iter().map(|o| o.content).collect();
+        results.retain(|_, r| {
+            let Answer::Waiting(c) = r else { return true };
+            if c.close
+                .is_some_and(|(_, content)| placed.contains(&content))
+            {
+                return false;
+            }
+            if c.create.is_some_and(|seq| failed.contains(&seq))
+                || (c.close).is_some_and(|(seq, _)| failed.contains(&seq) || a.seq >= seq)
+            {
+                *r = Answer::Refused;
+            }
+            true
+        });
+    }
+
     /// Adds a new object named `name` in `parent`.
     fn add_child(&mut self, parent: Ino, name: Box<[u8]>, node: Node) -> Ino {
         let ino = self.new_ino();
         let r = node.r;
-        self.nodes.insert(ino, node);
+        let veiled = self.streaming.veil;
+        self.nodes.insert(ino, Node { veiled, ..node });
         self.by_ref.insert(r, ino);
         self.link_name(ino, parent, name);
         ino
@@ -3161,15 +3326,7 @@ impl State {
                 return Err(libc::EEXIST);
             }
             let (blob, _) = s.staging_file()?;
-            let r = s.remote_id();
-            let ino = s.add_child(
-                parent,
-                name.clone(),
-                State::new_node(r, Kind::File, mode & 0o7777),
-            );
-            s.stage(ino, blob);
-            // Journaled even if never written: the kernel sends no WRITE for an empty file.
-            s.mark_dirty(ino);
+            let ino = s.new_file(up, parent, name, mode, blob);
             let no_open = s.no_open;
             let st = s.nodes.get_mut(&ino).unwrap().staged.as_mut().unwrap();
             // Where the kernel opens files itself it sends no RELEASE for CREATE's handle
@@ -3179,19 +3336,38 @@ impl State {
             } else {
                 st.writers = 1;
             }
-            let pr = s.nodes[&parent].r;
-            s.journal(up, |seq| {
-                RemoteMsg::Create(NewNode {
-                    seq,
-                    parent: pr,
-                    name: &name,
-                    object: r,
-                    mode: mode & 0o7777,
-                })
-            });
             let fh = if no_open { 0 } else { s.handle(ino, true) };
             Ok((s.attr(ino)?, fh))
         });
+    }
+
+    /// Makes the file `name` in `parent` with the staged content `blob`.
+    fn new_file(
+        &mut self,
+        up: &dyn Upstream,
+        parent: Ino,
+        name: Box<[u8]>,
+        mode: u32,
+        blob: Arc<Blob>,
+    ) -> Ino {
+        let r = self.remote_id();
+        let mode = mode & 0o7777;
+        let node = State::new_node(r, Kind::File, mode);
+        let ino = self.add_child(parent, name.clone(), node);
+        self.stage(ino, blob);
+        // Journaled even if never written: the kernel sends no WRITE for an empty file.
+        self.mark_dirty(ino);
+        let parent = self.nodes[&parent].r;
+        self.journal(up, |seq| {
+            RemoteMsg::Create(NewNode {
+                seq,
+                parent,
+                name: &name,
+                object: r,
+                mode,
+            })
+        });
+        ino
     }
 
     fn mkdir(
@@ -3712,6 +3888,9 @@ impl State {
                 delta: delta.then_some(true),
             })
         });
+        if let Some(Answer::Waiting(c)) = self.streaming.results.get_mut(&due.ino) {
+            c.close = Some((self.seq, due.content));
+        }
         self.journal(up, |seq| {
             RemoteMsg::SetAttr(SetAttr {
                 seq,

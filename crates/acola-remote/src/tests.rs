@@ -3195,3 +3195,132 @@ mod git_index {
         assert_eq!(t.fs.stats().git_index_matched, 90_000);
     }
 }
+
+/// A streamed result (overlay-mode V3) through the file system: sent at once and whole, hidden
+/// from the kernel, whose overlay reads this file system below.
+#[test]
+fn a_streamed_result_is_hidden_from_the_overlay() {
+    use crate::overlay::Client as _;
+    use crate::stream::Client as _;
+    let t = setup();
+    listed(
+        &t,
+        &[(b"old", 3, Kind::File, 5), (b"read", 4, Kind::File, 5)],
+    );
+    t.fs.stream(true);
+    let work = tempfile::tempdir().unwrap();
+    let f = work.path().join("f");
+    std::fs::write(&f, b"built").unwrap();
+    let stamp = || crate::stream::Stamp::of(&std::fs::metadata(&f).unwrap());
+    let stopped = || false;
+    let mut c = crate::replay::Replay::new(&t.fs, &stopped);
+
+    assert!(c.stream(b"d/new", &f, &stamp(), &|| false).unwrap());
+    assert!(c.stream(b"old", &f, &stamp(), &|| false).unwrap());
+    // Due at once, whole.
+    t.fs.upload_step(false, usize::MAX);
+    let sent = names(&t.up.take());
+    for (m, n) in [("MKDIR", 1), ("CREATE", 1), ("CLOSE_WRITE", 2)] {
+        assert_eq!(sent.iter().filter(|s| **s == m).count(), n, "{sent:?}");
+    }
+    assert_eq!(t.up.pieces.lock().unwrap().concat(), b"builtbuilt");
+
+    assert_eq!(now(&lookup(&t.fs, ROOT, "d")).unwrap(), None);
+    let fh = op(|done| t.fs.opendir(ROOT, done)).unwrap();
+    let shown: Vec<_> = (t.fs.readdir(fh).unwrap().iter())
+        .map(|i| String::from_utf8_lossy(&i.name).into_owned())
+        .collect();
+    assert!(!shown.contains(&"d".to_string()), "{shown:?}");
+    assert!(shown.contains(&"old".to_string()), "{shown:?}");
+    let seen = c.stat(b"d/new").unwrap().unwrap();
+    assert_eq!((seen.size, seen.mtime), (5, stamp().mtime));
+    assert_eq!(c.list(b"d").unwrap().len(), 1);
+
+    // Not as described any more: nothing goes.
+    let old = stamp();
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&f, b"again").unwrap();
+    assert!(!c.stream(b"d/new", &f, &old, &|| false).unwrap());
+    t.fs.upload_step(true, usize::MAX);
+    assert!(t.up.take().is_empty());
+
+    // A file the kernel has read stays as it is.
+    assert!(!c.held(b"read").unwrap());
+    let read = ino(&t, ROOT, "read");
+    let rx = read_at(&t, read, 0, 4);
+    let req = req_of(&t.up.take(), "READ");
+    data(&t, req, 4, 0, true, b"rrrrr");
+    now(&rx).unwrap();
+    assert!(c.held(b"read").unwrap());
+}
+
+/// What the client says of a streamed result.
+#[test]
+fn a_streamed_result_is_taken_or_refused() {
+    use crate::stream::Client as _;
+    let t = setup();
+    listed(&t, &[]);
+    t.fs.stream(false);
+    let work = tempfile::tempdir().unwrap();
+    let f = work.path().join("f");
+    std::fs::write(&f, b"built").unwrap();
+    let stamp = crate::stream::Stamp::of(&std::fs::metadata(&f).unwrap());
+    let stopped = || false;
+    let mut c = crate::replay::Replay::new(&t.fs, &stopped);
+    let applied = |seq, errors, outputs| {
+        t.fs.on_msg(&LocalMsg::Applied(Applied {
+            seq,
+            errors,
+            outputs,
+            hashed: vec![],
+        }))
+    };
+    // Sends `rel`; returns CLOSE_WRITE's sequence number and content.
+    let mut send = |rel: &[u8]| {
+        assert!(c.stream(rel, &f, &stamp, &|| false).unwrap());
+        assert_eq!(c.taken(rel).unwrap(), None);
+        t.fs.upload_step(false, usize::MAX);
+        let msgs = t.up.take();
+        let close =
+            msgs.iter()
+                .find_map(|(ty, body)| match RemoteMsg::decode(*ty, body).unwrap() {
+                    RemoteMsg::CloseWrite(c) => Some((c.seq, c.content)),
+                    _ => None,
+                });
+        assert_eq!(c.taken(rel).unwrap(), None);
+        close.unwrap()
+    };
+    let a = send(b"a");
+    applied(a.0 - 1, vec![], vec![]);
+    let b = send(b"b");
+    let d = send(b"d");
+    let taken = |rel: &[u8]| {
+        crate::replay::Replay::new(&t.fs, &stopped)
+            .taken(rel)
+            .unwrap()
+    };
+    assert_eq!(taken(b"a"), None);
+    applied(
+        a.0,
+        vec![],
+        vec![acola_proto::AppliedOutput {
+            content: a.1,
+            node: NodeRef(50),
+            version: 7,
+        }],
+    );
+    assert_eq!(taken(b"a"), Some(true));
+    applied(
+        b.0,
+        vec![acola_proto::ApplyError {
+            seq: b.0,
+            errno: libc::EIO as u32,
+            detail: b"d",
+        }],
+        vec![],
+    );
+    assert_eq!(taken(b"b"), Some(false));
+    // Passed without a word: skipped.
+    applied(d.0, vec![], vec![]);
+    assert_eq!(taken(b"d"), Some(false));
+}

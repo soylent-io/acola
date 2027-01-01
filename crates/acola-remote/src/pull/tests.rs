@@ -5,12 +5,14 @@ use super::*;
 
 /// The client's tree in memory.
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     objs: BTreeMap<Vec<u8>, Obj>,
     /// Paths written or removed, in order.
     log: Vec<String>,
     /// Writes of files fail.
     fail_puts: bool,
+    /// What the client says of files streamed to it; taken where nothing is set.
+    answers: BTreeMap<Vec<u8>, Option<bool>>,
 }
 
 fn attr(kind: Kind, mode: u32, size: u64, mtime: i64) -> Attr {
@@ -47,7 +49,7 @@ impl Fake {
         }
     }
 
-    fn file(&self, rel: &str) -> Option<&[u8]> {
+    pub(crate) fn file(&self, rel: &str) -> Option<&[u8]> {
         match self.objs.get(rel.as_bytes()) {
             Some(Obj::File { data, .. }) => Some(data),
             _ => None,
@@ -56,6 +58,45 @@ impl Fake {
 
     fn take_log(&mut self) -> Vec<String> {
         std::mem::take(&mut self.log)
+    }
+}
+
+impl stream::Client for Fake {
+    fn stream(
+        &mut self,
+        rel: &[u8],
+        host: &Path,
+        stamp: &Stamp,
+        _: &dyn Fn() -> bool,
+    ) -> io::Result<bool> {
+        if Stamp::of(&fs::symlink_metadata(host)?) != *stamp {
+            return Ok(false);
+        }
+        self.put_file(rel, host, stamp.mode, stamp.mtime)?;
+        Ok(true)
+    }
+
+    fn held(&mut self, _: &[u8]) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    fn taken(&mut self, rel: &[u8]) -> io::Result<Option<bool>> {
+        Ok(self.answers.get(rel).copied().unwrap_or(Some(true)))
+    }
+
+    fn wait_taken(&mut self, rel: &[u8]) -> io::Result<bool> {
+        Ok(self.taken(rel)?.unwrap_or(true))
+    }
+
+    fn remove_dir_if_empty(&mut self, rel: &[u8]) -> io::Result<bool> {
+        let mut below = rel.to_vec();
+        below.push(b'/');
+        if self.objs.keys().any(|k| k.starts_with(&below)) {
+            return Ok(false);
+        }
+        self.objs.remove(rel);
+        self.log.push(format!("rmdir {}", show(rel)));
+        Ok(true)
     }
 }
 
@@ -98,17 +139,6 @@ impl Client for Fake {
         self.objs.remove(rel);
         self.log.push(format!("rm {}", show(rel)));
         Ok(())
-    }
-
-    fn remove_dir_if_empty(&mut self, rel: &[u8]) -> io::Result<bool> {
-        let mut below = rel.to_vec();
-        below.push(b'/');
-        if self.objs.keys().any(|k| k.starts_with(&below)) {
-            return Ok(false);
-        }
-        self.objs.remove(rel);
-        self.log.push(format!("rmdir {}", show(rel)));
-        Ok(true)
     }
 }
 
@@ -256,7 +286,14 @@ fn a_stopped_pull_leaves_the_rest_to_the_next() {
         asked.set(asked.get() + 1);
         asked.get() > 1
     };
-    let n = pull_until(h.work.path(), &rules, &[], &mut c, &mut |_| {}, &stop);
+    let n = pull_until(
+        &Streamed::new(h.work.path()),
+        &rules,
+        &[],
+        &mut c,
+        &mut |_| {},
+        &stop,
+    );
     // `b` and `c` not pulled, the removal of `gone` held.
     assert_eq!((n.sent, n.removed, n.stopped), (1, 0, Some(3)), "{n:?}");
     assert_eq!(c.take_log(), ["put target/release/a"]);
@@ -271,7 +308,14 @@ fn a_stopped_pull_leaves_the_rest_to_the_next() {
     for f in ["a", "b", "c"] {
         fs::remove_file(h.path(&format!("target/release/{f}"))).unwrap();
     }
-    let n = pull_until(h.work.path(), &rules, &[], &mut c, &mut |_| {}, &|| true);
+    let n = pull_until(
+        &Streamed::new(h.work.path()),
+        &rules,
+        &[],
+        &mut c,
+        &mut |_| {},
+        &|| true,
+    );
     assert_eq!((n.removed, n.stopped), (0, Some(3)), "{n:?}");
     assert_eq!(c.file("target/release/a"), Some(&b"a"[..]));
 }
@@ -459,7 +503,7 @@ fn sync_checkout(dir: &Path, client: &mut Fake, files: &[&str]) -> (Counts, Vec<
             let entry = Entry::File {
                 mode: m.permissions().mode() & 0o7777,
                 size: m.len(),
-                mtime: wire_time(m.modified().unwrap()),
+                mtime: acola_proto::wire_time(m.modified().unwrap()),
             };
             (f.as_bytes().to_vec(), entry)
         })
@@ -546,4 +590,132 @@ fn a_result_changed_on_the_client_is_kept() {
     sync_checkout(dir, &mut c, &["gen.h", "new.h"]);
     assert_eq!(c.file("new.h"), Some(&b"user"[..]));
     assert_eq!(c.file("new.h.acola-build"), Some(&b"build"[..]));
+}
+
+impl Host {
+    fn stream(
+        &self,
+        streamed: &mut Streamed,
+        rules: &PullRules,
+        client: &mut Fake,
+        files: &[&str],
+    ) -> Vec<Offer> {
+        let files: Vec<_> = files.iter().map(|f| f.as_bytes().to_vec()).collect();
+        (streamed.stream(rules, client, &files, u64::MAX, &|| false)).unwrap()
+    }
+
+    fn end(&self, streamed: &Streamed, rules: &PullRules, client: &mut Fake) -> Counts {
+        let warn = &mut |w| panic!("{w}");
+        pull_until(streamed, rules, &[], client, warn, &|| false)
+    }
+}
+
+/// Streamed while the build runs, a file is not sent again at the end, and counts as sent.
+#[test]
+fn a_streamed_file_goes_once() {
+    let h = Host::new(&["target"]);
+    h.write("target/debug/deps/app-1", "elf", 0o755);
+    fs::hard_link(
+        h.path("target/debug/deps/app-1"),
+        h.path("target/debug/app"),
+    )
+    .unwrap();
+    h.write("target/debug/new", "new", 0o755);
+    h.write("target/debug/app.d", "d", 0o644);
+    let rules = h.rules(CARGO);
+    let mut c = Fake::default();
+    let mut s = Streamed::new(h.work.path());
+    let files = [
+        "target/debug/app",
+        "target/debug/app.d",
+        "target/debug/deps/app-1",
+        "target/debug/none",
+    ];
+    let o = h.stream(&mut s, &rules, &mut c, &files);
+    use Offer::{Left, Sent};
+    assert_eq!(o, [Sent, Left, Left, Left]);
+    assert_eq!(c.take_log(), ["put target/debug/app"]);
+
+    let n = h.end(&s, &rules, &mut c);
+    assert_eq!(c.take_log(), ["put target/debug/new"]);
+    assert_eq!((n.sent, n.bytes, n.unchanged), (2, 6, 0));
+    assert!(!streamed_path(h.work.path()).exists());
+    // The client has it: a build that makes it again sends nothing.
+    let mut s = Streamed::new(h.work.path());
+    let o = h.stream(&mut s, &rules, &mut c, &["target/debug/app"]);
+    assert_eq!(o, [Left]);
+    assert_eq!(h.end(&s, &rules, &mut c).unchanged, 2);
+}
+
+/// What an interrupted build streamed is known to the next pull: it removes it here once the
+/// build has removed it there. So is what this build streamed.
+#[test]
+fn a_streamed_file_the_build_removed_goes() {
+    for interrupted in [false, true] {
+        let h = Host::new(&["target"]);
+        h.write("target/debug/app", "elf", 0o755);
+        let rules = h.rules(CARGO);
+        let mut c = Fake::default();
+        let mut s = Streamed::new(h.work.path());
+        h.stream(&mut s, &rules, &mut c, &["target/debug/app"]);
+        if interrupted {
+            s = Streamed::new(h.work.path());
+            // A power loss tore the last line.
+            let mut f = fs::File::options()
+                .append(true)
+                .open(streamed_path(h.work.path()))
+                .unwrap();
+            f.write_all(b"F 493 3").unwrap();
+        }
+        let known = known(&RealDisk, h.work.path());
+        assert_eq!(known.unwrap().len(), 1);
+        fs::remove_file(h.path("target/debug/app")).unwrap();
+        let n = h.end(&s, &rules, &mut c);
+        assert_eq!(n.removed, 1, "interrupted={interrupted}");
+        assert_eq!(c.file("target/debug/app"), None);
+    }
+}
+
+/// A file written again after it was streamed: sent again even at the same size and mtime, and
+/// beside the local file when the client did not take the first.
+#[test]
+fn a_streamed_file_written_again_goes_again() {
+    for refused in [false, true] {
+        let h = Host::new(&["target"]);
+        let app = "target/debug/app";
+        h.write(app, "one", 0o755);
+        let rules = h.rules(CARGO);
+        let mut c = Fake::default();
+        let mut s = Streamed::new(h.work.path());
+        h.stream(&mut s, &rules, &mut c, &[app]);
+        let mtime = fs::metadata(h.path(app)).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.write(app, "two", 0o755);
+        fs::File::options()
+            .write(true)
+            .open(h.path(app))
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        if refused {
+            c.answers.insert(app.into(), None);
+            let o = h.stream(&mut s, &rules, &mut c, &[app]);
+            assert_eq!(o, [Offer::Again]);
+            c.answers.insert(app.into(), Some(false));
+            let o = h.stream(&mut s, &rules, &mut c, &[app]);
+            assert_eq!(o, [Offer::Left]);
+        }
+        let n = h.end(&s, &rules, &mut c);
+        assert_eq!((n.sent, n.aside), (1, refused as u64), "{n:?}");
+        let (here, beside) = match refused {
+            true => ("one", 1),
+            false => ("two", 0),
+        };
+        assert_eq!(c.file(app), Some(here.as_bytes()));
+        let asides = c.objs.iter().filter(|(k, o)| {
+            k.starts_with(b"target/debug/app.")
+                && matches!(o, Obj::File { data, .. } if data == b"two")
+        });
+        assert_eq!(asides.count(), beside);
+    }
 }

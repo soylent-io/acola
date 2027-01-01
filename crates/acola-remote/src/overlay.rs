@@ -3,12 +3,13 @@
 //! scan of the upper layer with its verdicts (V3, V6), and the removal after a confirmed
 //! copy-back. Disk access goes through [`Disk`], so tests can drop unsynced writes.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use crate::stream::{self, Offer, Stamp};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
 /// Below the tree's host directory: host outputs at their tree paths, in both modes; the
@@ -58,7 +59,7 @@ impl Paths {
 }
 
 /// What stays on the host: output directories and file globs (V2).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Keep {
     dirs: Vec<Vec<u8>>,
     globs: GlobSet,
@@ -154,6 +155,8 @@ pub struct Meta {
     pub size: u64,
     /// Nanoseconds since the epoch.
     pub mtime: i64,
+    /// Nanoseconds since the epoch; changes with every change, whatever the mtime is set to.
+    pub ctime: i64,
     /// Device and inode, for hard links.
     pub id: (u64, u64),
     pub nlink: u64,
@@ -169,10 +172,21 @@ impl Meta {
         mode: 0,
         size: 0,
         mtime: 0,
+        ctime: 0,
         id: (0, 0),
         nlink: 1,
         opaque: false,
     };
+
+    fn stamp(&self) -> Stamp {
+        Stamp {
+            id: self.id,
+            mode: self.mode,
+            size: self.size,
+            mtime: self.mtime,
+            ctime: self.ctime,
+        }
+    }
 
     /// The version the client has once it took this file, whiteout or symlink to `target`.
     pub fn version(&self, target: &[u8]) -> Base {
@@ -255,11 +269,21 @@ impl Base {
 pub struct Bases {
     pub base: Base,
     pub sent: Option<Base>,
+    /// What streaming sent before `sent`: a client that lost power may have gone back to it.
+    pub prev: Option<Base>,
+    /// Streaming made the client's entry, a file of this ctime in the upper layer, or a directory
+    /// (0): one the build has removed since goes on the client too.
+    pub streamed: Option<i64>,
 }
 
 impl From<Base> for Bases {
     fn from(base: Base) -> Bases {
-        Bases { base, sent: None }
+        Bases {
+            base,
+            sent: None,
+            prev: None,
+            streamed: None,
+        }
     }
 }
 
@@ -269,7 +293,7 @@ impl Bases {
     }
 
     fn any(self, f: impl Fn(Base) -> bool) -> bool {
-        f(self.base) || self.sent.is_some_and(f)
+        f(self.base) || self.sent.is_some_and(&f) || self.prev.is_some_and(f)
     }
 
     /// Whether the client may have a directory there.
@@ -286,6 +310,17 @@ impl Bases {
         })
     }
 }
+
+/// The bases of a directory streaming makes on the client.
+const MADE_DIR: Bases = Bases {
+    base: Base::Absent,
+    sent: Some(Base::Absent),
+    prev: None,
+    streamed: Some(0),
+};
+
+/// No file's ctime: a streamed file that may have changed since.
+const CHANGED: i64 = i64::MIN;
 
 /// What happens to a pending upper entry (V6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,7 +389,7 @@ pub trait Disk {
 
 /// The client's side of a copy-back: the file system that journals results (`replay.rs`), or a
 /// fake.
-pub trait Client {
+pub trait Client: stream::Client {
     /// The client's file at `rel` now; none when there is none.
     fn stat(&mut self, rel: &[u8]) -> io::Result<Option<Seen>>;
     /// The target of the client's symlink at `rel`.
@@ -419,7 +454,10 @@ fn record(payload: &[u8]) -> Vec<u8> {
     r
 }
 
-/// `rel` with its base, then the version sent since if any.
+/// Before the parts of a record that an agent without streaming skips.
+const STREAMED: u8 = 4;
+
+/// `rel` with its base, then the version sent since if any, then what streaming adds.
 fn base_record(rel: &[u8], bases: impl Into<Bases>) -> Vec<u8> {
     let bases = bases.into();
     let mut p = vec![REC_BASE];
@@ -428,6 +466,13 @@ fn base_record(rel: &[u8], bases: impl Into<Bases>) -> Vec<u8> {
     put_version(&mut p, bases.base);
     if let Some(sent) = bases.sent {
         put_version(&mut p, sent);
+        if let Some(ctime) = bases.streamed {
+            p.push(STREAMED);
+            p.extend_from_slice(&ctime.to_le_bytes());
+            if let Some(prev) = bases.prev {
+                put_version(&mut p, prev);
+            }
+        }
     }
     record(&p)
 }
@@ -488,11 +533,16 @@ fn parse_base(p: &[u8]) -> Option<(Vec<u8>, Bases)> {
     let n = u32::from_le_bytes(p.get(..4)?.try_into().ok()?) as usize;
     let rel = p.get(4..4 + n)?.to_vec();
     let (base, rest) = take_version(&p[4 + n..])?;
-    let sent = match rest {
-        [] => None,
-        rest => Some(take_version(rest)?.0),
-    };
-    Some((rel, Bases { base, sent }))
+    let mut bases = Bases::from(base);
+    if !rest.is_empty() {
+        let (sent, rest) = take_version(rest)?;
+        bases.sent = Some(sent);
+        if let Some(rest) = rest.strip_prefix(&[STREAMED]) {
+            bases.streamed = Some(i64::from_le_bytes(rest.get(..8)?.try_into().ok()?));
+            bases.prev = take_version(&rest[8..]).map(|(v, _)| v);
+        }
+    }
+    Some((rel, bases))
 }
 
 /// The version at the start of `b`, and what follows it.
@@ -685,10 +735,10 @@ pub struct Started {
 }
 
 /// Whether the kernel listed the client's directory at a path in this session.
-pub type Listed<'a> = &'a dyn Fn(&[u8]) -> bool;
+pub type Listed<'a> = &'a (dyn Fn(&[u8]) -> bool + Sync);
 
 /// What this session knows of the client's entries below a directory, each with its base.
-pub type Below<'a> = &'a dyn Fn(&[u8]) -> Vec<(Vec<u8>, Base)>;
+pub type Below<'a> = &'a (dyn Fn(&[u8]) -> Vec<(Vec<u8>, Base)> + Sync);
 
 /// The mode's host state for one session.
 pub struct Host<'a, D: Disk> {
@@ -702,6 +752,10 @@ pub struct Host<'a, D: Disk> {
     /// The journal's bases of what is pending. Those of what the start reconciled stay for the
     /// copy-back, as the build can change such a path again.
     bases: HashMap<Vec<u8>, Bases>,
+    /// Client directories streaming wrote into: their times are not what the build saw.
+    touched: HashSet<Vec<u8>>,
+    /// Streamed entries the build removed are still on the client: the journal stays.
+    strays_left: bool,
     /// Where a rename loses a directory's content (unionfs): whether the kernel listed a
     /// directory in this session. None where every removal of a directory is one (overlayfs).
     listed: Option<Listed<'a>>,
@@ -717,6 +771,8 @@ impl<'a, D: Disk> Host<'a, D> {
             marker: None,
             sent: HashMap::new(),
             bases: HashMap::new(),
+            touched: HashSet::new(),
+            strays_left: false,
             listed: None,
             below: &|_| Vec::new(),
         }
@@ -804,9 +860,11 @@ impl<'a, D: Disk> Host<'a, D> {
                 d.sync(&self.paths.upper())?;
                 d.remove(&self.paths.journal())?;
             } else {
+                let strays = self.strays(&journal.bases, &pending);
+                let r = self.remove_strays(client, &strays, &|| false)?;
                 let bases = |rel: &[u8]| journal.bases.get(rel).copied();
-                let (pending, aside) = self.set_dirs_aside(client, pending, false, &bases)?;
-                self.note_reconcile(client, &pending, &journal)?;
+                let (pending, aside) = self.set_dirs_aside(client, pending, r, false, &bases)?;
+                self.note_reconcile(client, &pending, &journal, &strays)?;
                 out.reconciled = self.settle(client, &pending, aside, false, &|| false)?;
                 self.note_dirs(client, &pending)?;
             }
@@ -873,9 +931,238 @@ impl<'a, D: Disk> Host<'a, D> {
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Report> {
         let pending = self.note_pending(bases)?;
+        // First: what the build put in a streamed directory's place finds it gone.
+        let strays = self.strays(&self.bases, &pending);
+        let r = self.remove_strays(client, &strays, stop)?;
         let bases = |rel: &[u8]| self.bases.get(rel).copied();
-        let (pending, aside) = self.set_dirs_aside(client, pending, true, &bases)?;
+        let (pending, aside) = self.set_dirs_aside(client, pending, r, true, &bases)?;
         self.settle(client, &pending, aside, true, stop)
+    }
+
+    /// While the build runs: sends the files at `rels` the build has closed, each with a base
+    /// record on disk before it goes (V3, V4), until `room` bytes go or `stop`. What cannot be
+    /// sent plainly is left to the copy-back, whose scan decides: a file with other names, one a
+    /// process of the build may read on the client, one the client changed. `bases` as for
+    /// [`Host::copy_back`].
+    pub fn stream(
+        &mut self,
+        client: &mut dyn Client,
+        rels: &[Vec<u8>],
+        bases: &dyn Fn(&[u8]) -> Base,
+        mut room: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<Vec<Offer>> {
+        let mut offers = vec![Offer::Again; rels.len()];
+        let mut ready = Vec::new();
+        let mut dirs = BTreeMap::new();
+        let mut records = Vec::new();
+        for (rel, offer) in rels.iter().zip(&mut offers) {
+            if room == 0 || stop() {
+                break;
+            }
+            match self.streamable(client, rel, bases, &mut dirs) {
+                Ok((meta, known)) => {
+                    let noted = Bases {
+                        base: known.base,
+                        prev: known.sent,
+                        sent: Some(meta.version(b"")),
+                        streamed: Some(meta.ctime),
+                    };
+                    records.extend(base_record(rel, noted));
+                    room = room.saturating_sub(meta.size.max(1));
+                    ready.push((rel, offer, meta, noted));
+                }
+                Err(o) => *offer = o,
+            }
+        }
+        for dir in dirs.keys() {
+            records.extend(base_record(dir, MADE_DIR));
+        }
+        if !records.is_empty() {
+            self.disk.append(&self.paths.journal(), &records)?;
+        }
+        for (dir, mode) in dirs {
+            self.touch(&dir);
+            self.bases.insert(dir.clone(), MADE_DIR);
+            // A failure shows at the files below it.
+            let _ = client.dir(&dir, mode, None);
+        }
+        for (rel, offer, meta, noted) in ready {
+            if stop() {
+                break;
+            }
+            match client.stream(rel, &self.paths.in_upper(rel), &meta.stamp(), stop) {
+                Ok(true) => {
+                    self.touch(rel);
+                    self.bases.insert(rel.clone(), noted);
+                    self.sent.insert(rel.clone(), meta);
+                    *offer = Offer::Sent;
+                }
+                Ok(false) => {}
+                Err(e) => *offer = e.into(),
+            }
+        }
+        Ok(offers)
+    }
+
+    /// The upper file at `rel` and its bases, when it can be streamed, and in `dirs` the
+    /// directories to make above it, with their modes.
+    fn streamable(
+        &self,
+        client: &mut dyn Client,
+        rel: &[u8],
+        bases: &dyn Fn(&[u8]) -> Base,
+        dirs: &mut BTreeMap<Vec<u8>, u32>,
+    ) -> Result<(Meta, Bases), Offer> {
+        let earlier = self.bases.get(rel).copied();
+        let again = earlier.is_some_and(|b| b.streamed.is_some());
+        if again {
+            stream::answered(client, rel)?;
+        }
+        let meta = match self.disk.meta(&self.paths.in_upper(rel))? {
+            Some(m) if m.kind == Kind::File && m.nlink == 1 => m,
+            _ => return Err(Offer::Left),
+        };
+        let known = earlier.unwrap_or_else(|| bases(rel).into());
+        if known.base == Base::Unknown {
+            return Err(Offer::Left);
+        }
+        // From the nearest one: those above a directory are there.
+        let mut above = Vec::new();
+        let mut dir = crate::fs::split_path(rel).0;
+        while !dir.is_empty() && !dirs.contains_key(dir) {
+            match client.stat(dir)? {
+                Some(s) if s.is_dir() => break,
+                Some(_) => return Err(Offer::Left),
+                None => {}
+            }
+            let known = self.bases.get(dir).copied();
+            let absent = known.map_or_else(|| bases(dir), |b| b.base) == Base::Absent;
+            match self.disk.meta(&self.paths.in_upper(dir))? {
+                Some(m) if m.kind == Kind::Dir && absent => above.push((dir.to_vec(), m.mode)),
+                _ => return Err(Offer::Left),
+            }
+            dir = crate::fs::split_path(dir).0;
+        }
+        let now = client.stat(rel)?;
+        let other = now.is_some_and(|n| n.kind != acola_proto::Kind::File);
+        let same = !again && meta.version(b"").still(now, None);
+        if other || same || !known.still(now, None) || client.held(rel)? {
+            return Err(Offer::Left);
+        }
+        dirs.extend(above);
+        Ok((meta, known))
+    }
+
+    /// The client's directory of `rel` gets or loses an entry.
+    fn touch(&mut self, rel: &[u8]) {
+        let (dir, _) = crate::fs::split_path(rel);
+        self.touched.insert(dir.to_vec());
+    }
+
+    /// The build changed `rel`, or may have, since it was streamed: the copy-back sends it again.
+    pub fn unsent(&mut self, rel: &[u8]) {
+        if let Some(b) = self.bases.get_mut(rel).filter(|b| b.streamed.is_some()) {
+            b.streamed = Some(CHANGED);
+            self.sent.remove(rel);
+        }
+    }
+
+    /// [`Host::unsent`] for everything streamed: the watcher lost events.
+    pub fn unsent_all(&mut self) {
+        for (rel, b) in &mut self.bases {
+            // Not the directories made.
+            if b.streamed.is_some_and(|c| c != 0) {
+                b.streamed = Some(CHANGED);
+                self.sent.remove(rel);
+            }
+        }
+    }
+
+    /// Whether the upper file `meta` may differ from the one streamed, whatever its size and
+    /// mtime say.
+    fn stale(bases: Bases, meta: &Meta) -> bool {
+        meta.kind == Kind::File && bases.streamed.is_some_and(|c| c != meta.ctime)
+    }
+
+    /// What streaming made on the client and the build has removed since without a trace in the
+    /// upper layer, as the client did not have it before; children before parents.
+    fn strays<'b>(
+        &self,
+        bases: impl IntoIterator<Item = (&'b Vec<u8>, &'b Bases)>,
+        pending: &[Pending],
+    ) -> Vec<(Vec<u8>, Bases)> {
+        let mut streamed = (bases.into_iter())
+            .filter(|(_, b)| b.streamed.is_some())
+            .peekable();
+        if streamed.peek().is_none() {
+            return Vec::new();
+        }
+        let here: HashSet<&[u8]> = pending.iter().map(|p| &p.rel[..]).collect();
+        let mut out: Vec<(Vec<u8>, Bases)> = streamed
+            .filter(|(rel, _)| !here.contains(&rel[..]) && !self.keep.kept(rel))
+            .map(|(rel, b)| (rel.clone(), *b))
+            .collect();
+        out.sort_by(|a, b| b.0.cmp(&a.0));
+        out
+    }
+
+    /// Removes `strays` on the client where it still has what was streamed.
+    fn remove_strays(
+        &mut self,
+        client: &mut dyn Client,
+        strays: &[(Vec<u8>, Bases)],
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<Report> {
+        let mut r = Report::default();
+        for (rel, b) in strays {
+            if stop() {
+                r.stopped = true;
+                break;
+            }
+            self.bases.insert(rel.clone(), *b);
+            self.sent.remove(rel);
+            let done = match client.stat(rel)? {
+                None => continue,
+                _ if client.taken(rel)? == Some(false) => continue,
+                Some(now) if now.is_dir() => client.remove_dir_if_empty(rel).map(drop),
+                // Its own file is there, or the one from before the build.
+                now if b.base.still(now, None) => continue,
+                now if b.still(now, None) => {
+                    client.put(rel, &self.paths.in_upper(rel), &Meta::WHITEOUT)
+                }
+                Some(_) => {
+                    r.conflicts.push(rel.clone());
+                    continue;
+                }
+            };
+            self.touch(rel);
+            if let Err(e) = done {
+                r.failed.push((rel.clone(), e.to_string()));
+            }
+        }
+        self.strays_left = r.stopped || !r.failed.is_empty();
+        Ok(r)
+    }
+
+    fn streamed(&self, rel: &[u8]) -> bool {
+        self.bases.get(rel).is_some_and(|b| b.streamed.is_some())
+    }
+
+    /// Before acola itself takes streamed entries out of the upper layer: records that the build
+    /// did not remove them.
+    fn retire<'p>(&mut self, rels: impl IntoIterator<Item = &'p Vec<u8>>) -> io::Result<()> {
+        let mut records = Vec::new();
+        for rel in rels {
+            if let Some(b) = self.bases.get_mut(rel).filter(|b| b.streamed.is_some()) {
+                (b.streamed, b.prev) = (None, None);
+                records.extend(base_record(rel, *b));
+            }
+        }
+        if !records.is_empty() {
+            self.disk.append(&self.paths.journal(), &records)?;
+        }
+        Ok(())
     }
 
     /// Base records for every pending entry, for the next session's reconcile (V4).
@@ -922,8 +1209,12 @@ impl<'a, D: Disk> Host<'a, D> {
         client: &mut dyn Client,
         pending: &[Pending],
         journal: &Journal,
+        strays: &[(Vec<u8>, Bases)],
     ) -> io::Result<()> {
-        let mut records = Vec::new();
+        // Until the client confirms their removal.
+        let mut records: Vec<u8> = (strays.iter())
+            .flat_map(|(rel, b)| base_record(rel, *b))
+            .collect();
         for p in pending {
             let old = journal.bases.get(&p.rel).copied();
             let (noted, known) = match (p.meta.kind, old) {
@@ -932,9 +1223,20 @@ impl<'a, D: Disk> Host<'a, D> {
                 (_, old) => {
                     let old = old.unwrap_or(Base::Unknown.into());
                     let j = self.judge(client, p, old)?;
-                    let taken = Bases {
-                        base: j.now.map_or(Base::Absent, Base::Present),
-                        sent: Some(j.sent),
+                    let taken = match old.streamed.is_some() && !j.same {
+                        true => Bases {
+                            sent: Some(j.sent),
+                            // The client may not have got the last one sent.
+                            prev: (j.now.filter(|_| j.verdict == Verdict::Send))
+                                .map(Base::Present)
+                                .or(old.sent),
+                            streamed: Some(CHANGED),
+                            ..old
+                        },
+                        false => Bases {
+                            sent: Some(j.sent),
+                            ..j.now.map_or(Base::Absent, Base::Present).into()
+                        },
                     };
                     if j.now.is_some_and(|n| n.is_dir()) {
                         for (rel, bases) in journal.below(&p.rel) {
@@ -989,8 +1291,11 @@ impl<'a, D: Disk> Host<'a, D> {
             _ => Vec::new(),
         };
         let sent = p.meta.version(&upper);
-        let same = sent.still(now, target.as_deref());
-        let still = bases.still(now, target.as_deref());
+        let same = sent.still(now, target.as_deref()) && !Self::stale(bases, &p.meta);
+        let still = bases.still(now, target.as_deref())
+            || (self.touched.contains(&p.rel)
+                && bases.has_dir()
+                && now.is_some_and(|n| n.is_dir()));
         Ok(Judged {
             now,
             sent,
@@ -1007,7 +1312,8 @@ impl<'a, D: Disk> Host<'a, D> {
         let d = self.disk;
         let (done, left): (Vec<Pending>, Vec<Pending>) =
             (self.scan()?.into_iter()).partition(|p| self.was_sent(p));
-        if !left.is_empty() {
+        if !left.is_empty() || self.strays_left {
+            self.retire(done.iter().map(|p| &p.rel))?;
             self.drop_all(&done)?;
             return d.sync(&self.paths.upper());
         }
@@ -1034,6 +1340,7 @@ impl<'a, D: Disk> Host<'a, D> {
                     Kind::Dir => m.opaque || !p.meta.opaque,
                     _ => (m.size, m.mtime) == (p.meta.size, p.meta.mtime),
                 }
+                && (!self.streamed(&p.rel) || m.ctime == p.meta.ctime)
         })
     }
 
@@ -1049,15 +1356,15 @@ impl<'a, D: Disk> Host<'a, D> {
     /// The pending directories over a file or symlink that `bases` does not know go beside it,
     /// with all they hold, as [`Self::set_aside`] does with a file: the user put it there. So do,
     /// with `live`, those over any below a directory that stays (G5).
-    /// Returns what is pending then, and a report of what stayed.
+    /// Returns what is pending then, and `r` with what stayed.
     fn set_dirs_aside(
         &self,
         client: &mut dyn Client,
         mut pending: Vec<Pending>,
+        mut r: Report,
         live: bool,
         bases: &dyn Fn(&[u8]) -> Option<Bases>,
     ) -> io::Result<(Vec<Pending>, Report)> {
-        let mut r = Report::default();
         let mut moved: Option<&[u8]> = None;
         let mut kept: Option<&[u8]> = None;
         for p in pending.iter().filter(|p| p.meta.kind == Kind::Dir) {
@@ -1116,6 +1423,7 @@ impl<'a, D: Disk> Host<'a, D> {
         for (i, p) in pending.iter().enumerate() {
             let upper = self.paths.in_upper(&p.rel);
             if self.was_sent(p) {
+                r.sent += (live && p.meta.kind == Kind::File && self.streamed(&p.rel)) as usize;
                 continue;
             }
             // Before directories too: an opaque one replaces what the client has.
@@ -1126,6 +1434,11 @@ impl<'a, D: Disk> Host<'a, D> {
                 r.stopped = true;
                 break;
             }
+            // Sent again, it would be lost with the one the client did not take.
+            let refused = live
+                && p.meta.kind != Kind::Dir
+                && self.streamed(&p.rel)
+                && !client.wait_taken(&p.rel)?;
             // Then nothing the client has there goes (G5).
             let below_kept = (r.dirs_kept.last()).is_some_and(|dir| is_below(&p.rel, dir));
             // What the client has afterwards, unless it kept its own.
@@ -1160,6 +1473,7 @@ impl<'a, D: Disk> Host<'a, D> {
                 }
                 Kind::Other => {
                     r.unsupported.push(p.rel.clone());
+                    self.retire([&p.rel])?;
                     d.remove(&upper)
                 }
                 Kind::Whiteout
@@ -1178,7 +1492,13 @@ impl<'a, D: Disk> Host<'a, D> {
                     let now = j.now.as_ref();
                     let stays =
                         !j.same && (self.keeps_dir(&p.rel, now) || (below_kept && now.is_some()));
-                    let verdict = if stays { Verdict::Conflict } else { j.verdict };
+                    let verdict = match stays || refused {
+                        true => Verdict::Conflict,
+                        false => j.verdict,
+                    };
+                    if verdict != Verdict::Send {
+                        self.retire([&p.rel])?;
+                    }
                     match verdict {
                         Verdict::Drop => {
                             r.dropped += 1;
@@ -1238,8 +1558,8 @@ impl<'a, D: Disk> Host<'a, D> {
         let moved = self.paths.in_upper(&aside);
         d.rename(&upper, &moved)?;
         let bases = Bases {
-            base: Base::Absent,
             sent: Some(version),
+            ..Base::Absent.into()
         };
         d.append(&self.paths.journal(), &base_record(&aside, bases))?;
         self.bases.insert(aside.clone(), bases);
@@ -1259,10 +1579,7 @@ impl<'a, D: Disk> Host<'a, D> {
         let d = self.disk;
         let before = d.read(&self.paths.kept())?.unwrap_or_default();
         let old = Journal::parse(&before).bases;
-        let manifest = d.read(&crate::pull::manifest_path(&self.paths.work))?;
-        let pulled = (manifest.and_then(|b| String::from_utf8(b).ok()))
-            .and_then(|t| crate::pull::parse_manifest(&t).ok())
-            .unwrap_or_default();
+        let pulled = crate::pull::known(d, &self.paths.work)?;
         let mut c = Check {
             old,
             pulled,
@@ -1739,12 +2056,20 @@ impl Disk for RealDisk {
         } else {
             Kind::Other
         };
+        let Stamp {
+            id,
+            mode,
+            size,
+            mtime,
+            ctime,
+        } = Stamp::of(&m);
         Ok(Some(Meta {
             kind,
-            mode: m.mode() & 0o7777,
-            size: m.size(),
-            mtime: m.mtime() * 1_000_000_000 + m.mtime_nsec(),
-            id: (m.dev(), m.ino()),
+            mode,
+            size,
+            mtime,
+            ctime,
+            id,
             nlink: m.nlink(),
             opaque: kind == Kind::Dir && is_opaque(p, &m),
         }))

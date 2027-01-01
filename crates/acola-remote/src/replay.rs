@@ -6,20 +6,26 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use acola_proto::Kind;
 
 use crate::fs::{Attr, Done, Errno, Fs, Ino, ROOT, SetAttrs, UPLOAD_PIECE};
+use crate::staging::Blob;
+use crate::stream::{self, Stamp};
 use crate::{overlay, pull};
 
 /// How long an answer from the client may take.
 const ANSWER: Duration = Duration::from_secs(600);
 /// How often a wait for an answer looks at the link.
 const POLL: Duration = Duration::from_secs(1);
+/// How long a streamed result may stay unanswered with nothing left to upload.
+const SETTLE: Duration = Duration::from_secs(10);
+/// A streamed file is copied in pieces of this size, and given up between them.
+const SNAPSHOT_PIECE: u64 = 8 << 20;
 /// Directories made above an entry.
 const DIR_MODE: u32 = 0o755;
 
@@ -123,7 +129,7 @@ impl<'a> Replay<'a> {
         let Some(parent) = self.dir(dir, make)? else {
             return Ok(None);
         };
-        let now = self.call(|done| self.fs.lookup(parent, name, done))?;
+        let now = self.call(|done| self.fs.lookup_all(parent, name, done))?;
         Ok(Some(Place { parent, name, now }))
     }
 
@@ -142,7 +148,7 @@ impl<'a> Replay<'a> {
     }
 
     fn children(&self, dir: Ino) -> io::Result<Vec<(Vec<u8>, Attr)>> {
-        let fh = self.call(|done| self.fs.opendir(dir, done))?;
+        let fh = self.call(|done| self.fs.opendir_all(dir, done))?;
         let items = self.fs.readdir(fh).unwrap_or_default();
         self.fs.releasedir(fh);
         Ok(items
@@ -238,6 +244,36 @@ impl<'a> Replay<'a> {
         }
     }
 
+    /// The host's file as `stamp` describes it, staged; none when it is or gets different.
+    fn snapshot(
+        &self,
+        host: &Path,
+        stamp: &Stamp,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<Option<Blob>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(host)?;
+        if Stamp::of(&f.metadata()?) != *stamp {
+            return Ok(None);
+        }
+        let (blob, to) = self.fs.staging().create()?;
+        let mut copied = 0;
+        loop {
+            if stop() {
+                return Ok(None);
+            }
+            match io::copy(&mut (&f).take(SNAPSHOT_PIECE), &mut &*to)? {
+                0 => break,
+                n => copied += n,
+            }
+        }
+        let same = copied == stamp.size && Stamp::of(&f.metadata()?) == *stamp;
+        Ok(same.then_some(blob))
+    }
+
     /// The directory `rel` made where it is missing, with those above it; false when something
     /// else is there.
     pub fn make_dir(&mut self, rel: &[u8]) -> io::Result<bool> {
@@ -289,6 +325,52 @@ impl pull::Client for Replay<'_> {
                 self.call(|done| self.fs.unlink(p.parent, p.name, false, done))
             }
             _ => Ok(()),
+        }
+    }
+}
+
+impl stream::Client for Replay<'_> {
+    fn stream(
+        &mut self,
+        rel: &[u8],
+        host: &Path,
+        stamp: &Stamp,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<bool> {
+        let Some(blob) = self.snapshot(host, stamp, stop)? else {
+            return Ok(false);
+        };
+        let p = self.place(rel, true)?.ok_or_else(|| errno(libc::ENOTDIR))?;
+        self.call(|done| {
+            self.fs
+                .put_whole(p.parent, p.name, Arc::new(blob), *stamp, done)
+        })?;
+        Ok(true)
+    }
+
+    fn held(&mut self, rel: &[u8]) -> io::Result<bool> {
+        let a = self.attr(rel)?;
+        Ok(a.is_some_and(|a| a.nlink > 1 || self.fs.is_served(a.ino)))
+    }
+
+    fn taken(&mut self, rel: &[u8]) -> io::Result<Option<bool>> {
+        Ok((self.attr(rel)?).map_or(Some(true), |a| self.fs.taken(a.ino)))
+    }
+
+    /// True where no answer comes with nothing left to upload.
+    fn wait_taken(&mut self, rel: &[u8]) -> io::Result<bool> {
+        let mut idle = Instant::now();
+        loop {
+            if let Some(taken) = self.taken(rel)? {
+                return Ok(taken);
+            }
+            if self.fs.upload_backlog() > 0 {
+                idle = Instant::now();
+            }
+            if (self.stopped)() || idle.elapsed() > SETTLE {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 

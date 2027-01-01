@@ -254,9 +254,10 @@ What comes back from the host is applied at its own path, as if the build had ru
   or a directory above it, decides. In `push_files` a `!` entry excludes from what is pushed.
 - An entry without `!` that names nothing kept on the host is warned of. Symlinks come back as
   symlinks.
-- Files are made again by the agent once the build has exited, and applied as any other result
-  (a signal stops this between files; the next build pulls the rest and does the removals):
-  a local file changed during the build is kept and the build's goes beside it (exit 70). A file
+- On a Linux build host a file comes back about 100 ms after the build closed it or moved it into
+  place, and again when the build writes it again; elsewhere once the build has exited. What is
+  missing then, and every removal, follows the build's exit (a signal stops this between files;
+  the next build pulls the rest and does the removals). Files are applied as any other result: a local file changed during the build is kept and the build's goes beside it (exit 70). A file
   the client already has with the same size, mtime and permissions is not sent again.
 - A pulled file the build removed is removed locally while the local copy is still the one that
   came back; one the user changed stays, with a line on stderr.
@@ -271,8 +272,10 @@ What comes back from the host is applied at its own path, as if the build had ru
 
 On a Linux build host the build runs on an overlay over the tree by default; on a FreeBSD or
 macOS build host, `overlay = true` in `.acola` asks for it. `overlay = false` in `.acola` turns
-it off. The build's writes stay on the host until it ends, then come back. What stays on the
-host can be file globs as well as directories:
+it off. The build's writes go to the host's disk. On a Linux host a file comes back about 100 ms
+after the build closed it or moved it into place, while the build runs; the rest comes back when
+the build ends: deletions, symlinks, hard links, changes of mode only, and files of the tree that
+the build also read. What stays on the host can be file globs as well as directories:
 
 ```toml
 pull_files = ["!target/", "!**/*.o"]
@@ -291,7 +294,8 @@ fix the rename succeeds, but the build sees the directory empty under its new na
 directory stays, with a line on stderr, unless the build listed it first: then it is removed
 here, as after `rm -r`. What the build put in the place of a directory that stays, or of a file in
 one, goes beside it as `<name>.acola-build-<hex>`. A build that cannot live with this, or that
-needs results before it ends, takes `overlay = false`. Builds of one tree in the mode run one at a
+needs every result, deletions too, before it ends, takes `overlay = false`. A temporary file that
+the build keeps for longer than 100 ms can show up here; it goes at the build's end. Builds of one tree in the mode run one at a
 time on a host.
 
 Hard links that were in the tree before the build split in this mode: when the build changes a
@@ -300,11 +304,11 @@ the build makes may come back as separate files with the same content. A build t
 files in place and reads them by another name takes `overlay = false`, where all names stay one
 file.
 
-The results of a build that was interrupted (Ctrl-C, a lost connection) are copied back at the
-next build's start. A file you changed meanwhile stays; the build's version goes beside it as
+The results of a build that was interrupted (Ctrl-C, a lost connection), as far as they had not
+come back, are copied back at the next build's start. A file you changed meanwhile stays; the build's version goes beside it as
 `<name>.acola-build-<hex>`. A directory the build removed stays whole if you changed anything in
 it. If the build host restarted after such a build (acola cannot tell a power loss from a clean
-restart), that build's results are dropped and listed, never sent. If the next build then fails,
+restart), that build's results still on the host are dropped and listed, never sent. If the next build then fails,
 acola prints how to drop the tree's host outputs, which may be torn (with any results an interrupted build left unsent):
 
 ```sh
@@ -388,8 +392,8 @@ acola suggests `push_files` patterns; `pull_files` you choose yourself.
 - Overlay mode: on by default on a Linux build host (Overlay mode); `--stats` has an
   `overlay: on` line when the build ran in it. For an in-tree build, `!` file globs in
   `pull_files` (`!**/*.o`) keep objects on the host, which output directories cannot: on a Linux kernel build
-  that sent 59 % fewer bytes back. `overlay = false` when results must arrive before the build
-  ends, or the build renames directories of the tree.
+  that sent 59 % fewer bytes back. `overlay = false` when deletions and links must arrive before
+  the build ends, or the build renames directories of the tree.
 
 ## Limits
 

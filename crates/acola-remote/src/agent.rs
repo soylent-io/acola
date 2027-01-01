@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,6 +30,7 @@ use crate::overlay::{self, Host, Keep, RealDisk};
 use crate::platform::{self, Launch};
 use crate::replay::Replay;
 use crate::staging::{OPEN_CAP, Staging};
+use crate::stream;
 use crate::{samepath, store, workdir};
 use acola_proto::PullKind;
 use acola_tools::{Kind, Pull, PullRules};
@@ -545,7 +547,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let disk = RealDisk;
     let opened = |rel: &[u8]| fs.opened_dir(rel);
     let below = |rel: &[u8]| fs.known_below(rel);
-    let mut host = Host::new(&disk, paths.clone(), keep);
+    let mut host = Host::new(&disk, paths.clone(), keep.clone());
     host.bases_below(&below);
     if platform::UNIONFS {
         host.guard_dirs(&opened);
@@ -575,6 +577,8 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     }
     // The start's results are the last ones that may need a sync (PLAIN).
     let plain_after = fs.journal_seq();
+    // Results closed from here on are this build's; the clock files get may be a tick behind.
+    let since = crate::fs::now_ns() - 20_000_000;
     // Before `launch` makes `src`: a tree with `src` was built before.
     samepath::begin(&work)?;
 
@@ -710,22 +714,55 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     // The FUSE thread and its descriptor, until the session ends.
     let mut fuse = Some((fuse, build.fuse));
     let mut fuse_ended: Option<Instant> = None;
-    let status = wait_build(s, h, &mut build.child, || {
-        if let Some((f, fd)) = fuse.take_if(|(f, _)| f.is_finished()) {
-            report(&fs, fuse_end(f.join()));
-            // Nobody reads the kernel's requests now. With its last descriptor closed the
-            // kernel aborts the connection, and the build's calls fail with ENOTCONN instead
-            // of waiting forever.
-            drop(fd);
-            fuse_ended = Some(Instant::now());
+    let mut pulls = crate::pull::Streamed::new(&launch.work);
+    // In the overlay mode, files kept by file globs come back too (change pull-files P8), once
+    // the start's kept check ran: else a host copy older than the local file could win.
+    let rules_for = |overlay: bool| match (overlay && started.kept_checked, &globbed) {
+        (true, Some(g)) => g.clone(),
+        _ => run.rules.clone(),
+    };
+    // Its sender goes when the build has ended.
+    let (running, ended) = mpsc::channel::<()>();
+    let streaming = Streaming {
+        s,
+        h,
+        fs: &fs,
+        upper: paths.upper(),
+        since,
+        mode: want_overlay.then_some(&*got),
+        ended,
+        scope: &|overlay| stream::Scope {
+            keep: keep.clone(),
+            rules: run.pulls.then(|| rules_for(overlay)),
+            overlay,
+        },
+    };
+    let stream_results = run.host_state && !opts.read_only && (want_overlay || run.pulls);
+    let status = thread::scope(|scope| {
+        let _running = running;
+        if stream_results {
+            let (host, pulls) = (&mut host, &mut pulls);
+            thread::Builder::new()
+                .name("acola-stream".into())
+                .spawn_scoped(scope, move || streaming.run(host, pulls))?;
         }
-        let kill = fuse_ended.is_some_and(|t| t.elapsed() >= platform::KILL_AFTER);
-        if kill {
-            // Said even when the session ended cleanly, as after an abort through fusectl.
-            let why = "the FUSE session ended during the build; killing it";
-            report(&fs, Some(why.into()));
-        }
-        kill
+        wait_build(s, h, &mut build.child, || {
+            if let Some((f, fd)) = fuse.take_if(|(f, _)| f.is_finished()) {
+                report(&fs, fuse_end(f.join()));
+                // Nobody reads the kernel's requests now. With its last descriptor closed the
+                // kernel aborts the connection, and the build's calls fail with ENOTCONN instead
+                // of waiting forever.
+                drop(fd);
+                fuse_ended = Some(Instant::now());
+            }
+            let kill = fuse_ended.is_some_and(|t| t.elapsed() >= platform::KILL_AFTER);
+            if kill {
+                // Said even when the session ended cleanly, as after an abort through fusectl.
+                let why = "the FUSE session ended during the build; killing it";
+                report(&fs, Some(why.into()));
+            }
+            kill
+        })
     })?;
     // A signal, during the build or after it, also stops the copy-back and the pull; the client
     // forwards only one.
@@ -777,19 +814,13 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     };
 
     // What `pull_files` names comes back as results of the build, before they finish.
-    // In the overlay mode, files kept by file globs come back too (change pull-files P8), once
-    // the start's kept check ran: else a host copy older than the local file could win.
     let pulled = (run.pulls && !opts.read_only)
-        .then_some(&run.rules)
+        .then(|| rules_for(mounted))
         .map(|rules| {
-            let rules = match (mounted && started.kept_checked, &globbed) {
-                (true, Some(g)) => g.clone(),
-                _ => rules.clone(),
-            };
             let stopped = || s.lost(h);
             let mut client = Replay::new(&fs, &stopped);
             let c = crate::pull::pull_until(
-                &launch.work,
+                &pulls,
                 &rules,
                 &started.kept_dropped,
                 &mut client,
@@ -851,6 +882,71 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     }
     drop(tree_lock);
     Ok(())
+}
+
+/// The watcher is asked this often: one sync of the host's state covers what is due by then.
+const STREAM_TICK: Duration = Duration::from_millis(50);
+
+/// What sends results while the build runs (overlay-mode V3, pull-files P4).
+struct Streaming<'a> {
+    s: &'a Shared,
+    h: &'a Handle,
+    fs: &'a Fs,
+    upper: PathBuf,
+    /// When the build started, as a ctime.
+    since: i64,
+    /// Whether the build got the overlay mode it asked for, once known; none for a plain one.
+    mode: Option<&'a OnceLock<bool>>,
+    /// Disconnected once the build has ended.
+    ended: mpsc::Receiver<()>,
+    /// What is streamed, in the overlay mode or not.
+    scope: &'a (dyn Fn(bool) -> stream::Scope + Sync),
+}
+
+impl Streaming<'_> {
+    /// Until the build has ended. Failures only end the streaming: the copy-back and the pull
+    /// send what is missing.
+    fn run(&self, host: &mut Host<RealDisk>, pulls: &mut crate::pull::Streamed) {
+        // Linux only: elsewhere results come back at the end.
+        let Ok(watcher) = platform::Inotify::new(self.upper.clone()) else {
+            return;
+        };
+        let ended = |within| self.ended.recv_timeout(within) != Err(RecvTimeoutError::Timeout);
+        let overlay = match self.mode {
+            None => false,
+            Some(mode) => loop {
+                match mode.get() {
+                    Some(&overlay) => break overlay,
+                    None if ended(STREAM_TICK) => return,
+                    None => {}
+                }
+            },
+        };
+        let link_gone = || self.h.stopped();
+        // A signal finds little to finish, as in the copy-back.
+        let stop =
+            || ended(Duration::ZERO) || self.s.signal.lock().unwrap().1.is_some() || link_gone();
+        self.fs.stream(overlay);
+        let scope = (self.scope)(overlay);
+        let queue = stream::Queue::new(watcher, scope, self.since, Instant::now(), &stop);
+        let mut streamer = stream::Streamer { queue, host, pulls };
+        let bases = |rel: &[u8]| self.fs.base_of(rel);
+        let mut failed = false;
+        while !ended(STREAM_TICK) {
+            let now = Instant::now();
+            if failed || !streamer.poll(now, &stop) {
+                continue;
+            }
+            let room = COPY_BACK_AHEAD.saturating_sub(self.fs.upload_backlog());
+            let mut back = Replay::new(self.fs, &link_gone);
+            let mut pull = Replay::new(self.fs, &link_gone);
+            if let Err(e) = streamer.send(now, &mut back, &mut pull, &bases, room, &stop) {
+                warn(format!("results wait for the build's end: {e}"));
+                failed = true;
+            }
+        }
+        streamer.finish(Instant::now());
+    }
 }
 
 /// The uploader: the file system's results go up as the link has room (D13), until `stop`.

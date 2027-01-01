@@ -63,6 +63,29 @@ local tree is what the next build sees.
 - **WHEN** the build rewrites `gen.h`, the user then edits `gen.h` locally, and builds again
 - **THEN** the second build reads the user's `gen.h`
 
+### Requirement: Files come back while the build runs
+On a Linux build host a new or rewritten file SHALL come back 100 ms after its last close or move,
+before the build ends, unless the kernel has read the client's version of it, it has other names,
+or the client changed it. What did not come back during the build, and what changed since, SHALL
+come back at its end.
+
+#### Scenario: Before the build exits
+- **WHEN** a build on a Linux build host writes a file and then sleeps 5 s before it exits
+- **THEN** the file is in the local tree before the build exits
+
+#### Scenario: Written again
+- **WHEN** the build writes a file again after it came back, with the same size and mtime
+- **THEN** the local file has the last content when acola exits
+
+#### Scenario: A temporary file came back
+- **WHEN** a new file came back during the build and the build then removed it
+- **THEN** it is gone from the local tree when acola exits, or once the next build has started if
+  this one was interrupted, unless it was changed locally
+
+#### Scenario: Watcher overflow
+- **WHEN** the watcher overflows during a build
+- **THEN** every result still arrives before acola exits, with the build's last content
+
 ### Requirement: Local edits during an overlay build
 In the overlay mode acola SHALL keep the lower layer as the kernel first cached it while the
 overlay is mounted, except a file whose content the kernel asks for after the edit, and a file
@@ -91,7 +114,7 @@ repeatable.
 #### Scenario: Ctrl-C during the build
 - **WHEN** the user presses Ctrl-C once while the build runs, after it wrote results, and
   builds again
-- **THEN** the build stops, nothing is copied back, and acola ends as interrupted; before the
+- **THEN** the build stops, nothing more is copied back, and acola ends as interrupted; before the
   second build starts every result of the first is in the local tree
 
 #### Scenario: Local change before the next build
@@ -127,8 +150,8 @@ list them, and SHALL warn that host outputs written in that session may be torn.
 #### Scenario: Power cut mid-build
 - **WHEN** the build host loses power while the build rewrites a lockfile, and the next build
   of the tree starts after the reboot
-- **THEN** the local lockfile is unchanged, acola lists the dropped results, and warns about
-  host outputs
+- **THEN** the local lockfile is unchanged or a whole version that came back before the loss, acola
+  lists the dropped results, and warns about host outputs
 
 ### Requirement: Client power loss
 The client SHALL make each result of the overlay mode durable before confirming it, the

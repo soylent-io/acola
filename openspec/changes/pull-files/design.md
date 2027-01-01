@@ -279,7 +279,12 @@ pull_files = ["**/target/*.jar"]
 
 ### As implemented
 
-- P4: end scan only. Streaming waits for overlay-mode's watcher (its task 3.3).
+- P4: streamed with overlay-mode's watcher (`stream.rs`, its V13). A hard link made to a finished
+  file raises `IN_CREATE` only (Cargo's executables in `target/debug/`): a new name of a file with
+  more than one is pulled too. What was streamed is in `pull/streamed`, in the manifest's format
+  and written before a file goes, until the end scan has written the manifest: an interrupted
+  build's pulls are removed like any others. A file whose ctime moved since is pulled again. A
+  file the client already has, a symlink and every removal are the end scan's.
 - P5: a file is skipped when the client's file, looked up through the agent's file system, has
   the host file's size, mtime and permission bits; the pull sets the mtime, and the client
   applies it. No host key or content id: nothing is hashed. The manifest (size, mode, mtime and

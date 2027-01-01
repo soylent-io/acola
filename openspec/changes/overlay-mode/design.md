@@ -352,7 +352,29 @@ Where the first implementation differs from V1–V12; the decisions above stand 
   each result is `fdatasync`ed (`F_BARRIERFSYNC` on macOS) before its rename and the volume
   synced once (`syncfs`, `F_FULLFSYNC`). The temp-file list is `<data dir>/pending-<tree id>`,
   one directory per line.
-- No streaming yet (V3, task 3.3): everything is copied back after the build.
+- Streaming (V3, task 3.3; 2027-01-01), on Linux build hosts (`stream.rs`, shared with pull-files
+  P4):
+  - Only whole files with one name are streamed. Left to the end: deletions, symlinks, hard links,
+    a file whose client version the kernel has read (overlayfs holds it below the upper file: new
+    content there would reach its readers), one the client changed, one without a known base, and
+    anything below a directory the client has as something else.
+  - The watch is `IN_CLOSE_WRITE`, `IN_MOVED_TO` and `IN_CREATE`, without `IN_DELETE` and
+    `IN_ATTRIB`: the scan at the end finds deletions and opaque directories.
+  - A file is copied to staging first and sent only if its inode, mode, size, mtime and ctime are
+    the same before and after the copy, so a torn file never goes out. The ctime at that moment is
+    in the journal: a file whose ctime moved since is sent again at the end, whatever its size and
+    mtime say.
+  - What streaming adds to the lower layer is hidden from the kernel (`Node::veiled`): a new file
+    the build removes leaves no whiteout, and would show through from below.
+  - Such a file, and a directory made for it, goes on the client at the end, or at the next start
+    after an interrupt, where the client still has what was streamed. The journal marks these
+    records; an older agent reads the base and the version sent, and skips the mark.
+  - A file goes again only after the client answered for its last version. One the client did not
+    take is left to the end, where a later version goes beside the local file.
+  - A lost event or a watch limit ends streaming for the session: the scan at the end sends
+    everything that changed, and sends again what was streamed.
+  - A client that loses power after three versions of a file within a few seconds may have one the
+    journal no longer names: the file is then reported as changed, and both are kept.
 - The copy-back and pulls (change pull-files) share one client over the file system
   (`replay.rs`): a copied-back entry replaces whatever the client has at its path, a pulled file
   does not replace a local directory.

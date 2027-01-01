@@ -10,13 +10,14 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use acola_proto::{Kind, hex, unhex_bytes, wire_time};
+use acola_proto::{Kind, hex, unhex_bytes};
 use acola_tools::PullRules;
 
 use crate::fs::Attr;
+use crate::overlay::{Disk, RealDisk};
+use crate::stream::{self, Offer, Stamp};
 
 /// The host's copy of `rel`, a path in an in-tree output directory: in the upper layer, in
 /// either mode (overlay-mode V12).
@@ -27,6 +28,145 @@ fn host_dir(work: &Path, rel: &Path) -> PathBuf {
 /// Where the tree's manifest is kept.
 pub(crate) fn manifest_path(work: &Path) -> PathBuf {
     work.join("pull/manifest")
+}
+
+/// What was streamed since the manifest was written, in its format: written before a file goes,
+/// so an interrupted build's are known too.
+fn streamed_path(work: &Path) -> PathBuf {
+    work.join("pull/streamed")
+}
+
+/// What came back to the client, as the host state `work` on `disk` says.
+pub(crate) fn known(disk: &dyn Disk, work: &Path) -> io::Result<Manifest> {
+    let mut m = (disk.read(&manifest_path(work))?)
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| parse_manifest(&t).ok())
+        .unwrap_or_default();
+    m.extend(parse_streamed(
+        &disk.read(&streamed_path(work))?.unwrap_or_default(),
+    ));
+    Ok(m)
+}
+
+/// The lines of `text` before one that is torn, as a power loss leaves the last.
+fn parse_streamed(text: &[u8]) -> Manifest {
+    text.split_inclusive(|&b| b == b'\n')
+        .filter(|l| l.ends_with(b"\n"))
+        .map_while(|l| parse_manifest(std::str::from_utf8(l).ok()?).ok())
+        .flatten()
+        .collect()
+}
+
+/// The pulls of this session's build while it ran (P4).
+#[derive(Debug, Default)]
+pub struct Streamed {
+    work: PathBuf,
+    /// Each file as it was sent, with its ctime then; none once it may have changed since.
+    files: BTreeMap<Vec<u8>, (Entry, Option<i64>)>,
+}
+
+impl Streamed {
+    pub fn new(work: &Path) -> Streamed {
+        Streamed {
+            work: work.to_path_buf(),
+            files: BTreeMap::new(),
+        }
+    }
+
+    /// Sends the `files` that `rules` name and the client lacks, until `room` bytes go or `stop`.
+    /// Everything else is the end scan's.
+    pub fn stream(
+        &mut self,
+        rules: &PullRules,
+        client: &mut dyn Client,
+        files: &[Vec<u8>],
+        mut room: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<Vec<Offer>> {
+        let mut offers = vec![Offer::Again; files.len()];
+        let mut ready = Vec::new();
+        let mut lines = Vec::new();
+        for (rel, offer) in files.iter().zip(&mut offers) {
+            if room == 0 || stop() {
+                break;
+            }
+            match self.streamable(rules, client, rel) {
+                Ok(stamp) => {
+                    write_line(&mut lines, rel, &Entry::file(&stamp))?;
+                    room = room.saturating_sub(stamp.size.max(1));
+                    ready.push((rel, offer, stamp));
+                }
+                Err(o) => *offer = o,
+            }
+        }
+        if !lines.is_empty() {
+            let log = streamed_path(&self.work);
+            fs::create_dir_all(log.parent().unwrap_or(Path::new(".")))?;
+            RealDisk.append(&log, &lines)?;
+        }
+        for (rel, offer, stamp) in ready {
+            if stop() {
+                break;
+            }
+            match client.stream(rel, &host_dir(&self.work, path_of(rel)), &stamp, stop) {
+                Ok(true) => {
+                    let sent = (Entry::file(&stamp), Some(stamp.ctime));
+                    self.files.insert(rel.clone(), sent);
+                    *offer = Offer::Sent;
+                }
+                Ok(false) => {}
+                Err(e) => *offer = e.into(),
+            }
+        }
+        Ok(offers)
+    }
+
+    /// The host file at `rel`, when it can be streamed.
+    fn streamable(
+        &self,
+        rules: &PullRules,
+        client: &mut dyn Client,
+        rel: &[u8],
+    ) -> Result<Stamp, Offer> {
+        let again = self.files.contains_key(rel);
+        if again {
+            stream::answered(client, rel)?;
+        }
+        let m = fs::symlink_metadata(host_dir(&self.work, path_of(rel)))?;
+        let stamp = Stamp::of(&m);
+        let entry = Entry::file(&stamp);
+        if !m.is_file() || !rules.pulls(path_of(rel), entry.executable()) {
+            return Err(Offer::Left);
+        }
+        let seen = client.stat(rel)?;
+        if seen.as_ref().is_some_and(|s| s.kind != Kind::File)
+            || (!again && has(client, rel, seen.as_ref(), &entry)?)
+            || client.held(rel)?
+        {
+            return Err(Offer::Left);
+        }
+        Ok(stamp)
+    }
+
+    /// The build changed `rel`, or may have, since it was streamed.
+    pub fn unsent(&mut self, rel: &[u8]) {
+        if let Some((_, ctime)) = self.files.get_mut(rel) {
+            *ctime = None;
+        }
+    }
+
+    pub fn unsent_all(&mut self) {
+        for (_, ctime) in self.files.values_mut() {
+            *ctime = None;
+        }
+    }
+
+    /// Whether `rel` was streamed, and as it is now at `host`.
+    fn state(&self, rel: &[u8], host: &Path) -> Option<bool> {
+        let (_, ctime) = self.files.get(rel)?;
+        let now = fs::symlink_metadata(host).map(|m| Stamp::of(&m).ctime);
+        Some(ctime.is_some_and(|c| now.is_ok_and(|n| n == c)))
+    }
 }
 
 /// What a pulled path is: a file or a symlink, as it came back.
@@ -47,15 +187,18 @@ impl Entry {
         Ok(Some(if t.is_symlink() {
             Entry::Symlink(fs::read_link(e.path())?.into_os_string().into_vec())
         } else if t.is_file() {
-            let m = e.metadata()?;
-            Entry::File {
-                mode: m.permissions().mode() & 0o7777,
-                size: m.len(),
-                mtime: wire_time(m.modified()?),
-            }
+            Entry::file(&Stamp::of(&e.metadata()?))
         } else {
             return Ok(None);
         }))
+    }
+
+    fn file(s: &Stamp) -> Entry {
+        Entry::File {
+            mode: s.mode,
+            size: s.size,
+            mtime: s.mtime,
+        }
     }
 
     pub(crate) fn executable(&self) -> bool {
@@ -64,7 +207,7 @@ impl Entry {
 }
 
 /// The client's tree, through the agent's file system. Paths are relative to the tree root.
-pub trait Client {
+pub trait Client: stream::Client {
     /// What is at `rel`; None when nothing is, or a directory above it is missing.
     fn stat(&mut self, rel: &[u8]) -> io::Result<Option<Attr>>;
     fn link_target(&mut self, rel: &[u8]) -> io::Result<Vec<u8>>;
@@ -75,8 +218,6 @@ pub trait Client {
     fn put_symlink(&mut self, rel: &[u8], target: &[u8]) -> io::Result<()>;
     /// Removes the file or symlink at `rel`.
     fn remove(&mut self, rel: &[u8]) -> io::Result<()>;
-    /// Removes the directory `rel` if it is empty; false when it is not, or is not there.
-    fn remove_dir_if_empty(&mut self, rel: &[u8]) -> io::Result<bool>;
     /// Requests sent to the client so far, by anyone: the pull's round trips (P5).
     fn requests(&self) -> u64 {
         0
@@ -131,19 +272,21 @@ pub fn pull(
     client: &mut dyn Client,
     warn: &mut dyn FnMut(String),
 ) -> Counts {
-    pull_until(work, rules, dropped, client, warn, &|| false)
+    let streamed = Streamed::new(work);
+    pull_until(&streamed, rules, dropped, client, warn, &|| false)
 }
 
-/// `pull` that ends between files once `stop` says so (a Ctrl-C): the files left and the
+/// `pull` after what was `streamed` while the build ran; it ends between files once `stop` says so (a Ctrl-C): the files left and the
 /// removals wait for the next build, their manifest entries kept.
 pub fn pull_until(
-    work: &Path,
+    streamed: &Streamed,
     rules: &PullRules,
     dropped: &[Vec<u8>],
     client: &mut dyn Client,
     warn: &mut dyn FnMut(String),
     stop: &dyn Fn() -> bool,
 ) -> Counts {
+    let work = &streamed.work;
     let mut found = Vec::new();
     let mut unread = 0;
     let mut missed = |w| {
@@ -158,7 +301,7 @@ pub fn pull_until(
     if rules.has_globs() {
         scan(work, rules, Path::new(""), &mut found, &mut missed);
     }
-    let scope = Outputs { work, rules };
+    let scope = Outputs { streamed, rules };
     let mut counts = sync(
         &scope,
         &manifest_path(work),
@@ -186,17 +329,21 @@ pub(crate) trait Scope {
     fn parent_below(&self, rel: &Path) -> Option<PathBuf>;
     /// A local file that is not the copy that came back is kept, the build's beside it.
     fn guards_local(&self) -> bool;
+    /// What was sent while the build ran.
+    fn streamed(&self) -> Option<&Streamed> {
+        None
+    }
 }
 
 /// The output directories of a tree (pull-files).
 struct Outputs<'a> {
-    work: &'a Path,
+    streamed: &'a Streamed,
     rules: &'a PullRules,
 }
 
 impl Scope for Outputs<'_> {
     fn host(&self, rel: &Path) -> PathBuf {
-        host_dir(self.work, rel)
+        host_dir(&self.streamed.work, rel)
     }
     fn gone(&self, rel: &Path, entry: &Entry) -> Option<Gone> {
         // Kept by a file glob, which applies only in the overlay mode: not this session's to
@@ -216,6 +363,9 @@ impl Scope for Outputs<'_> {
     }
     fn guards_local(&self) -> bool {
         false
+    }
+    fn streamed(&self) -> Option<&Streamed> {
+        Some(self.streamed)
     }
 }
 
@@ -264,7 +414,17 @@ pub(crate) fn sync(
     stop: &dyn Fn() -> bool,
 ) -> Counts {
     let mut old = read_manifest(manifest).unwrap_or_default();
+    let log = scope.streamed().map(|s| streamed_path(&s.work));
+    let logged = (log.as_ref())
+        .and_then(|p| RealDisk.read(p).ok().flatten())
+        .map(|b| parse_streamed(&b));
+    // Else the manifest on disk is `old`.
+    let merged = logged.is_some();
+    old.extend(logged.into_iter().flatten());
     old.retain(|rel, _| !dropped.contains(rel));
+    for (rel, (entry, _)) in scope.streamed().iter().flat_map(|s| &s.files) {
+        old.insert(rel.clone(), entry.clone());
+    }
     let requests = client.requests();
     found.sort_by(|a, b| a.0.cmp(&b.0));
     let mut counts = Counts::default();
@@ -335,10 +495,13 @@ pub(crate) fn sync(
             Err(e) => warn(format!("pull: {}: {e}", d.display())),
         }
     }
-    if new != old
+    if (merged || new != old)
         && let Err(e) = write_manifest(manifest, &new)
     {
         warn(format!("pull: {}: {e}", manifest.display()));
+    } else if let Some(log) = log.filter(|_| merged) {
+        // The manifest has it all now.
+        let _ = fs::remove_file(log);
     }
     counts.round_trips = client.requests() - requests;
     counts
@@ -348,7 +511,7 @@ fn show(rel: &[u8]) -> String {
     String::from_utf8_lossy(rel).into_owned()
 }
 
-fn path_of(rel: &[u8]) -> &Path {
+pub(crate) fn path_of(rel: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(rel))
 }
 
@@ -457,11 +620,24 @@ fn put(
     warn: &mut dyn FnMut(String),
 ) -> io::Result<()> {
     let seen = client.stat(rel)?;
-    if has(client, rel, seen.as_ref(), entry)? {
-        counts.unchanged += 1;
+    let streamed = (scope.streamed()).and_then(|s| s.state(rel, &scope.host(path_of(rel))));
+    // One rewritten since goes again, whatever its size and mtime.
+    if streamed != Some(false) && has(client, rel, seen.as_ref(), entry)? {
+        match (streamed, entry) {
+            (Some(_), Entry::File { size, .. }) => {
+                counts.sent += 1;
+                counts.bytes += size;
+            }
+            _ => counts.unchanged += 1,
+        }
         return Ok(());
     }
     let mut target = rel.to_vec();
+    if streamed == Some(false) && !client.wait_taken(rel)? {
+        // The local file changed during the build, and stays.
+        target = aside(rel);
+        counts.aside += 1;
+    }
     if scope.guards_local() && seen.is_some() {
         let ours = match old {
             Some(o) => has(client, rel, seen.as_ref(), o)?,
@@ -565,6 +741,13 @@ pub(crate) fn pulled_as(m: &Manifest, rel: &[u8], size: u64, mtime: i64) -> bool
     matches!(m.get(rel), Some(Entry::File { size: s, mtime: t, .. }) if *s == size && *t == mtime)
 }
 
+fn write_line(f: &mut impl Write, rel: &[u8], e: &Entry) -> io::Result<()> {
+    match e {
+        Entry::File { mode, size, mtime } => writeln!(f, "F {mode} {size} {mtime} {}", hex(rel)),
+        Entry::Symlink(t) => writeln!(f, "L {} {}", hex(t), hex(rel)),
+    }
+}
+
 fn write_manifest(path: &Path, m: &Manifest) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
@@ -572,16 +755,11 @@ fn write_manifest(path: &Path, m: &Manifest) -> io::Result<()> {
     let tmp = dir.join(format!("manifest.{}.tmp", std::process::id()));
     let mut f = io::BufWriter::new(fs::File::create(&tmp)?);
     for (rel, e) in m {
-        match e {
-            Entry::File { mode, size, mtime } => {
-                writeln!(f, "F {mode} {size} {mtime} {}", hex(rel))?
-            }
-            Entry::Symlink(t) => writeln!(f, "L {} {}", hex(t), hex(rel))?,
-        }
+        write_line(&mut f, rel, e)?;
     }
     f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     fs::rename(&tmp, path)
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

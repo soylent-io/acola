@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use acola_proto::Kind as K;
 
 use crate::overlay::*;
+use crate::stream::{Offer, Stamp};
+use std::sync::atomic::Ordering::Relaxed;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Node {
@@ -18,6 +20,7 @@ struct Node {
     data: Vec<u8>,
     mode: u32,
     mtime: i64,
+    ctime: i64,
     opaque: bool,
     ino: u64,
 }
@@ -36,7 +39,7 @@ struct State {
 
 /// A disk in memory: `cur` is what the running system sees, `durable` what a power loss keeps.
 #[derive(Clone, Default)]
-struct FakeDisk(Arc<Mutex<State>>);
+pub(crate) struct FakeDisk(Arc<Mutex<State>>);
 
 fn dead() -> io::Error {
     io::Error::other("the process died (test)")
@@ -68,6 +71,7 @@ impl FakeDisk {
             data: data.to_vec(),
             mode: if kind == Kind::Dir { 0o755 } else { 0o644 },
             mtime: s.next_ino as i64 * 1000,
+            ctime: s.next_ino as i64 * 1000,
             opaque: false,
             ino: s.next_ino,
         }
@@ -75,7 +79,7 @@ impl FakeDisk {
 
     /// The build writes a file through the overlay: its name reaches the disk, its content
     /// only once synced, so a power loss leaves it empty.
-    fn build_write(&self, p: &str, data: &[u8]) {
+    pub(crate) fn build_write(&self, p: &str, data: &[u8]) {
         let mut s = self.st();
         mkdirs(&mut s.cur, Path::new(p).parent().unwrap());
         mkdirs(&mut s.durable, Path::new(p).parent().unwrap());
@@ -121,6 +125,21 @@ impl FakeDisk {
         self.st().cur.get(p).map(|n| n.data.clone())
     }
 
+    /// The build writes `data` over a file and gives it its old mtime.
+    pub(crate) fn rewrite_same_mtime(&self, p: &str, data: &[u8]) {
+        let mtime = self.st().cur[Path::new(p)].mtime;
+        self.build_write(p, data);
+        self.st().cur.get_mut(Path::new(p)).unwrap().mtime = mtime;
+    }
+
+    /// The build removes `p` with everything below it, which leaves no whiteout where the client
+    /// had nothing.
+    pub(crate) fn build_remove(&self, p: &str) {
+        let mut s = self.st();
+        s.cur.retain(|k, _| !k.starts_with(p));
+        s.durable.retain(|k, _| !k.starts_with(p));
+    }
+
     fn exists(&self, p: &str) -> bool {
         self.st().cur.contains_key(Path::new(p))
     }
@@ -145,6 +164,7 @@ fn mkdirs(m: &mut BTreeMap<PathBuf, Node>, p: &Path) {
             data: Vec::new(),
             mode: 0o755,
             mtime: 0,
+            ctime: 0,
             opaque: false,
             ino: 0,
         });
@@ -259,6 +279,7 @@ impl Disk for FakeDisk {
             mode: n.mode,
             size: n.data.len() as u64,
             mtime: n.mtime,
+            ctime: n.ctime,
             id: (1, n.ino),
             nlink: s
                 .cur
@@ -300,7 +321,7 @@ struct File {
 /// The client's tree: files applied whole; `durable` is what it confirmed, which a power loss
 /// keeps.
 #[derive(Default)]
-struct FakeClient {
+pub(crate) struct FakeClient {
     disk: FakeDisk,
     files: BTreeMap<Vec<u8>, File>,
     /// Directories made by copy-backs; others exist while a file is below them.
@@ -310,10 +331,16 @@ struct FakeClient {
     puts_left: Option<usize>,
     puts: usize,
     chmods: usize,
+    /// What the client says of files streamed to it; taken where nothing is set.
+    pub(crate) answers: BTreeMap<Vec<u8>, Option<bool>>,
+    /// Files a process of the build may be reading.
+    held: std::collections::BTreeSet<Vec<u8>>,
+    /// Files the build writes to while they are read, once.
+    pub(crate) changing: std::collections::BTreeSet<Vec<u8>>,
 }
 
 impl FakeClient {
-    fn with(disk: &FakeDisk, files: &[(&str, &[u8])]) -> FakeClient {
+    pub(crate) fn with(disk: &FakeDisk, files: &[(&str, &[u8])]) -> FakeClient {
         let mut c = FakeClient {
             disk: disk.clone(),
             ..FakeClient::default()
@@ -335,7 +362,7 @@ impl FakeClient {
         self.puts_left = None;
     }
 
-    fn get(&self, p: &str) -> Option<&[u8]> {
+    pub(crate) fn get(&self, p: &str) -> Option<&[u8]> {
         self.files.get(p.as_bytes()).map(|f| &f.data[..])
     }
 
@@ -353,7 +380,7 @@ impl FakeClient {
         self.dirs.retain(|k| !gone(k));
     }
 
-    fn base(&self, p: &str) -> Base {
+    pub(crate) fn base(&self, p: &str) -> Base {
         base_in(&self.files, p.as_bytes())
     }
 }
@@ -374,6 +401,45 @@ fn link(target: &[u8], mtime: i64) -> File {
     let mut f = file(target, mtime);
     f.seen.kind = K::Symlink;
     f
+}
+
+impl crate::stream::Client for FakeClient {
+    fn stream(
+        &mut self,
+        rel: &[u8],
+        upper: &Path,
+        stamp: &Stamp,
+        _: &dyn Fn() -> bool,
+    ) -> io::Result<bool> {
+        let meta = self.disk.meta(upper)?;
+        let Some(meta) = meta.filter(|m| m.ctime == stamp.ctime) else {
+            return Ok(false);
+        };
+        if self.changing.remove(rel) {
+            return Ok(false);
+        }
+        self.put(rel, upper, &meta)?;
+        Ok(true)
+    }
+
+    fn held(&mut self, rel: &[u8]) -> io::Result<bool> {
+        Ok(self.held.contains(rel))
+    }
+
+    fn taken(&mut self, rel: &[u8]) -> io::Result<Option<bool>> {
+        Ok(self.answers.get(rel).copied().unwrap_or(Some(true)))
+    }
+
+    fn wait_taken(&mut self, rel: &[u8]) -> io::Result<bool> {
+        Ok(self.taken(rel)?.unwrap_or(true))
+    }
+
+    fn remove_dir_if_empty(&mut self, rel: &[u8]) -> io::Result<bool> {
+        if !self.list(rel)?.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.dirs.remove(rel))
+    }
 }
 
 impl Client for FakeClient {
@@ -484,15 +550,15 @@ impl Client for FakeClient {
 
 const WORK: &str = "/w";
 
-fn paths() -> Paths {
+pub(crate) fn paths() -> Paths {
     Paths { work: WORK.into() }
 }
 
-fn up(rel: &str) -> String {
+pub(crate) fn up(rel: &str) -> String {
     format!("{WORK}/upper/{rel}")
 }
 
-fn keep() -> Keep {
+pub(crate) fn keep() -> Keep {
     Keep::new(&[b"target".to_vec()], &[b"**/*.o".to_vec()]).unwrap()
 }
 
@@ -511,6 +577,7 @@ fn meta(kind: Kind, size: u64, mtime: i64) -> Meta {
         mode: 0o644,
         size,
         mtime,
+        ctime: mtime,
         id: (1, 1),
         nlink: 1,
         opaque: false,
@@ -1911,8 +1978,8 @@ fn a_reconcile_keeps_directories_under_unionfs() {
     h.start(&mut c, true, true).unwrap();
     renames_and_removals(&d);
     drop(h);
-    let listed_now = std::cell::Cell::new(false);
-    let listed = |_: &[u8]| listed_now.get();
+    let listed_now = std::sync::atomic::AtomicBool::new(false);
+    let listed = |_: &[u8]| listed_now.load(Relaxed);
     let mut h = Host::new(&d, paths(), keep());
     h.guard_dirs(&listed);
     let st = h.start(&mut c, true, true).unwrap();
@@ -1921,7 +1988,7 @@ fn a_reconcile_keeps_directories_under_unionfs() {
         assert!(c.get(f).is_some(), "{f}");
     }
     // The build lists such a directory and removes it now.
-    listed_now.set(true);
+    listed_now.store(true, Relaxed);
     d.build_entry(&up("gone"), Kind::Whiteout, false);
     let r = h.copy_back(&mut c, &dir_base).unwrap();
     assert!(r.conflicts.is_empty(), "{r:?}");
@@ -2345,4 +2412,401 @@ fn the_real_disk_reads_a_unionfs_upper_layer() {
     assert!(std::fs::remove_dir(upper.join("out")).is_err());
     disk.remove_all(&t).unwrap();
     assert!(!t.exists());
+}
+
+/// Streams `rels` as a build with the client's tree `before` does.
+fn stream(
+    h: &mut Host<FakeDisk>,
+    c: &mut FakeClient,
+    before: &BTreeMap<Vec<u8>, File>,
+    rels: &[&str],
+) -> Vec<Offer> {
+    let rels: Vec<Vec<u8>> = rels.iter().map(|r| r.as_bytes().to_vec()).collect();
+    h.stream(c, &rels, &|rel| tree_base(before, rel), u64::MAX, &|| false)
+        .unwrap()
+}
+
+fn end_build(
+    h: &mut Host<FakeDisk>,
+    c: &mut FakeClient,
+    before: &BTreeMap<Vec<u8>, File>,
+) -> Report {
+    h.copy_back(c, &|rel| tree_base(before, rel)).unwrap()
+}
+
+/// A streamed result is not sent twice, counts as sent, and leaves the upper layer once
+/// confirmed.
+#[test]
+fn a_streamed_result_goes_once() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[("lib", b"old")]);
+    let before = c.files.clone();
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_write(&up("lib"), b"new lib");
+    d.build_write(&up("new/dir/f"), b"f");
+    let o = stream(&mut h, &mut c, &before, &["lib", "new/dir/f"]);
+    assert_eq!(o, [Offer::Sent; 2]);
+    assert_eq!(c.get("lib"), Some(&b"new lib"[..]));
+    assert_eq!(c.get("new/dir/f"), Some(&b"f"[..]));
+
+    let puts = c.puts;
+    let r = end_build(&mut h, &mut c, &before);
+    assert_eq!((c.puts, r.sent), (puts, 2), "{r:?}");
+    assert!(r.conflicts.is_empty() && r.failed.is_empty(), "{r:?}");
+    h.confirm().unwrap();
+    assert!(!d.exists(&up("lib")) && !d.exists(&up("new")));
+    assert_eq!(c.get("new/dir/f"), Some(&b"f"[..]));
+}
+
+/// A later build of the interrupted session's tree finds what it streamed: no conflict, and
+/// nothing twice.
+#[test]
+fn an_interrupted_build_streamed_a_part() {
+    for client_power in [false, true] {
+        let d = FakeDisk::default();
+        let mut c = FakeClient::with(&d, &[("a", b"old a"), ("b", b"old b")]);
+        let before = c.files.clone();
+        let mut h = Host::new(&d, paths(), keep());
+        h.start(&mut c, true, true).unwrap();
+        d.build_write(&up("a"), b"new a");
+        d.build_write(&up("b"), b"b, first");
+        stream(&mut h, &mut c, &before, &["a", "b"]);
+        // Written again, and not streamed: the next start sends it.
+        d.build_write(&up("b"), b"b, second");
+        drop(h);
+        if client_power {
+            c.power_loss();
+        }
+        let mut h = Host::new(&d, paths(), keep());
+        let st = h.start(&mut c, true, true).unwrap();
+        assert!(st.reconciled.conflicts.is_empty(), "{:?}", st.reconciled);
+        assert_eq!(c.get("a"), Some(&b"new a"[..]));
+        assert_eq!(c.get("b"), Some(&b"b, second"[..]));
+        c.bye();
+        h.confirm().unwrap();
+        assert!(!d.exists(&up("a")) && !d.exists(&up("b")));
+    }
+}
+
+/// The build removes what was streamed: a file it made leaves no trace in the upper layer, and
+/// goes on the client all the same, as do the directories made for it.
+#[test]
+fn a_streamed_file_the_build_removed_goes() {
+    for interrupted in [false, true] {
+        let d = FakeDisk::default();
+        let mut c = FakeClient::with(&d, &[("src/a.c", b"a")]);
+        let before = c.files.clone();
+        let mut h = Host::new(&d, paths(), keep());
+        h.start(&mut c, true, true).unwrap();
+        for f in ["src/tmp", "t/u/tmp", "t2/tmp", "t2/edited", "edited"] {
+            d.build_write(&up(f), b"temporary");
+        }
+        let o = stream(
+            &mut h,
+            &mut c,
+            &before,
+            &["src/tmp", "t/u/tmp", "t2/tmp", "t2/edited", "edited"],
+        );
+        assert_eq!(o, [Offer::Sent; 5]);
+        for f in ["src/tmp", "t", "t2", "edited"] {
+            d.build_remove(&up(f));
+        }
+        c.edit("t2/edited", b"mine");
+        c.edit("edited", b"mine too");
+        let r = if interrupted {
+            drop(h);
+            h = Host::new(&d, paths(), keep());
+            h.start(&mut c, true, true).unwrap().reconciled
+        } else {
+            end_build(&mut h, &mut c, &before)
+        };
+        assert_eq!(r.conflicts.len(), 2, "{r:?}");
+        let left: Vec<&[u8]> = c.files.keys().map(|k| &k[..]).collect();
+        assert_eq!(left, [&b"edited"[..], b"src/a.c", b"t2/edited"]);
+        assert!(!c.dirs.contains(&b"t"[..]) && !c.dirs.contains(&b"t/u"[..]));
+        c.bye();
+        h.confirm().unwrap();
+        // The next start does not take them for the build's again.
+        c.edit("src/tmp", b"temporary");
+        let mut h = Host::new(&d, paths(), keep());
+        h.start(&mut c, true, true).unwrap();
+        assert_eq!(c.get("src/tmp"), Some(&b"temporary"[..]));
+    }
+}
+
+/// A build that sets every mtime to one value: only the ctime tells the second version.
+#[test]
+fn a_rewrite_at_the_same_size_and_mtime_goes_again() {
+    for interrupted in [false, true] {
+        let d = FakeDisk::default();
+        let mut c = FakeClient::with(&d, &[]);
+        let before = c.files.clone();
+        let mut h = Host::new(&d, paths(), keep());
+        h.start(&mut c, true, true).unwrap();
+        d.build_write(&up("f"), b"one");
+        stream(&mut h, &mut c, &before, &["f"]);
+        d.rewrite_same_mtime(&up("f"), b"two");
+        let r = if interrupted {
+            drop(h);
+            h = Host::new(&d, paths(), keep());
+            h.start(&mut c, true, true).unwrap().reconciled
+        } else {
+            end_build(&mut h, &mut c, &before)
+        };
+        assert!(r.conflicts.is_empty(), "{r:?}");
+        assert_eq!(c.get("f"), Some(&b"two"[..]), "interrupted={interrupted}");
+        c.bye();
+        h.confirm().unwrap();
+        assert!(!d.exists(&up("f")));
+    }
+}
+
+/// What the client did not take stays its own; a later version of the build's goes beside it.
+#[test]
+fn a_refused_streamed_result_goes_beside_the_local_file() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[("f", b"old")]);
+    let before = c.files.clone();
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_write(&up("f"), b"first");
+    stream(&mut h, &mut c, &before, &["f"]);
+    c.edit("f", b"mine");
+    c.answers.insert(b"f".to_vec(), None);
+    d.build_write(&up("f"), b"second");
+    assert_eq!(stream(&mut h, &mut c, &before, &["f"]), [Offer::Again]);
+    c.answers.insert(b"f".to_vec(), Some(false));
+    assert_eq!(stream(&mut h, &mut c, &before, &["f"]), [Offer::Left]);
+    let r = end_build(&mut h, &mut c, &before);
+    assert_eq!(r.conflicts, [b"f".to_vec()]);
+    assert_eq!(c.get("f"), Some(&b"mine"[..]));
+    let aside = set_aside(&c, "f");
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(aside[0].1, b"second");
+}
+
+/// An edit after a file was streamed stays; the build's next version goes beside it.
+#[test]
+fn an_edit_after_streaming_is_kept() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[("f", b"old"), ("g", b"old")]);
+    let before = c.files.clone();
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_write(&up("f"), b"first");
+    d.build_write(&up("g"), b"first");
+    stream(&mut h, &mut c, &before, &["f", "g"]);
+    c.edit("f", b"mine");
+    c.edit("g", b"mine");
+    d.build_write(&up("f"), b"second");
+    assert_eq!(stream(&mut h, &mut c, &before, &["f"]), [Offer::Left]);
+    let r = end_build(&mut h, &mut c, &before);
+    assert_eq!(r.conflicts, [b"f".to_vec()]);
+    assert_eq!(c.get("f"), Some(&b"mine"[..]));
+    assert_eq!(c.get("g"), Some(&b"mine"[..]));
+}
+
+#[test]
+fn what_streaming_leaves_to_the_end() {
+    let d = FakeDisk::default();
+    let olds: &[(&str, &[u8])] = &[
+        ("read", b"r"),
+        ("edited", b"e"),
+        ("dir/x", b"x"),
+        ("file", b"f"),
+        ("same", b"same"),
+    ];
+    let mut c = FakeClient::with(&d, olds);
+    let before = c.files.clone();
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    for f in ["read", "edited", "dir", "file/below", "hard", "unknown"] {
+        d.build_write(&up(f), b"built");
+    }
+    d.build_link(&up("link"), b"hard");
+    d.build_write(&up("same"), b"same");
+    {
+        let mut s = d.st();
+        let n = s.cur[Path::new(&up("hard"))].clone();
+        s.cur.insert(up("hard2").into(), n);
+        s.cur.get_mut(Path::new(&up("same"))).unwrap().mtime = before[&b"same"[..]].seen.mtime;
+    }
+    c.held.insert(b"read".to_vec());
+    c.edit("edited", b"mine");
+    let puts = c.puts;
+    for f in [
+        "read",
+        "edited",
+        "dir",
+        "file/below",
+        "hard",
+        "hard2",
+        "link",
+        "same",
+        "gone",
+    ] {
+        assert_eq!(stream(&mut h, &mut c, &before, &[f]), [Offer::Left], "{f}");
+    }
+    let unknown = [b"unknown".to_vec()];
+    let o = h.stream(&mut c, &unknown, &|_| Base::Unknown, u64::MAX, &|| false);
+    assert_eq!(o.unwrap(), [Offer::Left]);
+    assert_eq!(c.puts, puts);
+    let r = end_build(&mut h, &mut c, &before);
+    assert_eq!(r.conflicts, [b"edited".to_vec()], "{r:?}");
+    for f in ["read", "dir", "file/below", "hard", "hard2"] {
+        assert_eq!(c.get(f), Some(&b"built"[..]), "{f}");
+    }
+}
+
+/// At most `room` bytes go at once, and always one file: the rest stays in the queue.
+#[test]
+fn streaming_stops_where_enough_is_on_its_way() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[]);
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    let rels = [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
+    for f in ["a", "b", "c"] {
+        d.build_write(&up(f), b"12345");
+    }
+    use Offer::{Again, Sent};
+    for (room, want) in [(0, [Again; 3]), (1, [Sent, Again, Again]), (6, [Sent; 3])] {
+        // What went in an earlier round goes again.
+        let o = h.stream(&mut c, &rels, &|_| Base::Absent, room, &|| false);
+        let sent = o.unwrap();
+        assert_eq!(sent[..2], want[..2], "{room}");
+    }
+}
+
+/// A directory of the client's that streaming wrote into, and the build then removed.
+#[test]
+fn a_directory_streamed_into_can_be_removed() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[("dir/x", b"x")]);
+    let before = c.files.clone();
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    d.build_write(&up("dir/new"), b"n");
+    assert_eq!(stream(&mut h, &mut c, &before, &["dir/new"]), [Offer::Sent]);
+    d.build_remove(&up("dir"));
+    d.build_entry(&up("dir"), Kind::Whiteout, false);
+    // Its mtime as the build saw it, which is not the client's now.
+    let dir = Seen {
+        kind: K::Dir,
+        mtime: -5,
+        ..seen(0, 0)
+    };
+    let r = h
+        .copy_back(&mut c, &|rel| match rel {
+            b"dir" => Base::Present(dir),
+            rel => base_in(&before, rel),
+        })
+        .unwrap();
+    assert!(r.conflicts.is_empty(), "{r:?}");
+    assert!(c.files.is_empty(), "{:?}", c.files);
+}
+
+/// Crash injection with streaming: the agent dies at every step from the first streamed file to
+/// the confirmation, or the client at a put. The next session leaves the last build's files,
+/// without the one the build removed, and takes nothing for a conflict.
+#[test]
+fn crash_at_every_step_while_streaming() {
+    for client_puts in [None, Some(0), Some(1), Some(3), Some(4)] {
+        for client_power in [false, true] {
+            let mut crash_at = 1;
+            while stream_crash(crash_at, client_puts, client_power) {
+                crash_at += 1;
+            }
+            assert!(crash_at > 8 || client_puts.is_some(), "{crash_at}");
+        }
+    }
+}
+
+/// One run; false when the agent did not reach `crash_at`.
+fn stream_crash(crash_at: usize, client_puts: Option<usize>, client_power: bool) -> bool {
+    let case = format!("{crash_at} {client_puts:?} {client_power}");
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[("lock", b"old lock"), ("gone", b"g")]);
+    let before = c.files.clone();
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    let ops = d.st().ops;
+    d.st().crash_at = Some(ops + crash_at);
+    c.puts_left = client_puts;
+    let base = |rel: &[u8]| base_in(&before, rel);
+    let stream = |h: &mut Host<FakeDisk>, c: &mut FakeClient, rel: &str| {
+        let _ = h.stream(c, &[rel.as_bytes().to_vec()], &base, u64::MAX, &|| false);
+    };
+    d.build_write(&up("lock"), b"lock 1");
+    stream(&mut h, &mut c, "lock");
+    d.build_write(&up("out/tmp"), b"tmp");
+    stream(&mut h, &mut c, "out/tmp");
+    d.build_write(&up("lock"), b"lock 2");
+    stream(&mut h, &mut c, "lock");
+    d.build_remove(&up("out/tmp"));
+    d.build_write(&up("out/bin"), b"bin");
+    d.rewrite_same_mtime(&up("lock"), b"lock 3");
+    d.build_entry(&up("gone"), Kind::Whiteout, false);
+    let r = h.copy_back(&mut c, &base);
+    if r.is_ok_and(|r| r.failed.is_empty()) {
+        c.bye();
+        let _ = h.confirm();
+    }
+    let crashed = d.st().dead;
+    drop(h);
+    d.restart();
+    let journal = d.data(&paths().journal()).unwrap_or_default();
+    let noted = Journal::parse(&journal).bases;
+    if client_power {
+        c.power_loss();
+    }
+    c.puts_left = None;
+    let mut h = Host::new(&d, paths(), keep());
+    let st = h.start(&mut c, true, true).unwrap();
+    c.bye();
+    h.confirm().unwrap();
+    // Only what had no record yet can look changed.
+    let conflicts = &st.reconciled.conflicts;
+    assert!(
+        conflicts.iter().all(|rel| !noted.contains_key(rel)),
+        "{case}: {conflicts:?}"
+    );
+    let conflict = |rel: &[u8]| conflicts.iter().any(|c| c == rel);
+    let lock: &[u8] = match conflict(b"lock") {
+        true => b"old lock",
+        false => b"lock 3",
+    };
+    assert_eq!(c.get("lock"), Some(lock), "{case}");
+    assert_eq!(c.get("gone").is_some(), conflict(b"gone"), "{case}");
+    assert_eq!(c.get("out/bin"), Some(&b"bin"[..]), "{case}");
+    assert_eq!(c.get("out/tmp"), None, "{case}");
+    assert!(!d.exists(&up("lock")) && !d.exists(&up("out")), "{case}");
+    crashed
+}
+
+/// An agent without streaming reads the base and the version sent, and skips the rest.
+#[test]
+fn streamed_records_are_read_back() {
+    let d = FakeDisk::default();
+    let mut c = FakeClient::with(&d, &[("f", b"old")]);
+    let before = c.files.clone();
+    let mut h = Host::new(&d, paths(), keep());
+    h.start(&mut c, true, true).unwrap();
+    for data in [&b"one"[..], b"two2"] {
+        d.build_write(&up("f"), data);
+        stream(&mut h, &mut c, &before, &["f"]);
+    }
+    let journal = d.data(&paths().journal()).unwrap();
+    let b = Journal::parse(&journal).bases[&b"f"[..]];
+    let m = d.meta(Path::new(&up("f"))).unwrap().unwrap();
+    assert_eq!(b.base, base_in(&before, b"f"));
+    assert_eq!(b.sent, Some(m.version(b"")));
+    assert_eq!(b.streamed, Some(m.ctime));
+    assert!(matches!(b.prev, Some(Base::Present(s)) if s.size == 3));
+    for cut in 1..40 {
+        // The record before the torn one holds.
+        let j = Journal::parse(&journal[..journal.len() - cut]);
+        assert_eq!(j.bases[&b"f"[..]].base, b.base, "{cut}");
+    }
 }
