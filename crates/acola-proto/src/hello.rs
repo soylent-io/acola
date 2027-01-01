@@ -204,14 +204,13 @@ pub fn check_peer<'a, M: Outgoing<'a>>(
 
 /// Settles the session from the peer's HELLO, `head` and `decodes`: the version and capabilities
 /// ([`negotiate`]), and that the peer decodes every required message `M` this side sends
-/// ([`check_peer`]).
+/// ([`check_peer`]). Returns what the peer decodes too.
 pub fn settle<'a, M: Outgoing<'a>>(
     head: &HelloHead<'_>,
     decodes: Option<[u8; 32]>,
-) -> Result<Agreed> {
+) -> Result<(Agreed, Codes)> {
     let agreed = negotiate(&HelloHead::ours(OFFER), head)?;
-    check_peer::<M>(head, decodes)?;
-    Ok(agreed)
+    Ok((agreed, check_peer::<M>(head, decodes)?))
 }
 
 /// The required messages a peer does not decode.
@@ -478,8 +477,9 @@ mod tests {
     #[test]
     fn settle_checks_version_then_messages() {
         let ok = head(PROTOCOL_VERSION, MIN_PEER_VERSION, b"0.0.9", OFFER);
-        let agreed = settle::<LocalMsg>(&ok, None).unwrap();
+        let (agreed, codes) = settle::<LocalMsg>(&ok, None).unwrap();
         assert_eq!(agreed.version, PROTOCOL_VERSION);
+        assert_eq!(codes, PROTOCOL_1_LOCAL);
         let few = Some(Codes::of(&[0x01]).0);
         let e = settle::<LocalMsg>(&ok, few).unwrap_err();
         assert!(matches!(e, Error::MissingMessages(_)), "{e}");

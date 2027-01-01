@@ -135,8 +135,28 @@ pub(crate) fn open_lock_at(path: &Path) -> io::Result<Lock> {
         .map(Lock)
 }
 
+/// The exclusive lock at `path`, which a removal takes with what it guards: never the lock of a
+/// file `path` no longer names. None when `wait` is false and another holds it.
+pub(crate) fn lock_at(path: &Path, wait: bool) -> io::Result<Option<Lock>> {
+    loop {
+        let lock = open_lock_at(path)?;
+        if wait {
+            lock.lock()?;
+        } else {
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        if same_file(&lock, path)? {
+            return Ok(Some(lock));
+        }
+    }
+}
+
 /// `path` names `file` now; false if it names nothing.
-pub(crate) fn same_file(file: &File, path: &Path) -> io::Result<bool> {
+fn same_file(file: &File, path: &Path) -> io::Result<bool> {
     let m = file.metadata()?;
     match fs::symlink_metadata(path) {
         Ok(p) => Ok(p.dev() == m.dev() && p.ino() == m.ino()),
@@ -171,7 +191,7 @@ pub fn expire(work_root: &Path, now: SystemTime, max_age: Duration) -> io::Resul
             aside.push(gone);
         }
     }
-    // What the end of the session cuts short is left to a sweep.
+    // All are set aside first: what the end of the session cuts short is left to a sweep.
     for gone in aside {
         let _ = delete_gone(&gone, &mut || ());
     }
@@ -256,20 +276,9 @@ pub(crate) fn lock_unused(dir: &Path) -> io::Result<Lock> {
     if !fs::symlink_metadata(dir)?.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
-    let lock = open_lock(dir)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Err(busy(dir, "in use by a session")),
-        Err(TryLockError::Error(e)) => return Err(e),
-    }
-    // Another removal took the tree, and maybe a session made it again, since the open.
-    if !same_file(&lock, &dir.join(LOCK))? {
-        return Err(busy(dir, "in use by a session"));
-    }
-    if staging::in_use(dir) {
-        return Err(busy(dir, "in use by a session"));
-    }
-    Ok(lock)
+    lock_at(&dir.join(LOCK), false)?
+        .filter(|_| !staging::in_use(dir))
+        .ok_or_else(|| busy(dir, "in use by a session"))
 }
 
 /// Whether the entry `name` of the open directory is the root of a mount.
@@ -383,6 +392,13 @@ impl Deletion<'_> {
     }
 }
 
+/// Makes the tree `dir` last used at `at`.
+#[cfg(test)]
+pub(crate) fn set_used(dir: &Path, at: SystemTime) {
+    let f = File::options().write(true).open(dir.join(USED));
+    f.unwrap().set_modified(at).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,12 +459,7 @@ mod tests {
 
     /// Makes `dir` last used long before `now`.
     fn age(dir: &Path, now: SystemTime) {
-        fs::File::options()
-            .write(true)
-            .open(dir.join(USED))
-            .unwrap()
-            .set_modified(now - MAX_AGE - Duration::from_secs(60))
-            .unwrap();
+        set_used(dir, now - MAX_AGE - Duration::from_secs(60));
     }
 
     #[test]

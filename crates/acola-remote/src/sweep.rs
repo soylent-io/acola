@@ -3,7 +3,6 @@
 //! that waited long enough and deletes, slowly, whatever was set aside.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -19,34 +18,18 @@ type Id = [u8; 16];
 const WAIT: Duration = Duration::from_secs(24 * 3600);
 /// The same for a tree with results that never came back.
 const WAIT_UNSETTLED: Duration = Duration::from_secs(7 * 24 * 3600);
-/// The sweep rests after deleting this long, for [`REST`] times as long.
+/// The sweep rests after working this long, for [`REST`] times as long.
 const WORK: Duration = Duration::from_millis(100);
 const REST: u32 = 4;
 
 /// Starts a sweep for these trees: the agent's binary, the home directory, the trees.
 pub type Start = Box<dyn Fn(&Path, &Path, &BTreeSet<Id>) -> io::Result<()> + Send + Sync>;
 
-/// Whether the reported tree `dir` may go: unused for a day, or for a week where an interrupted
-/// session's marker is left. Under the tree's lock no running session has a marker.
+/// Whether the reported tree `dir` may go: unused for a day, or for a week where results may not
+/// all be back.
 fn may_go(dir: &Path, now: SystemTime) -> bool {
-    let wait = match unsettled(dir) {
-        true => WAIT_UNSETTLED,
-        false => WAIT,
-    };
-    workdir::unused_for(dir, now, wait)
-}
-
-/// The tree has a session marker, or its state cannot be read.
-fn unsettled(dir: &Path) -> bool {
-    let state = overlay::Paths { work: dir.into() }.state();
-    match fs::read_dir(state) {
-        Ok(mut entries) => entries.any(|e| {
-            e.map_or(true, |e| {
-                e.file_name().as_encoded_bytes().starts_with(b"session-")
-            })
-        }),
-        Err(e) => e.kind() != io::ErrorKind::NotFound,
-    }
+    workdir::unused_for(dir, now, WAIT)
+        && (!overlay::unsettled(dir) || workdir::unused_for(dir, now, WAIT_UNSETTLED))
 }
 
 /// Those of the `reported` trees that this host holds and that can go at `now`.
@@ -107,34 +90,46 @@ fn set_aside(home: &Path) -> Vec<PathBuf> {
 /// another sweep does.
 fn sweep(home: &Path, trees: &BTreeSet<Id>, now: SystemTime, clock: &dyn Clock) -> io::Result<()> {
     let root = workdir::work_root(home);
+    let mut pace = Pace::new(clock);
+    let mut caches = BTreeSet::new();
     for id in trees {
+        pace.step();
         let dir = workdir::tree_dir(&root, id);
         let uses = git::uses_of(&dir);
         if let Ok(Some(_)) = workdir::set_aside(&dir, || may_go(&dir, now)) {
-            let _ = git::set_cache_aside(home, uses);
+            caches.extend(uses);
         }
     }
-    let mut pace = Pace::new(clock);
+    // Once each, after all trees: every look reads what all the host's trees use.
+    for cache in caches {
+        pace.step();
+        let _ = git::set_cache_aside(home, Some(cache));
+    }
     // What could not be deleted whole is left to a later sweep.
     let mut left = BTreeSet::new();
+    let next = |left: &BTreeSet<PathBuf>| -> Vec<PathBuf> {
+        (set_aside(home).into_iter())
+            .filter(|gone| !left.contains(gone))
+            .collect()
+    };
     loop {
-        let next = |left: &BTreeSet<PathBuf>| {
-            (set_aside(home).into_iter()).find(|gone| !left.contains(gone))
+        let Some(lock) = workdir::lock_at(&home.join(".acola/sweep.lock"), false)? else {
+            return Ok(());
         };
-        let lock = workdir::open_lock_at(&home.join(".acola/sweep.lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => return Ok(()),
-            Err(fs::TryLockError::Error(e)) => return Err(e),
-        }
-        while let Some(gone) = next(&left) {
-            if workdir::delete_gone(&gone, &mut || pace.step()).is_err() {
-                left.insert(gone);
+        loop {
+            let all = next(&left);
+            if all.is_empty() {
+                break;
+            }
+            for gone in all {
+                if workdir::delete_gone(&gone, &mut || pace.step()).is_err() {
+                    left.insert(gone);
+                }
             }
         }
         drop(lock);
         // Another sweep may have set a tree aside and found the lock still held.
-        if next(&left).is_none() {
+        if next(&left).is_empty() {
             return Ok(());
         }
     }
@@ -173,7 +168,7 @@ impl Pace<'_> {
         }
     }
 
-    /// Before each entry: a rest once enough time went into deleting.
+    /// Before each piece of work: a rest once enough time went into it.
     fn step(&mut self) {
         let spent = self.clock.now() - self.since;
         if spent >= WORK {
@@ -187,6 +182,7 @@ impl Pace<'_> {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    use std::fs;
 
     const MINUTE: Duration = Duration::from_secs(60);
 
@@ -212,8 +208,7 @@ mod tests {
             let (dir, _) = workdir::open_tree(&root, &[id; 16]).unwrap();
             fs::create_dir_all(dir.join("upper/target")).unwrap();
             fs::write(dir.join("upper/target/x.o"), "obj").unwrap();
-            let f = fs::File::options().write(true).open(dir.join("used"));
-            f.unwrap().set_modified(used).unwrap();
+            workdir::set_used(&dir, used);
             dir
         }
         fn interrupted(&self, id: u8) {
@@ -258,13 +253,19 @@ mod tests {
             h.tree(id, used);
             h.interrupted(id);
         }
+        // Interrupted while results were streamed, and then the marker lost.
+        for (id, used) in [(7, now - WAIT - MINUTE), (8, now - WAIT_UNSETTLED - MINUTE)] {
+            let dir = h.tree(id, used);
+            fs::create_dir_all(dir.join("pull")).unwrap();
+            fs::write(dir.join("pull/streamed"), "F 1 2 a\n").unwrap();
+        }
         // Used after now, by a clock set back.
         h.tree(6, now + MINUTE);
-        let all = [1, 2, 3, 4, 5, 6];
-        assert_eq!(h.ready(&all, now), [2, 5]);
+        let all = [1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(h.ready(&all, now), [2, 5, 8]);
         h.sweep(&all, now);
         let left: Vec<u8> = all.into_iter().filter(|&i| h.dir(i).exists()).collect();
-        assert_eq!(left, [1, 3, 4, 6]);
+        assert_eq!(left, [1, 3, 4, 6, 7]);
         assert!(set_aside(h.home()).is_empty());
     }
 
@@ -295,7 +296,6 @@ mod tests {
     #[derive(Default)]
     struct Ticking {
         now: Cell<Duration>,
-        rested: Cell<Duration>,
         rests: RefCell<Vec<Duration>>,
     }
 
@@ -306,7 +306,6 @@ mod tests {
         }
         fn sleep(&self, time: Duration) {
             self.now.set(self.now.get() + time);
-            self.rested.set(self.rested.get() + time);
             self.rests.borrow_mut().push(time);
         }
     }
@@ -326,8 +325,9 @@ mod tests {
         assert!(rests.len() >= 10, "{rests:?}");
         assert!(rests.iter().all(|r| *r >= WORK * REST));
         // All but what came after the last rest.
-        let worked = clock.now.get() - clock.rested.get();
-        assert!(worked <= clock.rested.get() / REST + 2 * WORK, "{worked:?}");
+        let rested: Duration = rests.iter().sum();
+        let worked = clock.now.get() - rested;
+        assert!(worked <= rested / REST + 2 * WORK, "{worked:?}");
     }
 
     #[test]
@@ -345,7 +345,7 @@ mod tests {
         }
         impl Clock for Second<'_> {
             fn now(&self) -> Duration {
-                self.ticking.now() + self.ticking.now()
+                self.ticking.now()
             }
             fn sleep(&self, time: Duration) {
                 self.ticking.sleep(time);

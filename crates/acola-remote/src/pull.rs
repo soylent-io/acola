@@ -32,7 +32,7 @@ pub(crate) fn manifest_path(work: &Path) -> PathBuf {
 
 /// What was streamed since the manifest was written, in its format: written before a file goes,
 /// so an interrupted build's are known too.
-fn streamed_path(work: &Path) -> PathBuf {
+pub(crate) fn streamed_path(work: &Path) -> PathBuf {
     work.join("pull/streamed")
 }
 

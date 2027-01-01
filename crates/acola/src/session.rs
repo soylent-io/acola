@@ -20,7 +20,7 @@ use acola_local::serve::Reply;
 use acola_local::{Applier, Breadth, Failure, Op, Pool, Request, Transport, TreeEntry};
 use acola_local::{Tree, breadth, push_path, root_attr};
 use acola_proto::Secret;
-use acola_proto::hello::{Codes, OFFER, PROTOCOL_1_LOCAL};
+use acola_proto::hello::OFFER;
 use acola_proto::{
     Bye, Class, Cred, DELETED_TREES_MAX, Data, DeletedTrees, EnvVar, GitSource, HelloHead,
     LocalHello, LocalMsg, Login, Message, PullFile, PullKind, RemoteMsg, Run, SecretBytes, SigNum,
@@ -343,7 +343,12 @@ impl Out {
     fn send(&self, msg: &LocalMsg<'_>) {
         let class = msg.priority();
         self.note(msg, class);
-        self.lanes.lane(class).send(job_for(msg));
+        match msg {
+            LocalMsg::Data(_) | LocalMsg::Signature(_) => self.lanes.lane(class),
+            // The agent takes only file contents on the extra lanes.
+            _ => self.lanes.zero.clone(),
+        }
+        .send(job_for(msg));
     }
 
     fn note(&self, msg: &LocalMsg<'_>, class: Class) {
@@ -1112,12 +1117,10 @@ fn find_deleted(find: FindDeleted) -> Option<Receiver<Vec<[u8; 16]>>> {
     Some(deleted)
 }
 
-/// DELETED_TREES, on lane 0: the extra lanes take file contents only.
+/// DELETED_TREES for `ids`.
 fn send_deleted(out: &Out, ids: &[[u8; 16]]) {
     for ids in ids.chunks(DELETED_TREES_MAX) {
-        let msg = LocalMsg::DeletedTrees(DeletedTrees { ids: ids.to_vec() });
-        out.note(&msg, msg.priority());
-        out.lanes.zero.send(job_for(&msg));
+        out.send(&LocalMsg::DeletedTrees(DeletedTrees { ids: ids.to_vec() }));
     }
 }
 
@@ -1262,8 +1265,8 @@ fn frame(out: &Out, s: &Shared, pool: &Mutex<Option<Pool>>, ty: u8, body: &[u8])
     }
     match msg {
         RemoteMsg::Hello(hello) => {
-            let agreed = acola_proto::hello::settle::<LocalMsg>(&hello.head, hello.decodes)?;
-            let codes = Codes::peer(hello.decodes, PROTOCOL_1_LOCAL);
+            let (agreed, codes) =
+                acola_proto::hello::settle::<LocalMsg>(&hello.head, hello.decodes)?;
             let deleted = LocalMsg::DeletedTrees(DeletedTrees { ids: Vec::new() }).ty();
             {
                 let mut st = lock(&s.state);
@@ -2946,10 +2949,10 @@ mod tests {
     #[test]
     fn deleted_trees_are_not_reported_to_an_agent_that_does_not_decode_them() {
         let t = tree();
-        let all = Codes::table(LocalMsg::MESSAGES);
+        let all = acola_proto::hello::Codes::table(LocalMsg::MESSAGES);
         let code = LocalMsg::DeletedTrees(DeletedTrees { ids: vec![] }).ty();
         let but: Vec<u8> = (0..=255).filter(|&c| all.has(c) && c != code).collect();
-        for decodes in [Some(Codes::of(&but).0), None] {
+        for decodes in [Some(acola_proto::hello::Codes::of(&but).0), None] {
             let (found, searched) = mpsc::channel();
             let find = move || {
                 let _ = found.send(());

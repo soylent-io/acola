@@ -344,11 +344,8 @@ fn frame(h: &Handle, s: &Arc<Shared>, opts: &Options, ty: u8, body: &[u8]) -> Re
     let msg = LocalMsg::decode(ty, body)?;
     match &msg {
         LocalMsg::Hello(hello) => {
-            let agreed = acola_proto::hello::settle::<RemoteMsg>(&hello.head, hello.decodes)?;
-            let codes = acola_proto::hello::Codes::peer(
-                hello.decodes,
-                <RemoteMsg as acola_proto::hello::Outgoing>::PROTOCOL_1,
-            );
+            let (agreed, codes) =
+                acola_proto::hello::settle::<RemoteMsg>(&hello.head, hello.decodes)?;
             let plain = RemoteMsg::Plain(Plain { after: 0 }).ty();
             s.client_plain.store(codes.has(plain), Ordering::Relaxed);
             let root = workdir::work_root(&opts.home);
@@ -1796,8 +1793,7 @@ mod tests {
         for (id, days) in [(1, 9), (2, 2), (3, 0)] {
             let (dir, _) = workdir::open_tree(&root, &[id; 16]).unwrap();
             let used = SystemTime::now() - Duration::from_secs(days * 24 * 3600 + 60);
-            let f = std::fs::File::options().write(true).open(dir.join("used"));
-            f.unwrap().set_modified(used).unwrap();
+            workdir::set_used(&dir, used);
         }
         let none: [Vec<u8>; 0] = [];
         // Nothing reported; the session's own tree, one used today and an unknown one.

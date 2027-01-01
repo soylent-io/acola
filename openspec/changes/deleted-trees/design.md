@@ -67,7 +67,8 @@
 
 - The agent removes a reported tree when `used` is more than 1 day old, or more than 7 days when
   the tree has a session marker (`overlay/session-*`), which both modes write and a clean end
-  removes. Checked under the tree's exclusive lock, where a marker found is a dead session's.
+  removes, or a log of streamed results (`pull/streamed`), which the end's scan removes. Checked
+  under the tree's exclusive lock, where either one is a dead session's.
 - The day covers a tree moved or replaced between two builds, and scripts that delete and make a
   worktree again. Both times are the host's clock, so clock skew does not matter.
 - Losing output directories costs a rebuild. Losing results not copied back can cost more: part
@@ -84,7 +85,8 @@
 
 - `DELETED_TREES`, client to agent, optional, class C5: a list of 16-byte ids, at most 1024 per
   message, several messages if there are more.
-- It goes on lane 0 though C5 may use the extra lanes: the agent takes only file contents there.
+- It goes on lane 0: the client sends only file contents on the extra lanes, as the agent takes
+  nothing else there.
 - Sent only when the agent's HELLO lists its code in `decodes`, as for every optional message. No
   capability bit and no reply. An older client never sends it; an older agent never gets it.
 - A client thread started after RUN reads the registry and checks the paths; the session sends
@@ -102,8 +104,9 @@
   `open_tree` does today, so it waits for a rename and not for the deletion.
 - `gone-*` is not a tree id: expiry, the git caches' use check and older agents skip it. It needs
   no other record, so whoever finds one may delete it.
-- Expiry and `--forget` go the same way and still delete at once. An expiry cut short leaves a
-  `gone-*` for the next sweep, which ends the restart of the 30 days.
+- Expiry, of trees and of repository caches, and `--forget` go the same way and still delete at
+  once. An expiry cut short leaves a `gone-*` for the next sweep, which ends the restart of the 30
+  days.
 - A mount found deeper stays with its `gone-*`, as today, and is tried again by later sweeps.
 
 ### C6. The sweep
@@ -111,18 +114,18 @@
 - At the end of a session the agent starts `acola-agent sweep` if a reported tree can go (C3) or
   a `gone-*` exists. It is detached: its own process group, no terminal, `/dev/null` as output so
   that ssh does not wait for it, ids on stdin.
-- It sets the reported trees aside, takes `~/.acola/sweep.lock` or ends if another sweep has it,
-  and deletes `gone-*` until there is none, also those set aside meanwhile. A repository cache no
-  tree uses any more goes as with `--forget` (git-source G3), set aside below `~/.acola/git` as a tree
-  is. A session names its cache in its tree before it fetches, so a removal at that moment keeps
-  the cache.
-- One thread at nice 19, 100 ms of deleting, then 400 ms of rest. Other builds may always be
-  running on a shared host, so it is slow at all times instead of waiting for a quiet moment that
-  may never come.
+- It sets the reported trees aside, takes `~/.acola/sweep.lock` or ends if another sweep has it, and
+  deletes `gone-*` until there is none, also those set aside meanwhile. A repository cache no tree
+  uses any more goes as with `--forget` (git-source G3), set aside below `~/.acola/git` as a tree
+  is. A session names its cache in its tree before it fetches, so a removal at that moment keeps the
+  cache.
+- One thread at nice 19, 100 ms of setting aside or deleting, then 400 ms of rest. Other builds may
+  always be running on a shared host, so it is slow at all times instead of waiting for a quiet
+  moment that may never come.
 - Failures are silent and nothing is lost: the client reports the tree again, and `gone-*` stays.
 - A host that kills what a login leaves behind (systemd's `KillUserProcesses=yes`) or stops with
   the session (a container) removes only a part each time. The expiry still runs inside sessions.
-  [?] task 3.1 checks that the sweep outlives the ssh connection.
+  [v] The sweep outlives the ssh connection on a Linux host (task 3.2, 2027-01-01).
 - Rejected: deleting on a thread of the session, as the expiry does. It competes with the build,
   and dies with a short one.
 - Rejected: a timer or service on the host. It needs setup, and nothing else of acola runs there
@@ -133,6 +136,8 @@
 - EXIT gains the statistic `deleted_trees`: the reported trees that can go now. `--stats` prints
   `deleted trees: 3, their state on the host is being removed`, and nothing when there are none.
   Sizes are not given: finding them means walking the trees.
+- A build shorter than about a round trip ends before the report arrives: no line, and the sweep
+  still starts for what arrives before the session's end.
 - No line without `--stats`: the user asked for a build and has nothing to do.
 - No setting to turn it off: what goes belongs to a folder that no longer exists, and a mistake
   costs a rebuild. A per-host key of `config.toml` can be added if someone needs one.
@@ -151,8 +156,9 @@
 - [Two clients with a copied registry and the same volume id, such as cloned VMs] → one reports a
   tree the other still has: a rebuild. The tree's lock protects a running build.
 - [`lstat` hangs on a dead network mount and holds the client's exit] → the check has its own
-  thread and nothing waits for it; Linux ends such a call when the process is killed. [?] task
-  1.2 checks that a hanging check does not hold the exit.
+  thread and nothing waits for it; Linux ends such a call when the process is killed. [v] With a
+  stopped FUSE server below a registry path, a Linux client exits as fast as without (1.10 s and
+  1.09 s, 2027-01-01).
 - [A full disk] → the removal writes only a rename and, once, an empty lock file.
 - [Clients that have not been updated] → their trees stay for 30 days, as today.
 - [A disk that fills within a day] → not solved here; that is a quota's work.

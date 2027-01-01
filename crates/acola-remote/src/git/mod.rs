@@ -10,7 +10,7 @@ pub mod test_server;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::fs::{self, TryLockError};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 use cred::{Askpass, Credential};
 
 use crate::lanes::private_dir;
-use crate::workdir::Lock;
+use crate::workdir::lock_at;
 
 /// Caches and refs unused this long go (G3).
 pub const MAX_AGE: Duration = crate::workdir::MAX_AGE;
@@ -315,27 +315,6 @@ fn no_access(server: &str, rejected: bool) -> String {
     )
 }
 
-/// The exclusive lock at `path`, held until dropped; none when `wait` is false and another
-/// holds it.
-fn lock(path: &Path, wait: bool) -> io::Result<Option<Lock>> {
-    loop {
-        let f = crate::workdir::open_lock_at(path)?;
-        if wait {
-            f.lock()?;
-        } else {
-            match f.try_lock() {
-                Ok(()) => {}
-                Err(TryLockError::WouldBlock) => return Ok(None),
-                Err(TryLockError::Error(e)) => return Err(e),
-            }
-        }
-        // The cache's removal takes the lock file with it: lock the new one.
-        if crate::workdir::same_file(&f, path)? {
-            return Ok(Some(f));
-        }
-    }
-}
-
 /// Packs in `pack`, by name, and their sizes.
 fn packs(pack: &Path) -> std::collections::BTreeMap<OsString, u64> {
     (fs::read_dir(pack).into_iter().flatten().flatten())
@@ -397,7 +376,7 @@ impl Cache {
         rev: &str,
         creds: &mut Creds,
     ) -> Result<Fetched, String> {
-        let _lock = lock(&self.lock_path(), true).map_err(|e| format!("cache lock: {e}"))?;
+        let _lock = lock_at(&self.lock_path(), true).map_err(|e| format!("cache lock: {e}"))?;
         self.ensure(git, url)?;
         // Held here, no git runs in the cache: a lock file is a killed fetch's.
         clear_locks(&self.dir);
@@ -477,6 +456,15 @@ impl Cache {
         let _ = fs::write(dir.join(hash), b"");
     }
 
+    /// Renames the cache for deletion, as a tree is (change deleted-trees C5). The caller holds
+    /// its lock, whose file goes too.
+    fn set_aside(&self) -> io::Result<PathBuf> {
+        let id = self.dir.file_stem().unwrap_or_default().to_string_lossy();
+        let gone = crate::workdir::rename_gone(&self.dir, &id)?;
+        let _ = fs::remove_file(self.lock_path());
+        Ok(gone)
+    }
+
     /// Refs unused for `max_age` that no checkout uses go, then unreferenced objects; a cache
     /// left without refs is removed (G3). Skipped while another session holds the cache.
     pub fn expire(
@@ -486,7 +474,7 @@ impl Cache {
         now: SystemTime,
         max_age: Duration,
     ) -> io::Result<bool> {
-        let Some(_lock) = lock(&self.lock_path(), false)? else {
+        let Some(lock) = lock_at(&self.lock_path(), false)? else {
             return Ok(false);
         };
         let used = self.dir.join(USED_DIR);
@@ -505,8 +493,9 @@ impl Cache {
             }
         }
         if left == 0 && self.dir.exists() {
-            fs::remove_dir_all(&self.dir)?;
-            let _ = fs::remove_file(self.lock_path());
+            let gone = self.set_aside()?;
+            drop(lock);
+            crate::workdir::delete_gone(&gone, &mut || ())?;
             return Ok(true);
         }
         if dropped {
@@ -607,9 +596,12 @@ pub fn prepare(
     let mut creds = Creds::new(server, asker);
     let cache = Cache::open(home, url).map_err(|e| format!("git cache: {e}"))?;
     // Before the fetch: the removal of another tree keeps the cache from here on.
-    if uses_of(work).as_deref() != Some(&cache_name(url)) {
-        fs::write(work.join(USES), format!("{} fetching\n", cache_name(url)))
-            .map_err(|e| format!("{USES}: {e}"))?;
+    let name = cache_name(url);
+    let record = |what: &str| {
+        fs::write(work.join(USES), format!("{name} {what}\n")).map_err(|e| format!("{USES}: {e}"))
+    };
+    if uses_of(work).as_ref() != Some(&name) {
+        record("fetching")?;
     }
     let fetched = cache.fetch(git, url, rev, &mut creds)?;
     let hash = fetched.hash.clone();
@@ -677,8 +669,7 @@ pub fn prepare(
     }
     drop(creds);
     let checkout_took = start.elapsed();
-    fs::write(work.join(USES), format!("{} {hash}\n", cache_name(url)))
-        .map_err(|e| format!("{USES}: {e}"))?;
+    record(&hash)?;
     let config = fs::read(work.join(CHECKOUT).join(acola_tools::config::FILE)).ok();
     Ok(Prepared {
         fetched,
@@ -790,35 +781,32 @@ pub fn forget_cache(home: &Path, uses: Option<String>) -> io::Result<()> {
     }
 }
 
-/// Renames the cache `uses` names for deletion, as a tree is (change deleted-trees C5), when no
-/// tree uses it.
+/// [`Cache::set_aside`] of the cache `uses` names, when no tree uses it.
 pub(crate) fn set_cache_aside(home: &Path, uses: Option<String>) -> io::Result<Option<PathBuf>> {
     let Some(name) = uses else {
         return Ok(None);
     };
-    let Some(id) = name
-        .strip_suffix(".git")
-        .filter(|n| crate::workdir::is_tree_id(n))
-    else {
+    if !(name.strip_suffix(".git")).is_some_and(crate::workdir::is_tree_id) {
         return Ok(None);
-    };
+    }
     let cache = Cache {
         dir: cache_root(home).join(&name),
     };
     if in_use(home).contains_key(&name) || !cache.dir.is_dir() {
         return Ok(None);
     }
-    let _lock = lock(&cache.lock_path(), true)?;
+    let _lock = lock_at(&cache.lock_path(), true)?;
     // Again under the lock: a session names its cache before it fetches.
     if in_use(home).contains_key(&name) {
         return Ok(None);
     }
-    let gone = match crate::workdir::rename_gone(&cache.dir, id) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        r => Some(r?),
-    };
-    let _ = fs::remove_file(cache.lock_path());
-    Ok(gone)
+    match cache.set_aside() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let _ = fs::remove_file(cache.lock_path());
+            Ok(None)
+        }
+        r => r.map(Some),
+    }
 }
 
 /// The cache the tree at `work` uses, read before the tree is removed.
