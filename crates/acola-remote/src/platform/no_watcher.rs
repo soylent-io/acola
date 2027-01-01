@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use crate::stream::{Event, Watcher};
 
-pub enum Inotify {}
+/// Never made. Not an empty enum: what follows a call with one counts as unreachable code.
+pub struct Inotify(());
 
 impl Inotify {
     pub fn new(_: PathBuf) -> io::Result<Inotify> {
@@ -13,21 +14,21 @@ impl Inotify {
     }
 
     pub fn through(self, _: PathBuf) -> Inotify {
-        match self {}
+        Inotify(())
     }
 }
 
 impl Watcher for Inotify {
     fn watch(&mut self, _: &[u8]) -> io::Result<()> {
-        match *self {}
+        unreachable!()
     }
     fn list(&mut self, _: &[u8]) -> io::Result<Vec<(Vec<u8>, bool)>> {
-        match *self {}
+        unreachable!()
     }
     fn changed(&mut self, _: &[u8]) -> io::Result<i64> {
-        match *self {}
+        unreachable!()
     }
     fn events(&mut self) -> Vec<Event> {
-        match *self {}
+        unreachable!()
     }
 }
