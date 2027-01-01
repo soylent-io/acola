@@ -17,7 +17,7 @@ use acola_tools::PullRules;
 
 use crate::fs::Attr;
 use crate::hostfile::HostFile;
-use crate::overlay::{Disk, RealDisk, is_below, join, prefixes};
+use crate::overlay::{Disk, RealDisk, is_below, is_union_whiteout, join, prefixes};
 use crate::stream::{self, Offer, Stamp};
 
 /// The host's copy of `rel`, a path in an in-tree output directory: in the upper layer, in
@@ -103,12 +103,13 @@ impl Streamed {
     }
 
     /// Sends the `files` that `rules` name and the client lacks, until `room` bytes go or `stop`.
-    /// Everything else is the end scan's.
+    /// Everything else is the end scan's. `busy` as [`stream::Watcher::busy`].
     pub fn stream(
         &mut self,
         rules: &PullRules,
         client: &mut dyn Client,
         files: &[Vec<u8>],
+        busy: &dyn Fn(&[u8]) -> bool,
         mut room: u64,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Vec<Offer>> {
@@ -139,6 +140,10 @@ impl Streamed {
             if stop() {
                 break;
             }
+            // After its stamp, which a write from now on changes.
+            if busy(rel) {
+                continue;
+            }
             match client.stream(rel, &host_file(&self.work, rel), &stamp, stop) {
                 Ok(true) => {
                     let sent = (Entry::file(&stamp), Some(stamp.ctime));
@@ -163,10 +168,14 @@ impl Streamed {
         if again {
             stream::answered(client, rel)?;
         }
-        let m = host_file(&self.work, rel).meta()?;
+        let host = host_file(&self.work, rel);
+        let m = host.meta()?;
         let stamp = Stamp::of(&m);
         let entry = Entry::file(&stamp);
-        if !m.is_file() || !rules.pulls(path_of(rel), entry.executable()) {
+        if !m.is_file()
+            || !rules.pulls(path_of(rel), entry.executable())
+            || (stamp.size == 0 && is_union_whiteout(&host.path()))
+        {
             return Err(Offer::Left);
         }
         let seen = client.stat(rel)?;
@@ -717,8 +726,10 @@ fn entry(rules: &PullRules, rel: &Path, e: io::Result<fs::DirEntry>) -> io::Resu
     let Some(entry) = Entry::of(&e, t)? else {
         return Ok(None);
     };
+    let own_link = || t.is_symlink() && own();
+    let whiteout = || matches!(entry, Entry::File { size: 0, .. }) && is_union_whiteout(&e.path());
     Ok(
-        (rules.pulls(rel, entry.executable()) && !(t.is_symlink() && own()))
+        (rules.pulls(rel, entry.executable()) && !own_link() && !whiteout())
             .then_some(Found::File(entry)),
     )
 }

@@ -159,8 +159,8 @@ pull_files = ["**/target/*.jar"]
   last close or move, as D13 uploads; a later close pulls it again. This is the upper-layer
   watcher of overlay-mode V3 (task 3.3) pointed at `upper/` in both modes (V12): one watcher,
   built once, by whichever change gets there first. A watch limit or queue overflow leaves
-  everything to the end scan. Behind the remote platform layer (D23); other hosts have the end
-  scan only.
+  everything to the end scan. Behind the remote platform layer (D23). On macOS build hosts
+  the agent's file system tells instead (below).
 - acola exits after the last pulled file is applied, as for other results (D13). A signal,
   during the build, the overlay mode's copy-back or the pull, stops the pull between files:
   the removals not yet made and the files left wait for the next build, which pulls them as
@@ -313,6 +313,8 @@ pull_files = ["**/target/*.jar"]
   - A full queue (`vfs.inotify.max_queued_events`, 16384) gives `IN_Q_OVERFLOW`; no instance left
     (256 a user) is EMFILE, no watch left (a third of `kern.maxvnodes` a user) ENOSPC, by the
     source: as on Linux, everything goes at the end.
+- P4 on macOS build hosts: the agent's file system serves the output directories in both modes, so
+  it tells the watcher itself (`feed.rs`; overlay-mode V13).
 - P5: a file is skipped when the client's file, looked up through the agent's file system, has
   the host file's size, mtime and permission bits; the pull sets the mtime, and the client
   applies it. No host key or content id: nothing is hashed. The manifest (size, mode, mtime and

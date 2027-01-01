@@ -16,8 +16,10 @@ use acola_local::platform::{self as p, Stat, rename_flags};
 use acola_proto::Kind;
 
 use crate::exec::answer;
+use crate::feed::Feed;
 use crate::fs::{Attr, DirItem, Done, Errno, Fs, Ino, SetAttrs, io_errno as errno};
-use crate::outdirs::{attr, open_at};
+use crate::outdirs::{Write, attr, open_at, writes};
+use crate::stream::Event;
 use crate::xattr;
 
 /// Nodes from the root down, each with its name.
@@ -48,6 +50,9 @@ pub trait Lower: Send + Sync {
     fn readdir(&self, fh: u64) -> Option<Arc<Vec<DirItem>>>;
     fn releasedir(&self, fh: u64);
     fn read(&self, ino: Ino, offset: u64, size: u32, done: Done<Vec<u8>>);
+    /// The build opened the file `ino` for reading: [`Lower::read`] alone may be a copy-up. The
+    /// handle holds one lookup until [`Lower::forget`].
+    fn show(&self, ino: Ino);
 }
 
 impl Lower for Fs {
@@ -80,7 +85,11 @@ impl Lower for Fs {
     }
 
     fn read(&self, ino: Ino, offset: u64, size: u32, done: Done<Vec<u8>>) {
-        Fs::read(self, ino, offset, size, done)
+        Fs::read_copy(self, ino, offset, size, done)
+    }
+
+    fn show(&self, ino: Ino) {
+        Fs::show(self, ino)
     }
 }
 
@@ -184,7 +193,8 @@ struct State {
     nodes: HashMap<Ino, Node>,
     names: HashMap<(Ino, Box<[u8]>), Ino>,
     next: u64,
-    files: HashMap<u64, Arc<Handle>>,
+    /// Each with its node when it is open for writing.
+    files: HashMap<u64, (Arc<Handle>, Option<Write>)>,
     dirs: HashMap<u64, Arc<Vec<DirItem>>>,
 }
 
@@ -280,6 +290,8 @@ pub struct Union {
     /// Nodes being copied up, with the copy-ups waiting for them: a second copy of one would
     /// rename over the first's (union-async A2).
     copying: Mutex<HashMap<Ino, Vec<Waker>>>,
+    /// Told of files closed or moved into place.
+    feed: Arc<Feed>,
 }
 
 /// Opens the directory `name` in `dir`, or `dir` itself for an empty name.
@@ -332,10 +344,10 @@ impl<'a> Temp<'a> {
         Ok(Temp { dir, name, file })
     }
 
-    /// Renames the file over `name`, whole.
-    fn put(mut self, name: &[u8]) -> Result<(), Errno> {
+    /// Renames the file to `name`, whole.
+    fn put(mut self, name: &[u8], flags: u32) -> Result<(), Errno> {
         let d = self.dir.as_fd();
-        p::rename_at(d, &self.name, d, name, 0).map_err(errno)?;
+        p::rename_at(d, &self.name, d, name, flags).map_err(errno)?;
         self.name.clear();
         Ok(())
     }
@@ -353,7 +365,7 @@ impl Drop for Temp<'_> {
 fn put_whiteout(dir: &OwnedFd, name: &[u8]) -> Result<(), Errno> {
     let t = Temp::new(dir)?;
     xattr::set(t.file.as_fd(), xattr::WHITEOUT, b"y").map_err(errno)?;
-    t.put(name)
+    t.put(name, 0)
 }
 
 /// The whiteouts in the upper directory `dir`; ENOTEMPTY if it holds anything else.
@@ -383,8 +395,9 @@ fn timespec(ns: Option<i64>) -> libc::timespec {
 }
 
 impl Union {
-    /// The union of `lower` and the upper directory `upper`.
-    pub fn new(lower: Arc<dyn Lower>, upper: &Path) -> io::Result<Union> {
+    /// The union of `lower` and the upper directory `upper`, which tells `feed` of the build's
+    /// files.
+    pub fn new(lower: Arc<dyn Lower>, upper: &Path, feed: Arc<Feed>) -> io::Result<Union> {
         std::fs::create_dir_all(upper)?;
         let dir = p::open_root(upper)?;
         let mount = p::fstat(dir.as_fd())?.mount;
@@ -410,6 +423,7 @@ impl Union {
             path: upper.to_path_buf(),
             state: Mutex::new(st),
             copying: Mutex::default(),
+            feed,
         })
     }
 
@@ -620,7 +634,7 @@ impl Union {
     }
 
     fn handle(&self, fh: u64) -> Option<Arc<Handle>> {
-        self.lock().files.get(&fh).cloned()
+        self.lock().files.get(&fh).map(|(h, _)| h.clone())
     }
 
     /// The handle's file in the upper layer, if it is one.
@@ -753,19 +767,43 @@ impl Union {
         }
         p::set_mode_at(dir.as_fd(), &t.name, a.mode & 0o7777).map_err(errno)?;
         p::set_times_at(dir.as_fd(), &t.name, Some(a.atime), Some(a.mtime)).map_err(errno)?;
-        t.put(name)
+        // What the build moved there or removed meanwhile stays; the copy may have read what
+        // streaming put in the lower file's place since.
+        match t.put(name, rename_flags::NOREPLACE) {
+            Err(libc::EEXIST) => Ok(()),
+            r => r,
+        }
     }
 
-    fn keep(&self, h: Handle) -> u64 {
+    /// A handle; `writing` is its node when it is open for writing.
+    fn keep(&self, h: Handle, writing: Option<Ino>) -> u64 {
+        let writing = writing.map(|ino| match &h {
+            Handle::Upper(f) => (ino, self.feed.writing(f)),
+            Handle::Lower(_) => (ino, None),
+        });
         let mut st = self.lock();
         let fh = st.id();
-        st.files.insert(fh, Arc::new(h));
+        st.files.insert(fh, (Arc::new(h), writing));
         fh
+    }
+
+    /// The node's path from the tree's root, unless its name is gone.
+    fn rel(&self, ino: Ino) -> Option<Vec<u8>> {
+        let path = self.path(ino).ok()?;
+        let names: Vec<&[u8]> = path.iter().map(|(_, n)| &**n).collect();
+        Some(names.join(&b'/'))
+    }
+
+    /// Tells the feed that the node `ino` is whole at its path.
+    fn tell(&self, ino: Ino, kind: Kind) {
+        if let Some(rel) = self.rel(ino) {
+            self.feed.push(Event::at(kind, rel));
+        }
     }
 
     /// OPEN: for writing, the file is copied up first.
     pub async fn open(&self, ino: Ino, flags: i32) -> Result<u64, Errno> {
-        let write = flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0;
+        let write = writes(flags);
         if write {
             self.copy_up(ino).await?;
         }
@@ -773,10 +811,13 @@ impl Union {
             Where::Upper(_, Some((dir, name))) => {
                 let flags = flags & (libc::O_ACCMODE | libc::O_TRUNC);
                 let f = open_at(dir.as_fd(), &name, flags, 0)?;
-                Ok(self.keep(Handle::Upper(Arc::new(f))))
+                Ok(self.keep(Handle::Upper(Arc::new(f)), write.then_some(ino)))
             }
             Where::Upper(_, None) => Err(libc::EISDIR),
-            Where::Lower(l) => Ok(self.keep(Handle::Lower(l))),
+            Where::Lower(l) => {
+                self.lower.show(l);
+                Ok(self.keep(Handle::Lower(l), None))
+            }
             Where::Gone => Err(libc::ENOENT),
         }
     }
@@ -819,7 +860,17 @@ impl Union {
     }
 
     pub fn release(&self, fh: u64) {
-        self.lock().files.remove(&fh);
+        let Some((h, writing)) = self.lock().files.remove(&fh) else {
+            return;
+        };
+        if let Handle::Lower(l) = *h {
+            self.lower.forget(l, 1);
+        }
+        drop(h);
+        if let Some((ino, writing)) = writing {
+            drop(writing);
+            self.tell(ino, Kind::File);
+        }
     }
 
     pub fn fsync(&self, fh: u64) -> Result<(), Errno> {
@@ -918,7 +969,8 @@ impl Union {
         let (dir, _) = self.prepare(parent, name).await?;
         let f = p::create_excl_at(dir.as_fd(), name, mode).map_err(errno)?;
         let a = self.made(parent, &dir, name)?;
-        Ok((a, self.keep(Handle::Upper(Arc::new(f)))))
+        let fh = self.keep(Handle::Upper(Arc::new(f)), Some(a.ino));
+        Ok((a, fh))
     }
 
     /// MKDIR: over a whiteout, an opaque directory (U5).
@@ -941,7 +993,12 @@ impl Union {
         let (from, old) = self.upper_place(ino).await?.ok_or(libc::EPERM)?;
         let (dir, _) = self.prepare(parent, name).await?;
         p::link_at(from.as_fd(), &old, dir.as_fd(), name).map_err(errno)?;
-        self.made(parent, &dir, name)
+        let a = self.made(parent, &dir, name)?;
+        if let (Some(from), Some(to)) = (self.rel(ino), self.rel(a.ino)) {
+            self.feed.linked(from, to);
+        }
+        self.tell(a.ino, a.kind);
+        Ok(a)
     }
 
     /// UNLINK and RMDIR: a whiteout stays where the lower layer has the name (U5).
@@ -1064,6 +1121,7 @@ impl Union {
             freed
         };
         self.give_back(freed);
+        self.tell(ino, kind);
         Ok(())
     }
 

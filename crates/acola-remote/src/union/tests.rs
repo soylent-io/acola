@@ -3,7 +3,9 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::exec::block_on;
+use crate::feed::Fed;
 use crate::overlay::{Disk, Kind as UpKind, RealDisk};
+use crate::stream::Watcher;
 
 /// An answer of the lower layer held back.
 type Pending = Box<dyn FnOnce() + Send>;
@@ -16,6 +18,10 @@ struct FakeLower {
     dirs: Mutex<HashMap<u64, Arc<Vec<DirItem>>>>,
     /// Lookups waiting for an answer, while held.
     held: Mutex<Option<Vec<Pending>>>,
+    /// Runs at the next read.
+    at_read: Mutex<Option<Pending>>,
+    /// Files the build opened for reading.
+    shown: Mutex<Vec<Ino>>,
 }
 
 struct FakeNode {
@@ -190,6 +196,9 @@ impl Lower for Arc<FakeLower> {
     fn releasedir(&self, _fh: u64) {}
 
     fn read(&self, ino: Ino, offset: u64, size: u32, done: Done<Vec<u8>>) {
+        if let Some(f) = self.at_read.lock().unwrap().take() {
+            f();
+        }
         let nodes = self.nodes.lock().unwrap();
         let d = &nodes[&ino].data;
         let at = (offset as usize).min(d.len());
@@ -197,12 +206,22 @@ impl Lower for Arc<FakeLower> {
         drop(nodes);
         done(Ok(b))
     }
+
+    fn show(&self, ino: Ino) {
+        *self.refs.lock().unwrap().entry(ino).or_default() += 1;
+        self.shown.lock().unwrap().push(ino);
+    }
 }
 
 fn setup(paths: &[&str]) -> (tempfile::TempDir, Arc<FakeLower>, Union) {
     let t = tempfile::tempdir().unwrap();
     let lower = FakeLower::new(paths);
-    let u = Union::new(Arc::new(lower.clone()), &t.path().join("upper")).unwrap();
+    let u = Union::new(
+        Arc::new(lower.clone()),
+        &t.path().join("upper"),
+        Arc::default(),
+    )
+    .unwrap();
     (t, lower, u)
 }
 
@@ -456,4 +475,99 @@ fn forgotten_and_unlisted_nodes_go() {
     assert_eq!(lower.held(), 0, "every lower lookup given back");
     let f2 = walk(&u, "a/b/f").unwrap();
     assert_eq!(read_all(&u, f2.ino), b"x");
+}
+
+/// What the union tells its feed, as the upper layer's watcher sees it.
+#[test]
+fn the_feed_hears_of_files_closed_or_moved() {
+    let t = tempfile::tempdir().unwrap();
+    let upper = t.path().join("upper");
+    let lower = FakeLower::new(&["d/a=old", "gone=x", "gone2=x"]);
+    let feed = Arc::new(Feed::open());
+    let u = Union::new(Arc::new(lower.clone()), &upper, feed.clone()).unwrap();
+    let mut w = Fed::new(feed, upper.clone(), upper).unwrap();
+    let file = |p: &str| Event::File(p.into());
+    let d = walk(&u, "d").unwrap().ino;
+
+    // A new file, whole only once it is closed.
+    let (f, fh) = block_on(u.create(d, b"new", 0o644)).unwrap();
+    u.write(fh, 0, b"x").unwrap();
+    assert!(w.events().is_empty());
+    u.release(fh);
+    assert_eq!(w.events(), [file("d/new")]);
+
+    // Readers and a copy-up say nothing; a writer does when it closes.
+    let a = walk(&u, "d/a").unwrap().ino;
+    assert_eq!(read_all(&u, a), b"old");
+    let fh = block_on(u.open(a, libc::O_RDWR)).unwrap();
+    assert_eq!(read_all(&u, a), b"old");
+    assert!(w.events().is_empty());
+    u.release(fh);
+    assert_eq!(w.events(), [file("d/a")]);
+
+    // Moved, linked, and closed under the name it has by then.
+    let fh = block_on(u.open(f.ino, libc::O_WRONLY)).unwrap();
+    block_on(u.rename(d, b"new", ROOT, b"n2", 0)).unwrap();
+    block_on(u.link(f.ino, d, b"n3")).unwrap();
+    assert!(w.open(b"n2") && w.open(b"d/n3"));
+    u.release(fh);
+    assert!(!w.open(b"n2") && !w.open(b"d/n3"));
+    assert_eq!(w.events(), [file("n2"), file("d/n3"), file("n2")]);
+
+    // A directory; its files have no events of their own.
+    let e = block_on(u.mkdir(ROOT, b"e", 0o755)).unwrap().ino;
+    let (_, fh) = block_on(u.create(e, b"x", 0o644)).unwrap();
+    block_on(u.rename(ROOT, b"e", d, b"e2", 0)).unwrap();
+    u.release(fh);
+    assert_eq!(w.events(), [Event::Dir(b"d/e2".to_vec()), file("d/e2/x")]);
+    assert_eq!(w.list(b"d/e2").unwrap(), [(b"x".to_vec(), false)]);
+
+    // Removed before it was closed; a failed rename.
+    let gone = walk(&u, "gone").unwrap().ino;
+    let fh = block_on(u.open(gone, libc::O_WRONLY)).unwrap();
+    block_on(u.unlink(ROOT, b"gone", false)).unwrap();
+    u.release(fh);
+    assert!(block_on(u.rename(ROOT, b"none", ROOT, b"x", 0)).is_err());
+    assert!(w.events().is_empty());
+}
+
+/// A file moved into place while the old one is copied up stays, and so does a removal.
+#[test]
+fn a_copy_up_replaces_nothing_newer() {
+    let (t, lower, u) = setup(&["a=old", "b=old"]);
+    let (a, b) = (walk(&u, "a").unwrap().ino, walk(&u, "b").unwrap().ino);
+    let upper = t.path().join("upper");
+    let new = upper.join("a");
+    *lower.at_read.lock().unwrap() = Some(Box::new(move || std::fs::write(new, "new").unwrap()));
+    let fh = block_on(u.open(a, libc::O_RDWR)).unwrap();
+    assert_eq!(block_on(u.read(fh, 0, 9)).unwrap(), b"new");
+    let dir = u.upper.try_clone().unwrap();
+    *lower.at_read.lock().unwrap() = Some(Box::new(move || put_whiteout(&dir, b"b").unwrap()));
+    assert_eq!(block_on(u.open(b, libc::O_RDWR)), Err(libc::ENOENT));
+    assert_eq!(
+        std::fs::read_dir(upper).unwrap().count(),
+        2,
+        "no temporary file"
+    );
+}
+
+/// Only a reader keeps streaming from a client's file, not the copy-up of one rewritten.
+#[test]
+fn a_copy_up_shows_the_build_nothing() {
+    let (_t, lower, u) = setup(&["a=old", "b=old"]);
+    let (a, b) = (walk(&u, "a").unwrap().ino, walk(&u, "b").unwrap().ino);
+    let fh = block_on(u.open(a, libc::O_WRONLY | libc::O_TRUNC)).unwrap();
+    u.release(fh);
+    assert!(lower.shown.lock().unwrap().is_empty());
+    // Before it reads: the content could change under it.
+    let fh = block_on(u.open(b, libc::O_RDONLY)).unwrap();
+    let [l] = lower.shown.lock().unwrap()[..] else {
+        panic!("shown once");
+    };
+    // Renamed, its node lets the lower file go; the handle still reads that.
+    block_on(u.rename(ROOT, b"b", ROOT, b"c", 0)).unwrap();
+    assert_eq!(lower.refs.lock().unwrap()[&l], 1);
+    assert_eq!(block_on(u.read(fh, 0, 9)).unwrap(), b"old");
+    u.release(fh);
+    assert_eq!(lower.refs.lock().unwrap()[&l], 0);
 }

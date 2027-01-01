@@ -385,6 +385,8 @@ struct Node {
     own: Vec<(u32, i64)>,
     /// The kernel may hold pages of the client's content.
     served: bool,
+    /// A process of the build may be reading the client's content: streaming leaves the file.
+    shown: bool,
     torn: Option<Torn>,
     /// Set once the build reads it as a git index.
     index: Option<Box<GitIndex>>,
@@ -1137,10 +1139,10 @@ impl Fs {
         }
     }
 
-    /// Whether the kernel may hold content of the client's file `ino`: a reader of it would meet
-    /// what replaces it.
-    pub fn is_served(&self, ino: Ino) -> bool {
-        self.lock().nodes.get(&ino).is_some_and(|n| n.served)
+    /// Whether a process of the build may be reading the client's file `ino`: it would meet what
+    /// replaces the content.
+    pub fn is_shown(&self, ino: Ino) -> bool {
+        self.lock().nodes.get(&ino).is_some_and(|n| n.shown)
     }
 
     /// The session's staging, for content to hand to [`Fs::put_whole`].
@@ -1193,6 +1195,7 @@ impl Fs {
 
     pub fn read(&self, ino: Ino, offset: u64, size: u32, done: Done<Vec<u8>>) {
         self.with(|s, up| {
+            s.show(ino);
             s.read(
                 up,
                 ino,
@@ -1202,6 +1205,21 @@ impl Fs {
                 timed(ItemKind::Data, Some(ino), done),
             )
         });
+    }
+
+    /// [`Fs::read`] that does not count as the build's: the union's, which tells with
+    /// [`Fs::show`] what the build reads, as it also reads to copy a file up.
+    pub fn read_copy(&self, ino: Ino, offset: u64, size: u32, done: Done<Vec<u8>>) {
+        let done = timed(ItemKind::Data, Some(ino), done);
+        self.with(|s, up| s.read(up, ino, offset, size as u64, true, done));
+    }
+
+    /// The build may read the client's content of `ino` from now on, through a handle that holds
+    /// a lookup until [`Fs::forget`].
+    pub fn show(&self, ino: Ino) {
+        let mut s = self.lock();
+        s.show(ino);
+        s.looked_up(ino);
     }
 
     /// A write without a handle of the agent's: the kernel opened the file itself
@@ -1638,6 +1656,7 @@ impl State {
             client: (mode, t),
             own: Vec::new(),
             served: false,
+            shown: false,
             torn: None,
             index: None,
             veiled: false,
@@ -2569,6 +2588,12 @@ impl State {
         }
     }
 
+    fn show(&mut self, ino: Ino) {
+        if let Some(n) = self.nodes.get_mut(&ino) {
+            n.shown = true;
+        }
+    }
+
     /// The kernel dropped `by` lookups: an object without names loses its staged content at
     /// the last, as at its last handle's release.
     fn forgotten(&mut self, ino: Ino, by: u64) {
@@ -2576,6 +2601,7 @@ impl State {
             n.lookups = n.lookups.saturating_sub(by);
             // Its pages went with the last.
             n.served &= n.lookups > 0;
+            n.shown &= n.lookups > 0;
             n.drop_if_unused();
         }
     }

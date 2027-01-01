@@ -278,10 +278,12 @@ What comes back from the host is applied at its own path, as if the build had ru
   or a directory above it, decides. In `push_files` a `!` entry excludes from what is pushed.
 - An entry without `!` that names nothing kept on the host is warned of. Symlinks come back as
   symlinks.
-- On a Linux or FreeBSD build host a file comes back about 100 ms after the build closed it or
-  moved it into place, and again when the build writes it again (on FreeBSD one
-  written within a moment of its directory's making waits for the build's exit; for the overlay
-  mode there see below); on macOS once the build has exited. What is
+- A file comes back about 100 ms after the build closed it or moved it into place, and again when
+  the build writes it again (on FreeBSD one written within a moment of its directory's making waits
+  for the build's exit; for the overlay mode there see below).
+  On macOS one moved while it is open for writing waits for its close, and one with hard links for
+  the build's exit unless this build made them all, at most 8 with plain ASCII names, and moved or
+  removed none since. What is
   missing then, and every removal, follows the build's exit (a signal stops this between files;
   the next build pulls the rest and does the removals). Files are applied as any other result: a local file changed during the build is kept and the build's goes beside it (exit 70). A file
   the client already has with the same size, mtime and permissions is not sent again.
@@ -298,7 +300,7 @@ What comes back from the host is applied at its own path, as if the build had ru
 
 On a Linux build host the build runs on an overlay over the tree by default; on a FreeBSD or
 macOS build host, `overlay = true` in `.acola` asks for it. `overlay = false` in `.acola` turns
-it off. The build's writes go to the host's disk. On a Linux or FreeBSD host a file comes back about 100 ms
+it off. The build's writes go to the host's disk. A file comes back about 100 ms
 after the build closed it or moved it into place, while the build runs; the rest comes back when
 the build ends: deletions, symlinks, hard links, changes of mode only, and files of the tree that
 the build also read. On FreeBSD a new file the build writes in place within a moment, without
@@ -317,8 +319,7 @@ mode is not asked again by default for a day, or until its kernel changes; one b
 `overlay = true` asks at once. On Linux and macOS a directory of the tree that the build renames
 fails with `EXDEV`, and `mv` copies it instead; so it does on FreeBSD with the
 [`unionfs` rename fix](https://github.com/freebsd/freebsd-src/pull/2696) ([bug 126552](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=126552); no release has it
-yet). (On macOS the agent's file system is the overlay, and its results come back only at the
-build's end.) Without that
+yet). Without that
 fix the rename succeeds, but the build sees the directory empty under its new name; the local
 directory stays, with a line on stderr, unless the build listed it first: then it is removed
 here, as after `rm -r`. What the build put in the place of a directory that stays, or of a file in

@@ -23,6 +23,9 @@ use acola_proto::{
     Secret, SigNum, Stat, Stream,
 };
 
+#[cfg(target_os = "macos")]
+use crate::feed::Fed;
+use crate::feed::Feed;
 use crate::fs::{CopyThread, Fs, Inval, Upstream};
 use crate::git::cred::Credential;
 use crate::lanes::LaneSocket;
@@ -573,9 +576,17 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     // Where the agent serves the overlay's union, the mode's upper layer holds output
     // directories too (change macos-overlay U7).
     let union = want_overlay && platform::AGENT_UNION;
+    let stream_results = run.host_state && !opts.read_only && (want_overlay || run.pulls);
+    let feed = Arc::new(match stream_results && platform::AGENT_UNION {
+        true => Feed::open(),
+        false => Feed::default(),
+    });
     let host_outputs = match platform::KERNEL_OUTPUTS || union {
         true => Default::default(),
-        false => serve_outputs(h, &paths, &run.outputs, opts.read_only, &mut replay())?,
+        false => {
+            let dirs = output_dirs(h, &run.outputs, opts.read_only, &mut replay())?;
+            crate::outdirs::OutDirs::new(&paths.upper(), &dirs, feed.clone())?
+        }
     };
     // Where mounts are global, builds of one tree take turns (freebsd-host H5).
     if !want_overlay && platform::PRIVATE_MOUNTS {
@@ -635,7 +646,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
     let fd = build.fuse.try_clone()?;
     // `kernel_nodes`: the kernel's inodes that show one of `fs`'s.
     let (served, kernel_nodes) = match union {
-        true => serve_union(&fs, &paths.upper(), fd, config)?,
+        true => serve_union(&fs, &paths.upper(), feed.clone(), fd, config)?,
         false => {
             let f = crate::fuse::Fuse::new(fs.clone(), host_outputs);
             let same: KernelNodes = Box::new(|ino| vec![ino]);
@@ -734,6 +745,7 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
         h,
         fs: &fs,
         upper: paths.upper(),
+        feed,
         since,
         mode: want_overlay.then_some(&*got),
         ended,
@@ -743,7 +755,6 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
             overlay,
         },
     };
-    let stream_results = run.host_state && !opts.read_only && (want_overlay || run.pulls);
     let status = thread::scope(|scope| {
         let _running = running;
         if stream_results {
@@ -912,6 +923,12 @@ struct Streaming<'a> {
     h: &'a Handle,
     fs: &'a Fs,
     upper: PathBuf,
+    /// Where the agent's own file system serves every result, in either mode.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "elsewhere the kernel serves them")
+    )]
+    feed: Arc<Feed>,
     /// When the build started, as a ctime.
     since: i64,
     /// Whether the build got the overlay mode it asked for, once known; none for a plain one.
@@ -926,8 +943,16 @@ impl Streaming<'_> {
     /// Until the build has ended. Failures only end the streaming: the copy-back and the pull
     /// send what is missing.
     fn run(&self, host: &mut Host<RealDisk>, pulls: &mut crate::pull::Streamed) {
-        // Where there is none, results come back at the end.
-        let Ok(watcher) = platform::Inotify::new(self.upper.clone()) else {
+        // Without one, results come back at the end.
+        #[cfg(target_os = "macos")]
+        let watcher = Fed::new(
+            self.feed.clone(),
+            self.upper.clone(),
+            self.upper.with_file_name(platform::SRC_DIR),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let watcher = platform::Inotify::new(self.upper.clone());
+        let Ok(watcher) = watcher else {
             return;
         };
         let ended = |within| self.ended.recv_timeout(within) != Err(RecvTimeoutError::Timeout);
@@ -941,6 +966,7 @@ impl Streaming<'_> {
                 }
             },
         };
+        #[cfg(not(target_os = "macos"))]
         let watcher = match overlay {
             true => watcher,
             false => watcher.through(self.upper.with_file_name(platform::SRC_DIR)),
@@ -1282,13 +1308,12 @@ fn say(h: &Handle, line: &str) {
 /// The output directories the agent's file system serves (fuse-outputs O1, O4): each made on
 /// the client where it is missing, so the client sees where outputs live, and left to the client
 /// where something else is there. A read-only session makes nothing.
-fn serve_outputs(
+fn output_dirs(
     h: &Handle,
-    paths: &overlay::Paths,
     dirs: &[Vec<u8>],
     read_only: bool,
     replay: &mut Replay,
-) -> io::Result<crate::outdirs::OutDirs> {
+) -> io::Result<Vec<Vec<u8>>> {
     let mut kept = Vec::new();
     for d in dirs.iter().filter(|d| crate::outdirs::valid(d)) {
         if read_only || replay.make_dir(d)? {
@@ -1303,7 +1328,7 @@ fn serve_outputs(
             );
         }
     }
-    crate::outdirs::OutDirs::new(&paths.upper(), &kept)
+    Ok(kept)
 }
 
 fn send_io(h: &Handle, stream: Stream, bytes: &[u8]) {
@@ -1337,10 +1362,11 @@ struct Served {
 fn serve_union(
     fs: &Arc<Fs>,
     upper: &Path,
+    feed: Arc<Feed>,
     fd: std::os::fd::OwnedFd,
     config: fuser::Config,
 ) -> io::Result<(Served, KernelNodes)> {
-    let u = Arc::new(crate::union::Union::new(fs.clone(), upper)?);
+    let u = Arc::new(crate::union::Union::new(fs.clone(), upper, feed)?);
     let served = serve(crate::fuse::UnionFuse::new(u.clone())?, fd, config)?;
     // Weak: the union holds `fs`, which holds the channel the invalidations come on.
     let u = Arc::downgrade(&u);
@@ -1352,6 +1378,7 @@ fn serve_union(
 fn serve_union(
     _: &Arc<Fs>,
     _: &Path,
+    _: Arc<Feed>,
     _: std::os::fd::OwnedFd,
     _: fuser::Config,
 ) -> io::Result<(Served, KernelNodes)> {

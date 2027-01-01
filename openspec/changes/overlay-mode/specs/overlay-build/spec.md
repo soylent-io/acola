@@ -64,13 +64,13 @@ local tree is what the next build sees.
 - **THEN** the second build reads the user's `gen.h`
 
 ### Requirement: Files come back while the build runs
-On a Linux build host a new or rewritten file SHALL come back 100 ms after its last close or move,
-before the build ends, unless the kernel has read the client's version of it, it has other names,
-or the client changed it. What did not come back during the build, and what changed since, SHALL
+On a Linux or macOS build host a new or rewritten file SHALL come back 100 ms after its last close
+or move, before the build ends, unless the build has read the client's version of it, it has other
+names, or the client changed it. What did not come back during the build, and what changed since, SHALL
 come back at its end.
 
 #### Scenario: Before the build exits
-- **WHEN** a build on a Linux build host writes a file and then sleeps 5 s before it exits
+- **WHEN** a build on a Linux or macOS build host writes a file and then sleeps 5 s before it exits
 - **THEN** the file is in the local tree before the build exits
 
 #### Scenario: Written again
@@ -116,6 +116,15 @@ before its close.
 #### Scenario: Open when its directory is listed
 - **WHEN** the build makes a directory and a file in it at once, and keeps the file open for
   writing for 2 s
+- **THEN** the local tree never has the file with less than its content at the close
+
+### Requirement: A file moved while open waits on macOS
+On a macOS build host a file that the build moves or links while it is open for writing SHALL NOT
+come back before its close.
+
+#### Scenario: Moved while open
+- **WHEN** a build on a macOS build host writes part of a file, renames it, and 2 s later writes
+  the rest and closes it
 - **THEN** the local tree never has the file with less than its content at the close
 
 ### Requirement: Local edits during an overlay build

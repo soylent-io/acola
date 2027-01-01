@@ -3247,13 +3247,16 @@ fn a_streamed_result_is_hidden_from_the_overlay() {
     t.fs.upload_step(true, usize::MAX);
     assert!(t.up.take().is_empty());
 
-    // A file the kernel has read stays as it is.
+    // A file the kernel has read stays as it is, but not for the agent's own copy.
     assert!(!c.held(b"read").unwrap());
     let read = ino(&t, ROOT, "read");
-    let rx = read_at(&t, read, 0, 4);
+    let (tx, copied) = channel();
+    t.fs.read_copy(read, 0, 4, Box::new(move |r| drop(tx.send(r))));
     let req = req_of(&t.up.take(), "READ");
     data(&t, req, 4, 0, true, b"rrrrr");
-    now(&rx).unwrap();
+    copied.try_recv().unwrap().unwrap();
+    assert!(!c.held(b"read").unwrap());
+    now(&read_at(&t, read, 0, 4)).unwrap();
     assert!(c.held(b"read").unwrap());
 }
 

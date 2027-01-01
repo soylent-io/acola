@@ -5,6 +5,7 @@ pub mod agent;
 mod delta;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod exec;
+pub mod feed;
 pub mod fs;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 mod fuse;

@@ -2448,8 +2448,15 @@ fn stream(
     rels: &[&str],
 ) -> Vec<Offer> {
     let rels: Vec<Vec<u8>> = rels.iter().map(|r| r.as_bytes().to_vec()).collect();
-    h.stream(c, &rels, &|rel| tree_base(before, rel), u64::MAX, &|| false)
-        .unwrap()
+    h.stream(
+        c,
+        &rels,
+        &|rel| tree_base(before, rel),
+        &|_| false,
+        u64::MAX,
+        &|| false,
+    )
+    .unwrap()
 }
 
 fn end_build(
@@ -2757,7 +2764,14 @@ fn what_streaming_leaves_to_the_end() {
         assert_eq!(stream(&mut h, &mut c, &before, &[f]), [Offer::Left], "{f}");
     }
     let unknown = [b"unknown".to_vec()];
-    let o = h.stream(&mut c, &unknown, &|_| Base::Unknown, u64::MAX, &|| false);
+    let o = h.stream(
+        &mut c,
+        &unknown,
+        &|_| Base::Unknown,
+        &|_| false,
+        u64::MAX,
+        &|| false,
+    );
     assert_eq!(o.unwrap(), [Offer::Left]);
     assert_eq!(c.puts, puts);
     let r = end_build(&mut h, &mut c, &before);
@@ -2781,7 +2795,9 @@ fn streaming_stops_where_enough_is_on_its_way() {
     use Offer::{Again, Sent};
     for (room, want) in [(0, [Again; 3]), (1, [Sent, Again, Again]), (6, [Sent; 3])] {
         // What went in an earlier round goes again.
-        let o = h.stream(&mut c, &rels, &|_| Base::Absent, room, &|| false);
+        let o = h.stream(&mut c, &rels, &|_| Base::Absent, &|_| false, room, &|| {
+            false
+        });
         let sent = o.unwrap();
         assert_eq!(sent[..2], want[..2], "{room}");
     }
@@ -2844,7 +2860,14 @@ fn stream_crash(crash_at: usize, client_puts: Option<usize>, client_power: bool)
     c.puts_left = client_puts;
     let base = |rel: &[u8]| base_in(&before, rel);
     let stream = |h: &mut Host<FakeDisk>, c: &mut FakeClient, rel: &str| {
-        let _ = h.stream(c, &[rel.as_bytes().to_vec()], &base, u64::MAX, &|| false);
+        let _ = h.stream(
+            c,
+            &[rel.as_bytes().to_vec()],
+            &base,
+            &|_| false,
+            u64::MAX,
+            &|| false,
+        );
     };
     d.build_write(&up("lock"), b"lock 1");
     stream(&mut h, &mut c, "lock");

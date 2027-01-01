@@ -416,6 +416,51 @@ Where the first implementation differs from V1–V12; the decisions above stand 
     apply to one streaming made.
   - Below a directory G5 keeps (renamed by `unionfs` without its entries, then made again),
     streaming adds new files but replaces none of the client's.
+- Streaming on macOS build hosts (2027-01-01): the agent's own file system tells the watcher
+  (`feed.rs`), without FSEvents or kqueue. No build write goes past it: the union serves the
+  tree with its host outputs in the mode, `OutDirs` the output directories in plain mode.
+  - An event is the RELEASE of a handle open for writing, a rename, or a hard link, each at the
+    path the file has by then. macFUSE keeps one handle per file and way of opening, so RELEASE
+    comes after the last close, and after the unmapping of a file still mapped then. One that
+    comes after the build's end is missed without harm: the end compares ctimes, as for lost
+    events.
+  - A file moved or linked while it is open for writing waits for its close: the agent counts the
+    handles open for writing by device and inode, so under any name, and looks again every 100 ms. It looks once more when the file's stamp is
+    taken, and sends only what has not changed since its pages were written: what is written from
+    then on changes the stamp.
+    - macOS may send the RELEASE of a file changed through a mapping seconds late: such a file then
+      waits for it, at most until the end. Seen 2027-01-02 on a macOS build host: a handle still
+      open 4 s after the unmapping, in 2 of 16 builds.
+  - Pages changed through a mapping after the last close stay in the kernel past RELEASE, until
+    something opens the file or the unmount [v] 2027-01-01, a macOS build host, requests traced: a
+    file closed, then written through its mapping and unmapped, was all zeros in the upper layer.
+    So before a file goes the agent opens it in the mount and calls `msync`, which writes them (a
+    write-back raises its own event). 0.4 to 0.6 ms a file, on a thread of its own, as a mount that
+    hangs would hold the session's end; without an answer before that, streaming leaves the files
+    to the end. The kernel keeps pages for each name of a file, so a hard link (a pulled
+    `target/debug/app` of `deps/app-…`) goes once all its names were opened; one with a name that
+    was not linked in this build, was moved or removed since or is not ASCII, or with more than 8,
+    goes at the end.
+  - Nothing is listed but a directory that moved, as every file closed since the build started has
+    its event. 65,536 events wait at most; beyond that they are lost, as an overflow.
+  - The kernel holds no page of the lower layer under the upper file, but the union copies a file
+    up by reading it whole, also for `O_TRUNC` (change union-metacopy). That copy does not count
+    as the build reading the client's version (`Fs::read_copy`); opening it for reading does, from
+    the open on, as a handle on the lower file stays there after the copy-up. So a file the build
+    only rewrites is streamed, as on Linux. A copy-up replaces nothing the build put at the name
+    meanwhile: it may have read what was streamed of that.
+  - A whiteout is an empty file here: pulls skip it, streamed or at the end.
+  - Nanosecond ctimes on APFS: a rewrite always moves the ctime, also one that sets the mtime back.
+  - [v] 2027-01-01, a macOS build host, both modes: new, moved, linked and rewritten files and a
+    linked executable were local 0.3 to 1.3 s after the start of a build of 5 s, a rewrite of the
+    same size and mtime and one just before the exit came back too, a file the build had read came
+    at the end; after Ctrl-C the next start removed a streamed temporary file the build had
+    removed.
+  - [v] 2027-01-02, the same host, the mode on, 1,000 files of 512 bytes made, closed and moved in
+    a kept directory, agents without and with streaming alternating, 12 rounds each, medians: 632
+    and 618 µs per file made, 466 and 456 µs per move; single rounds 606–671 and 599–700, 436–497
+    and 425–489. While the files made are streamed themselves, 6 rounds: 804 µs per file made, 733
+    µs per move.
 - The copy-back and pulls (change pull-files) share one client over the file system
   (`replay.rs`): a copied-back entry replaces whatever the client has at its path, a pulled file
   does not replace a local directory.

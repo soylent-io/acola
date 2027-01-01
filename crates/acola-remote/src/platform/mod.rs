@@ -14,11 +14,9 @@ pub use linux::*;
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "freebsd")),
-    path = "no_watcher.rs"
-)]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod inotify;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use inotify::Inotify;
 
 use std::ffi::{CString, OsStr, OsString};

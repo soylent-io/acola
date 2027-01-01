@@ -618,7 +618,7 @@ impl Host {
         files: &[&str],
     ) -> Vec<Offer> {
         let files: Vec<_> = files.iter().map(|f| f.as_bytes().to_vec()).collect();
-        (streamed.stream(rules, client, &files, u64::MAX, &|| false)).unwrap()
+        (streamed.stream(rules, client, &files, &|_| false, u64::MAX, &|| false)).unwrap()
     }
 
     fn end(&self, streamed: &Streamed, rules: &PullRules, client: &mut Fake) -> Counts {
@@ -968,4 +968,23 @@ fn a_torn_line_hides_no_later_one() {
     h.stream(&mut s, &rules, &mut c, &["target/debug/app"]);
     let known = known(&RealDisk, h.work.path()).unwrap();
     assert!(known.contains_key(&b"target/debug/app"[..]));
+}
+
+/// A whiteout of the agent's union is a removed file, not an empty one.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_whiteout_is_not_pulled() {
+    use std::os::fd::AsFd;
+    let h = Host::new(&["target"]);
+    h.write("target/gone", "", 0o644);
+    h.write("target/empty", "", 0o644);
+    let f = fs::File::open(h.path("target/gone")).unwrap();
+    crate::xattr::set(f.as_fd(), crate::xattr::WHITEOUT, b"y").unwrap();
+    let rules = h.rules(r#"pull_files = ["target/gone", "target/empty"]"#);
+    let mut c = Fake::default();
+    let mut s = Streamed::new(h.work.path());
+    let o = h.stream(&mut s, &rules, &mut c, &["target/gone", "target/empty"]);
+    assert_eq!(o, [Offer::Left, Offer::Sent]);
+    h.end(&s, &rules, &mut c);
+    assert_eq!(c.take_log(), ["put target/empty"]);
 }

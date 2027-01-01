@@ -188,8 +188,8 @@ code outside 0–255 (or none).
 ## Results: copying back
 
 The build's writes complete on the host's disk and stream back while it runs. In the overlay mode,
-the default on Linux build hosts, files do on Linux and FreeBSD hosts, and the rest comes back at
-the build's end. acola exits only
+the default on Linux build hosts, files do, and the rest comes back at the build's end. acola exits
+only
 once your tree has them all, unless a result cannot be applied (70) or the connection is lost
 (255) (D13).
 

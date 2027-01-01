@@ -995,12 +995,13 @@ impl<'a, D: Disk> Host<'a, D> {
     /// record on disk before it goes (V3, V4), until `room` bytes go or `stop`. What cannot be
     /// sent plainly is left to the copy-back, whose scan decides: a file with other names, one a
     /// process of the build may read on the client, one the client changed. `bases` as for
-    /// [`Host::copy_back`].
+    /// [`Host::copy_back`]; `busy` as [`stream::Watcher::busy`].
     pub fn stream(
         &mut self,
         client: &mut dyn Client,
         rels: &[Vec<u8>],
         bases: &dyn Fn(&[u8]) -> Base,
+        busy: &dyn Fn(&[u8]) -> bool,
         mut room: u64,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Vec<Offer>> {
@@ -1042,6 +1043,10 @@ impl<'a, D: Disk> Host<'a, D> {
         for (rel, offer, meta, noted) in ready {
             if stop() {
                 break;
+            }
+            // After its stamp, which a write from now on changes.
+            if busy(rel) {
+                continue;
             }
             match client.stream(rel, &self.paths.result(rel), &meta.stamp(), stop) {
                 Ok(true) => {
@@ -1892,7 +1897,7 @@ fn is_opaque(p: &Path, m: &std::fs::Metadata) -> bool {
 }
 
 /// Whether the empty file `p` is a whiteout of the agent's union (change macos-overlay U2).
-fn is_union_whiteout(p: &Path) -> bool {
+pub(crate) fn is_union_whiteout(p: &Path) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     return crate::xattr::whiteout_path(p);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

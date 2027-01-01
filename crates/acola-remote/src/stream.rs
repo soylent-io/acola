@@ -114,8 +114,35 @@ pub trait Watcher {
     fn changed(&mut self, rel: &[u8]) -> io::Result<i64>;
     /// Whether nothing has the file `rel` open for writing; false where that cannot be told.
     fn at_rest(&mut self, rel: &[u8]) -> bool;
+    /// Whether the build has the file `rel` open for writing or changed it since it settled, as far
+    /// as the watcher knows: it is not sent now.
+    fn busy(&self, _rel: &[u8]) -> bool {
+        false
+    }
     /// What happened since the last call, in order.
     fn events(&mut self) -> Vec<Event>;
+    /// Has what the build wrote to `rel` reach the upper layer, where the kernel may hold some of
+    /// it back. Not now while the file is open for writing; left when it may not have, `stop` said
+    /// so first, or it has other names and not `links`. Gives the file's size where that took work
+    /// worth saving, else 0.
+    fn settle(
+        &mut self,
+        _rel: &[u8],
+        _links: bool,
+        _stop: &dyn Fn() -> bool,
+    ) -> Result<u64, Offer> {
+        Ok(0)
+    }
+}
+
+impl Event {
+    /// Of an object of `kind` that is at `rel` now.
+    pub fn at(kind: acola_proto::Kind, rel: Vec<u8>) -> Event {
+        match kind {
+            acola_proto::Kind::Dir => Event::Dir(rel),
+            _ => Event::File(rel),
+        }
+    }
 }
 
 /// Who sends a file.
@@ -258,6 +285,10 @@ impl<W: Watcher> Queue<W> {
         }
     }
 
+    fn busy(&self, rel: &[u8]) -> bool {
+        self.watcher.as_ref().is_some_and(|w| w.busy(rel))
+    }
+
     fn is_due(&self, now: Instant) -> bool {
         self.due.front().is_some_and(|(due, _)| *due <= now)
     }
@@ -306,23 +337,42 @@ impl<D: Disk, W: Watcher> Streamer<'_, '_, D, W> {
         room: u64,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<()> {
+        if room == 0 {
+            return Ok(());
+        }
         let (mut back, mut pulled) = (Vec::new(), Vec::new());
+        let mut left = room;
         for (rel, route) in self.queue.take_due(now) {
             // Until it is sent.
             self.unsent(&rel);
-            match route {
-                Route::CopyBack => back.push(rel),
-                Route::Pull => pulled.push(rel),
+            // The copy-back leaves files with other names to the end.
+            let links = route == Route::Pull;
+            let settled = match &mut self.queue.watcher {
+                // It would settle again each time until it has room.
+                Some(_) if left == 0 => Err(Offer::Again),
+                Some(w) if !stop() => w.settle(&rel, links, stop),
+                _ => Err(Offer::Left),
+            };
+            left = left.saturating_sub(settled.unwrap_or(0));
+            match (settled, route) {
+                (Ok(_), Route::CopyBack) => back.push(rel),
+                (Ok(_), Route::Pull) => pulled.push(rel),
+                (Err(Offer::Again), _) => self.queue.queue(rel, route, now),
+                (Err(_), _) => {}
             }
         }
         if !back.is_empty() {
-            let offers = self.host.stream(copy_back, &back, bases, room, stop)?;
+            let busy = |rel: &[u8]| self.queue.busy(rel);
+            let offers = self
+                .host
+                .stream(copy_back, &back, bases, &busy, room, stop)?;
             self.again(back, &offers, Route::CopyBack, now);
         }
         if let Some(rules) = &self.queue.scope.rules
             && !pulled.is_empty()
         {
-            let offers = self.pulls.stream(rules, pull, &pulled, room, stop)?;
+            let busy = |rel: &[u8]| self.queue.busy(rel);
+            let offers = self.pulls.stream(rules, pull, &pulled, &busy, room, stop)?;
             self.again(pulled, &offers, Route::Pull, now);
         }
         Ok(())

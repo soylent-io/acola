@@ -15,8 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use acola_local::platform::{self as p, Stat, rename_flags};
+use acola_proto::Kind;
 
+use crate::feed::{Feed, Writing};
 use crate::fs::{Attr, DirItem, Errno, Ino, SetAttrs, io_errno as errno};
+use crate::stream::Event;
 
 /// The bit of inode numbers and handles that are this module's: `Fs` counts from 1.
 pub const HOST: u64 = 1 << 62;
@@ -55,12 +58,16 @@ struct Node {
     name: Box<[u8]>,
 }
 
+/// A handle open for writing: its node, and the feed's note of it.
+pub(crate) type Write = (Ino, Option<Writing>);
+
 #[derive(Default)]
 struct State {
     nodes: HashMap<Ino, Node>,
     names: HashMap<(Ino, Box<[u8]>), Ino>,
     next: u64,
-    files: HashMap<u64, Arc<File>>,
+    /// Each with its node when it is open for writing.
+    files: HashMap<u64, (Arc<File>, Option<Write>)>,
     dirs: HashMap<u64, Arc<Vec<DirItem>>>,
 }
 
@@ -97,6 +104,13 @@ impl State {
 pub struct OutDirs {
     roots: Vec<Root>,
     state: Mutex<State>,
+    /// Told of files closed or moved into place.
+    feed: Arc<Feed>,
+}
+
+/// Whether OPEN's `flags` let the file change.
+pub(crate) fn writes(flags: i32) -> bool {
+    flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0
 }
 
 /// Attributes as the build sees them; the platform layer keeps no access time.
@@ -130,9 +144,13 @@ pub(crate) fn open_at(dir: BorrowedFd, name: &[u8], flags: i32, mode: u32) -> Re
 }
 
 impl OutDirs {
-    /// Serves each of `dirs` (tree paths, [`valid`]) from `upper/<dir>`, made if missing.
-    pub fn new(upper: &Path, dirs: &[Vec<u8>]) -> io::Result<OutDirs> {
-        let mut out = OutDirs::default();
+    /// Serves each of `dirs` (tree paths, [`valid`]) from `upper/<dir>`, made if missing, and
+    /// tells `feed` of the build's files there.
+    pub fn new(upper: &Path, dirs: &[Vec<u8>], feed: Arc<Feed>) -> io::Result<OutDirs> {
+        let mut out = OutDirs {
+            feed,
+            ..OutDirs::default()
+        };
         for rel in dirs.iter().filter(|r| valid(r)) {
             let path = upper.join(std::ffi::OsStr::from_bytes(rel));
             std::fs::create_dir_all(&path)?;
@@ -287,7 +305,8 @@ impl OutDirs {
         let f = open_at(dir.as_fd(), name, flags, mode)?;
         let st = p::fstat(f.as_fd()).map_err(errno)?;
         let a = attr(self.lock().node(root, parent, name), &st);
-        Ok((a, self.keep(f)))
+        let fh = self.keep(f, Some(a.ino));
+        Ok((a, fh))
     }
 
     pub fn unlink(&self, parent: Ino, name: &[u8], is_dir: bool) -> Result<(), Errno> {
@@ -326,6 +345,11 @@ impl OutDirs {
                 n.name = to_name;
             }
         }
+        drop(st);
+        // Gone again already: nothing to tell.
+        if let Ok(a) = self.made(root, to_parent, &to, to_name) {
+            self.tell(a.ino, a.kind);
+        }
         Ok(())
     }
 
@@ -336,18 +360,44 @@ impl OutDirs {
             return Err(libc::EXDEV);
         }
         p::link_at(from.as_fd(), &name, to.as_fd(), to_name).map_err(errno)?;
-        self.made(root, to_parent, &to, to_name)
+        let a = self.made(root, to_parent, &to, to_name)?;
+        if let (Some(from), Some(to)) = (self.rel(ino), self.rel(a.ino)) {
+            self.feed.linked(from, to);
+        }
+        self.tell(a.ino, a.kind);
+        Ok(a)
     }
 
-    fn keep(&self, f: File) -> u64 {
+    /// A handle; `writing` is its node when it is open for writing.
+    fn keep(&self, f: File, writing: Option<Ino>) -> u64 {
+        let writing = writing.map(|ino| (ino, self.feed.writing(&f)));
         let mut st = self.lock();
         let fh = st.id();
-        st.files.insert(fh, Arc::new(f));
+        st.files.insert(fh, (Arc::new(f), writing));
         fh
     }
 
+    /// The node's path from the tree's root, unless its name is gone.
+    fn rel(&self, ino: Ino) -> Option<Vec<u8>> {
+        let (root, path) = self.locate(ino).ok()?;
+        let r = &self.roots[root];
+        let names: Vec<&[u8]> = [&*r.parent, &*r.name]
+            .into_iter()
+            .filter(|n| !n.is_empty())
+            .chain(path.iter().map(|n| &**n))
+            .collect();
+        Some(names.join(&b'/'))
+    }
+
+    /// Tells the feed that the node `ino` is whole at its path.
+    fn tell(&self, ino: Ino, kind: Kind) {
+        if let Some(rel) = self.rel(ino) {
+            self.feed.push(Event::at(kind, rel));
+        }
+    }
+
     fn file(&self, fh: u64) -> Option<Arc<File>> {
-        self.lock().files.get(&fh).cloned()
+        self.lock().files.get(&fh).map(|(f, _)| f.clone())
     }
 
     /// Opens a file node. Appends need no `O_APPEND`: the kernel sends their offsets.
@@ -362,7 +412,8 @@ impl OutDirs {
     }
 
     pub fn open(&self, ino: Ino, flags: i32) -> Result<u64, Errno> {
-        Ok(self.keep(self.open_file(ino, flags)?))
+        let f = self.open_file(ino, flags)?;
+        Ok(self.keep(f, writes(flags).then_some(ino)))
     }
 
     /// The handle's file, or the node opened for this one request (handle 0, fuse-no-open N2).
@@ -388,7 +439,11 @@ impl OutDirs {
     }
 
     pub fn release(&self, fh: u64) {
-        self.lock().files.remove(&fh);
+        let closed = self.lock().files.remove(&fh);
+        if let Some((f, Some((ino, writing)))) = closed {
+            drop((f, writing));
+            self.tell(ino, Kind::File);
+        }
     }
 
     pub fn fsync(&self, fh: u64) -> Result<(), Errno> {

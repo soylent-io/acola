@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::*;
@@ -17,6 +17,11 @@ struct Dirs {
     events: Vec<Event>,
     /// Files the build has open for writing.
     open: Vec<Vec<u8>>,
+    /// Files that do not settle yet.
+    unsettled: Vec<Vec<u8>>,
+    /// What each file settled takes of the room, and how many were asked for.
+    size: u64,
+    settled: usize,
     /// Watches left.
     limit: Option<usize>,
 }
@@ -73,11 +78,24 @@ impl Watcher for FakeWatcher {
     }
 
     fn at_rest(&mut self, rel: &[u8]) -> bool {
-        !self.0.borrow().open.iter().any(|o| o == rel)
+        !self.busy(rel)
     }
 
     fn events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.0.borrow_mut().events)
+    }
+
+    fn busy(&self, rel: &[u8]) -> bool {
+        self.0.borrow().open.iter().any(|o| o == rel)
+    }
+
+    fn settle(&mut self, rel: &[u8], _: bool, _: &dyn Fn() -> bool) -> Result<u64, Offer> {
+        let mut dirs = self.0.borrow_mut();
+        dirs.settled += 1;
+        match dirs.unsettled.iter().any(|o| o == rel) {
+            true => Err(Offer::Again),
+            false => Ok(dirs.size),
+        }
     }
 }
 
@@ -416,27 +434,35 @@ fn an_output_directory_made_later_is_watched() {
     assert_eq!(q.waiting(), ["target/debug/app"]);
 }
 
-/// A pull through the whole: the file is on the client before the end.
+/// A directory that moved, with a file in its place by the time it is listed.
 #[test]
-fn a_pull_goes_while_the_build_runs() {
-    let work = tempfile::tempdir().unwrap();
-    let app: PathBuf = work.path().join("upper/target/debug/app");
-    std::fs::create_dir_all(app.parent().unwrap()).unwrap();
-    std::fs::write(&app, "elf").unwrap();
+fn a_file_in_a_directorys_place_loses_no_events() {
+    use crate::feed::{Fed, Feed};
+    let (t, now) = (tempfile::tempdir().unwrap(), Instant::now());
+    std::fs::write(t.path().join("d"), "").unwrap();
+    let feed = std::sync::Arc::new(Feed::open());
+    let w = Fed::new(feed.clone(), t.path().into(), t.path().into()).unwrap();
+    let mut q = Queue::new(w, scope(true, None), 0, now, &|| false);
+    feed.push(Event::Dir(b"d".to_vec()));
+    feed.push(Event::File(b"d".to_vec()));
+    q.poll(now, &|| false);
+    assert_eq!(q.waiting(), ["d"]);
+}
+
+/// Pulls `target/debug/app` of `work` with the events of `w`, looking at each time after `t`.
+fn pull_app(work: &Path, w: impl Watcher, t: Instant, at: &[u64]) -> Fake {
     let disk = FakeDisk::default();
     let mut host = Host::new(&disk, paths(), keep());
-    let mut pulls = pull::Streamed::new(work.path());
-    let (w, t) = (FakeWatcher::default(), Instant::now());
+    let mut pulls = pull::Streamed::new(work);
     let toml = r#"pull_files = ["target/debug/app"]"#;
-    let queue = Queue::new(w.clone(), scope(false, Some(toml)), 0, t, &|| false);
+    let queue = Queue::new(w, scope(false, Some(toml)), 0, t, &|| false);
     let mut s = Streamer {
         queue,
         host: &mut host,
         pulls: &mut pulls,
     };
     let (mut back, mut client) = (FakeClient::default(), Fake::default());
-    w.closed("target/debug/app");
-    for at in [0, 99, 100] {
+    for &at in at {
         assert_eq!(client.file("target/debug/app"), None);
         let bases = |_: &[u8]| Base::Unknown;
         let now = t + ms(at);
@@ -445,6 +471,148 @@ fn a_pull_goes_while_the_build_runs() {
                 .unwrap();
         }
     }
+    client
+}
+
+/// With enough on its way, a due file waits, and nothing is asked of the kernel for it.
+#[test]
+fn nothing_settles_without_room() {
+    let (disk, w, t) = (FakeDisk::default(), FakeWatcher::default(), Instant::now());
+    let mut host = Host::new(&disk, paths(), keep());
+    let mut pulls = pull::Streamed::default();
+    let queue = Queue::new(w.clone(), scope(true, None), 0, t, &|| false);
+    w.closed("f");
+    let mut s = Streamer {
+        queue,
+        host: &mut host,
+        pulls: &mut pulls,
+    };
+    s.poll(t, &|| false);
+    let (mut back, mut pull) = (FakeClient::default(), Fake::default());
+    let bases = |_: &[u8]| Base::Unknown;
+    for (room, waiting) in [(0, true), (1, false)] {
+        assert!(s.poll(t + DELAY, &|| false));
+        s.send(t + DELAY, &mut back, &mut pull, &bases, room, &|| false)
+            .unwrap();
+        assert_eq!(!s.queue.waiting().is_empty(), waiting);
+    }
+}
+
+/// What has no room yet is not asked of the kernel each time, and goes later.
+#[test]
+fn only_what_has_room_settles() {
+    let (w, t) = (FakeWatcher::default(), Instant::now());
+    let b = Build::new(&[("src/old", b"")]);
+    let files: Vec<String> = (0..9).map(|n| format!("src/f{n}")).collect();
+    for f in &files {
+        b.disk.build_write(&up(f), b"1234");
+        w.closed(f);
+    }
+    w.0.borrow_mut().size = 4;
+    let (disk, mut back) = (b.disk.clone(), b.client);
+    let mut host = Host::new(&disk, paths(), keep());
+    let mut pulls = pull::Streamed::default();
+    let queue = Queue::new(w.clone(), scope(true, None), 0, t, &|| false);
+    let mut s = Streamer {
+        queue,
+        host: &mut host,
+        pulls: &mut pulls,
+    };
+    s.poll(t, &|| false);
+    let (mut pull, bases) = (Fake::default(), |_: &[u8]| Base::Absent);
+    for n in 1..=5 {
+        let now = t + DELAY * n;
+        assert!(s.poll(now, &|| false));
+        s.send(now, &mut back, &mut pull, &bases, 8, &|| false)
+            .unwrap();
+        let sent = files.iter().filter(|f| back.get(f).is_some()).count();
+        let want = files.len().min(2 * n as usize);
+        assert_eq!((sent, w.0.borrow().settled), (want, want));
+    }
+    assert!(s.queue.waiting().is_empty());
+}
+
+/// A file open when it is due, or again by the time it is read, waits for its close, and needs no
+/// other event.
+#[test]
+fn an_open_file_waits() {
+    let app = "target/debug/app";
+    for toml in [None, Some(r#"pull_files = ["target/debug/app"]"#)] {
+        let rel = if toml.is_some() { app } else { "src/f" };
+        let work = tempfile::tempdir().unwrap();
+        let host: PathBuf = work.path().join("upper").join(app);
+        std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+        std::fs::write(&host, "elf").unwrap();
+        let (w, t) = (FakeWatcher::default(), Instant::now());
+        let b = Build::new(&[("src/old", b"")]);
+        b.disk.build_write(&up("src/f"), b"elf");
+        let (disk, mut back) = (b.disk.clone(), b.client);
+        let mut host = Host::new(&disk, paths(), keep());
+        let mut pulls = pull::Streamed::new(work.path());
+        let queue = Queue::new(w.clone(), scope(true, toml), 0, t, &|| false);
+        w.0.borrow_mut().open.push(rel.into());
+        w.closed(rel);
+        let mut s = Streamer {
+            queue,
+            host: &mut host,
+            pulls: &mut pulls,
+        };
+        s.poll(t, &|| false);
+        let mut pull = Fake::default();
+        for (n, open) in [(1, true), (2, true), (3, false)] {
+            let mut dirs = w.0.borrow_mut();
+            if n == 2 {
+                dirs.unsettled = std::mem::take(&mut dirs.open);
+            } else if n == 3 {
+                dirs.unsettled.clear();
+            }
+            drop(dirs);
+            let now = t + DELAY * n;
+            assert!(s.poll(now, &|| false));
+            let bases = |_: &[u8]| Base::Absent;
+            s.send(now, &mut back, &mut pull, &bases, 9, &|| false)
+                .unwrap();
+            let sent = back.get("src/f").is_some() || pull.file(app).is_some();
+            assert_eq!(
+                (sent, s.queue.waiting().is_empty()),
+                (!open, !open),
+                "{rel}"
+            );
+        }
+    }
+}
+
+/// A pull through the whole: the file is on the client before the end.
+#[test]
+fn a_pull_goes_while_the_build_runs() {
+    let work = tempfile::tempdir().unwrap();
+    let app: PathBuf = work.path().join("upper/target/debug/app");
+    std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+    std::fs::write(&app, "elf").unwrap();
+    let w = FakeWatcher::default();
+    w.closed("target/debug/app");
+    let client = pull_app(work.path(), w, Instant::now(), &[0, 99, 100]);
+    assert_eq!(client.file("target/debug/app"), Some(&b"elf"[..]));
+}
+
+/// The same where the agent serves the output directory, which tells of the file itself.
+#[test]
+fn a_pull_goes_from_an_output_directory_the_agent_serves() {
+    use crate::feed::{Fed, Feed};
+    let work = tempfile::tempdir().unwrap();
+    let upper = work.path().join("upper");
+    let feed = std::sync::Arc::new(Feed::open());
+    let dirs = [b"target".to_vec()];
+    let out = crate::outdirs::OutDirs::new(&upper, &dirs, feed.clone()).unwrap();
+    let root = out.root(b"", b"target").unwrap().ino;
+    let debug = out.mkdir(root, b"debug", 0o755).unwrap().ino;
+    let (app, fh) = out.create(debug, b"app", 0o755, 0).unwrap();
+    out.write(app.ino, fh, 0, b"elf").unwrap();
+    let t = Instant::now();
+    let mut w = Fed::new(feed, upper.clone(), upper).unwrap();
+    assert!(w.events().is_empty(), "still open");
+    out.release(fh);
+    let client = pull_app(work.path(), w, t, &[0, 99, 100]);
     assert_eq!(client.file("target/debug/app"), Some(&b"elf"[..]));
 }
 

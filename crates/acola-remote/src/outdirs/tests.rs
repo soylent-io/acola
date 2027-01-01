@@ -4,7 +4,7 @@ use std::os::unix::ffi::OsStrExt;
 
 fn dirs(upper: &Path, rels: &[&str]) -> OutDirs {
     let rels: Vec<Vec<u8>> = rels.iter().map(|r| r.as_bytes().to_vec()).collect();
-    OutDirs::new(upper, &rels).unwrap()
+    OutDirs::new(upper, &rels, Arc::default()).unwrap()
 }
 
 fn root(out: &OutDirs, parent: &str, name: &str) -> Ino {
@@ -151,4 +151,45 @@ fn listings_and_attributes() {
     assert_eq!(out.setattr(r, None, &set).unwrap().mode, 0o700);
     out.release(fh);
     assert_eq!(out.disk_of(f.ino), Some(t.path().join("target").as_path()));
+}
+
+#[test]
+fn the_feed_hears_of_files_closed_or_moved() {
+    use crate::feed::Fed;
+    use crate::stream::Watcher;
+    let t = tempfile::tempdir().unwrap();
+    let feed = Arc::new(Feed::open());
+    let dirs = [b"target".to_vec(), b"a/out".to_vec()];
+    let out = OutDirs::new(t.path(), &dirs, feed.clone()).unwrap();
+    let mut w = Fed::new(feed, t.path().into(), t.path().into()).unwrap();
+    let file = |p: &str| Event::File(p.into());
+    let (r, o) = (root(&out, "", "target"), root(&out, "a", "out"));
+
+    let (f, fh) = out.create(r, b"tmp", 0o644, 0).unwrap();
+    out.write(f.ino, fh, 0, b"x").unwrap();
+    assert!(w.events().is_empty() && w.open(b"target/tmp"));
+    out.release(fh);
+    assert_eq!(w.events(), [file("target/tmp")]);
+    assert!(!w.open(b"target/tmp"));
+    let fh = out.open(f.ino, libc::O_RDONLY).unwrap();
+    out.release(fh);
+    assert!(w.events().is_empty());
+
+    let d = out.mkdir(r, b"d", 0o755).unwrap();
+    out.rename(r, b"tmp", d.ino, b"app", 0).unwrap();
+    out.link(f.ino, r, b"app").unwrap();
+    out.rename(r, b"d", r, b"e", 0).unwrap();
+    let want = [
+        file("target/d/app"),
+        file("target/app"),
+        Event::Dir(b"target/e".to_vec()),
+    ];
+    assert_eq!(w.events(), want);
+
+    let (g, fh) = out.create(o, b"g", 0o644, 0).unwrap();
+    out.release(fh);
+    let fh = out.open(g.ino, libc::O_RDWR).unwrap();
+    out.unlink(o, b"g", false).unwrap();
+    out.release(fh);
+    assert_eq!(w.events(), [file("a/out/g")]);
 }

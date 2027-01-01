@@ -164,8 +164,8 @@ acola costs little more than a local disk.
   lookups of missing names itself.
 - ✅ **Parallel requests** (D9): a parallel build's requests are in flight together.
 - ✅ **Results in the background** (D13): writes complete on the host's disk, are sent back
-  while the build runs (outside the overlay mode, the default on Linux build hosts, where they
-  come back at the build's end) and applied as they arrive, each new or replaced file whole or
+  while the build runs (in the overlay mode, the default on Linux build hosts, only files are,
+  and the rest at the build's end) and applied as they arrive, each new or replaced file whole or
   absent (a file with other hard links is rewritten in place). See [exit status](docs/usage.md#use) for
   what acola returns.
 - ⏳ **Requests stay in the kernel** (D10, D28): long kernel cache timeouts for entries,

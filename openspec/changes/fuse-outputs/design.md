@@ -25,7 +25,7 @@
 - Non-Goals: replacing bind mounts or nullfs where they exist; file globs of the overlay mode
   (overlay-mode V2), which need the overlay; out-of-tree output directories (T9), which have no
   tree path; streaming `pull_files` from FUSE writes (a later change: the agent sees every write
-  and could replace inotify, pull-files P4).
+  and could replace inotify; done in pull-files P4).
 
 ## Decisions
 

@@ -375,7 +375,7 @@ impl stream::Client for Replay<'_> {
 
     fn held(&mut self, rel: &[u8]) -> io::Result<bool> {
         let a = self.attr(rel)?;
-        Ok(a.is_some_and(|a| a.nlink > 1 || self.fs.is_served(a.ino)))
+        Ok(a.is_some_and(|a| a.nlink > 1 || self.fs.is_shown(a.ino)))
     }
 
     fn taken(&mut self, rel: &[u8]) -> io::Result<Option<bool>> {
