@@ -134,6 +134,7 @@
 - A host that kills what a login leaves behind (systemd's `KillUserProcesses=yes`) or stops with
   the session (a container) removes only a part each time. The expiry still runs inside sessions.
   [v] The sweep outlives the ssh connection on a Linux host (task 3.2, 2027-01-01).
+- [v] With a deleted tree of 100,000 files reported, acola exits as fast as without (task 3.2).
 - Rejected: deleting on a thread of the session, as the expiry does. It competes with the build,
   and dies with a short one.
 - Rejected: a timer or service on the host. It needs setup, and nothing else of acola runs there
