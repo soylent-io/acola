@@ -53,13 +53,13 @@ pub(crate) fn known(disk: &dyn Disk, work: &Path) -> io::Result<Versions> {
     Ok(all)
 }
 
-/// The lines of `text` before one that is torn, as a power loss leaves the last.
+/// The whole lines of `text`: a power loss may have torn the last one of a session.
 fn parse_streamed(text: &[u8]) -> Versions {
     let mut all = Versions::new();
     let lines = text
         .split_inclusive(|&b| b == b'\n')
         .filter(|l| l.ends_with(b"\n"))
-        .map_while(|l| parse_manifest(std::str::from_utf8(l).ok()?).ok());
+        .filter_map(|l| parse_manifest(std::str::from_utf8(l).ok()?).ok());
     for (rel, e) in lines.flatten() {
         all.entry(rel).or_default().push(e);
     }
@@ -111,6 +111,8 @@ impl Streamed {
         if !lines.is_empty() {
             let log = streamed_path(&self.work);
             fs::create_dir_all(log.parent().unwrap_or(Path::new(".")))?;
+            // A line of its own, should the last one be torn.
+            lines.insert(0, b'\n');
             RealDisk.append(&log, &lines)?;
         }
         for (rel, offer, stamp) in ready {

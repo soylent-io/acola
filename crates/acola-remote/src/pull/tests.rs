@@ -783,3 +783,19 @@ fn a_log_another_session_added_to_stays() {
             .contains_key(&b"t"[..])
     );
 }
+
+/// What is streamed after a power loss tore the log's last line is known all the same.
+#[test]
+fn a_torn_line_hides_no_later_one() {
+    let h = Host::new(&["target"]);
+    h.write("target/debug/app", "elf", 0o755);
+    let rules = h.rules(CARGO);
+    let log = streamed_path(h.work.path());
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, b"F 493 3").unwrap();
+    let mut s = Streamed::new(h.work.path());
+    let mut c = Fake::default();
+    h.stream(&mut s, &rules, &mut c, &["target/debug/app"]);
+    let known = known(&RealDisk, h.work.path()).unwrap();
+    assert!(known.contains_key(&b"target/debug/app"[..]));
+}
