@@ -364,6 +364,11 @@ Where the first implementation differs from V1–V12; the decisions above stand 
     the same before and after the copy, so a torn file never goes out. The ctime at that moment is
     in the journal: a file whose ctime moved since is sent again at the end, whatever its size and
     mtime say.
+  - A file there when its directory is first listed may still be open. On Linux a read lease tells
+    (`F_SETLEASE`, refused while the file is open for writing): one that is waits for its close.
+    FreeBSD has nothing as cheap, so there such a file waits for a later close or move, or the end:
+    any file there within 50 ms of its directory's making, or of the build's first write to a
+    directory of the client's, which makes it in the upper layer.
   - What streaming adds to the lower layer is hidden from the kernel (`Node::veiled`): a new file
     the build removes leaves no whiteout, and would show through from below.
   - Such a file, and a directory made for it, goes on the client at the end, or at the next start
@@ -389,6 +394,11 @@ Where the first implementation differs from V1–V12; the decisions above stand 
   - So files moved into place are streamed, and files written again or held open past the
     watcher's next look (50 ms), as the look at a `CREATE` is such a lookup. A new file closed
     before it goes at the end. A missed close is never a wrong result: the end compares ctimes.
+  - A directory that holds a whiteout cannot be watched: from the 15.2 source,
+    `vn_inotify_add_watch` looks up every entry and gives up with ENOENT at one it does not find.
+    So where the build removed something within 50 ms of its first write to a directory, what it
+    puts there later goes at the end. [v] on the same host. An entry removed during that walk
+    fails it too, in any mode: the agent tries again.
   - Not done: sending a file some time after its `CREATE` without a close (it can go half
     written). Alternatives with a cost: one line in `unionfs_create` (and its module on each
     host) that sets `MAKEENTRY` where the upper directory is watched, after which this code

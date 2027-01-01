@@ -28,6 +28,9 @@ impl Watcher for Inotify {
     fn changed(&mut self, _: &[u8]) -> io::Result<i64> {
         unreachable!()
     }
+    fn at_rest(&mut self, _: &[u8]) -> bool {
+        unreachable!()
+    }
     fn events(&mut self) -> Vec<Event> {
         unreachable!()
     }

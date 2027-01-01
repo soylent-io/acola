@@ -15,6 +15,8 @@ struct Dirs {
     entries: BTreeMap<Vec<u8>, Vec<Entry>>,
     watched: Vec<String>,
     events: Vec<Event>,
+    /// Files the build has open for writing.
+    open: Vec<Vec<u8>>,
     /// Watches left.
     limit: Option<usize>,
 }
@@ -68,6 +70,10 @@ impl Watcher for FakeWatcher {
         let (dir, name) = crate::fs::split_path(rel);
         let d = self.0.borrow();
         Ok(d.entries[dir].iter().find(|e| e.0 == name).unwrap().2)
+    }
+
+    fn at_rest(&mut self, rel: &[u8]) -> bool {
+        !self.0.borrow().open.iter().any(|o| o == rel)
     }
 
     fn events(&mut self) -> Vec<Event> {
@@ -307,6 +313,25 @@ fn a_new_directory_is_watched_then_listed() {
     q.poll(t, &|| false);
     assert_eq!(w.watched(), ["new", "new/sub"]);
     assert_eq!(q.waiting(), ["fresh", "new/a", "new/sub/b"]);
+}
+
+#[test]
+fn a_listed_file_open_for_writing_waits_for_its_close() {
+    let w = FakeWatcher::default();
+    w.entry("", "held", false, 50);
+    w.entry("d", "held", false, 50);
+    w.entry("d", "done", false, 50);
+    w.0.borrow_mut().open = vec![b"held".to_vec(), b"d/held".to_vec()];
+    let t = Instant::now();
+    let mut q = Queue::new(w.clone(), scope(true, None), 50, t, &|| false);
+    assert!(q.waiting().is_empty());
+    w.event(Event::Dir(b"d".to_vec()));
+    q.poll(t, &|| false);
+    assert_eq!(q.waiting(), ["d/done"]);
+    w.closed("held");
+    w.closed("d/held");
+    q.poll(t, &|| false);
+    assert_eq!(q.waiting(), ["d/done", "d/held", "held"]);
 }
 
 #[test]

@@ -279,8 +279,9 @@ What comes back from the host is applied at its own path, as if the build had ru
 - An entry without `!` that names nothing kept on the host is warned of. Symlinks come back as
   symlinks.
 - On a Linux or FreeBSD build host a file comes back about 100 ms after the build closed it or
-  moved it into place, and again when the build writes it again (in the overlay mode on FreeBSD
-  only some files do, see Overlay mode); on macOS once the build has exited. What is
+  moved it into place, and again when the build writes it again (on FreeBSD one
+  written within a moment of its directory's making waits for the build's exit; for the overlay
+  mode there see below); on macOS once the build has exited. What is
   missing then, and every removal, follows the build's exit (a signal stops this between files;
   the next build pulls the rest and does the removals). Files are applied as any other result: a local file changed during the build is kept and the build's goes beside it (exit 70). A file
   the client already has with the same size, mtime and permissions is not sent again.
@@ -301,7 +302,8 @@ it off. The build's writes go to the host's disk. On a Linux or FreeBSD host a f
 after the build closed it or moved it into place, while the build runs; the rest comes back when
 the build ends: deletions, symlinks, hard links, changes of mode only, and files of the tree that
 the build also read. On FreeBSD a new file the build writes in place within a moment, without
-moving it, also waits for the end: `unionfs` does not report its close. What stays on the host can be file globs as well as directories:
+moving it, also waits for the end: `unionfs` does not report its close.
+So do files written or moved into a directory within a moment of the build's first write to it. What stays on the host can be file globs as well as directories:
 
 ```toml
 pull_files = ["!target/", "!**/*.o"]

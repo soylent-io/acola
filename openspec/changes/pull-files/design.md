@@ -297,6 +297,9 @@ pull_files = ["**/target/*.jar"]
     directory. So the agent looks at each directory through the mount after it watches it and
     before it lists it: then every close is reported. It does so on a thread of its own, for at
     most 1 s: the agent itself serves the path to the mount.
+  - A file made in a directory before the agent watches it (a 50 ms tick at most) is the end's,
+    unless it is closed or moved again: FreeBSD does not tell cheaply whether it is still open
+    (overlay-mode, Streaming).
   - A rename raises its events twice, and a write to a file with other names an event for each
     name; both are harmless.
   - A full queue (`vfs.inotify.max_queued_events`, 16384) gives `IN_Q_OVERFLOW`; no instance left

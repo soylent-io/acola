@@ -66,18 +66,12 @@ local tree is what the next build sees.
 ### Requirement: Files come back while the build runs
 On a Linux build host a new or rewritten file SHALL come back 100 ms after its last close or move,
 before the build ends, unless the kernel has read the client's version of it, it has other names,
-or the client changed it. On a FreeBSD build host the same SHALL hold for a file moved into place;
-a new file written in place MAY come back at the build's end. What did not come back during the build, and what changed since, SHALL
+or the client changed it. What did not come back during the build, and what changed since, SHALL
 come back at its end.
 
 #### Scenario: Before the build exits
 - **WHEN** a build on a Linux build host writes a file and then sleeps 5 s before it exits
 - **THEN** the file is in the local tree before the build exits
-
-#### Scenario: Moved into place on FreeBSD
-- **WHEN** a build in the mode on a FreeBSD build host writes a file, renames it and then sleeps
-  5 s before it exits
-- **THEN** the file is in the local tree under its new name before the build exits
 
 #### Scenario: Written again
 - **WHEN** the build writes a file again after it came back, with the same size and mtime
@@ -92,6 +86,25 @@ come back at its end.
 #### Scenario: Watcher overflow
 - **WHEN** the watcher overflows during a build
 - **THEN** every result still arrives before acola exits, with the build's last content
+
+### Requirement: Files moved into place come back during a build on FreeBSD
+On a FreeBSD build host a file moved into place SHALL come back as on a Linux one. A file written
+in place, and what the build puts in a directory within a moment of its first write there, or
+after it removed something from it in that moment, MAY come back at the build's end.
+
+#### Scenario: Moved into place on FreeBSD
+- **WHEN** a build in the mode on a FreeBSD build host writes a file to a directory, and 1 s later
+  another that it renames there, and then sleeps 5 s before it exits
+- **THEN** the file is in the local tree under its new name before the build exits
+
+### Requirement: A file open when its directory is listed waits
+A file that is open for writing when the agent first lists its directory SHALL NOT come back
+before its close.
+
+#### Scenario: Open when its directory is listed
+- **WHEN** the build makes a directory and a file in it at once, and keeps the file open for
+  writing for 2 s
+- **THEN** the local tree never has the file with less than its content at the close
 
 ### Requirement: Local edits during an overlay build
 In the overlay mode acola SHALL keep the lower layer as the kernel first cached it while the

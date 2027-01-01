@@ -44,7 +44,8 @@ files: the files not yet sent and the removals not yet made SHALL wait for the n
 
 #### Scenario: Before the build exits
 - **WHEN** a build on a Linux or FreeBSD build host writes a pulled file and then sleeps 5 s before it exits
-- **THEN** the file is in the local tree before the build exits
+- **THEN** the file is in the local tree before the build exits; on FreeBSD one written within a
+  moment of its directory's making MAY come back at its end
 
 #### Scenario: Ctrl-C
 - **WHEN** the user presses Ctrl-C once during the build, copy-back or the pull, and builds

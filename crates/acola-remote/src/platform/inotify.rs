@@ -26,6 +26,9 @@ const MASK: u32 = sys::IN_CLOSE_WRITE
     | sys::IN_ONLYDIR
     | sys::IN_DONT_FOLLOW
     | sys::IN_EXCL_UNLINK;
+/// FreeBSD looks every entry of a directory up before it watches it, and fails with ENOENT when
+/// one is gone by then, or is a whiteout.
+const WATCH_TRIES: u32 = if cfg!(target_os = "freebsd") { 10 } else { 1 };
 /// An event without its name.
 const HEAD: usize = size_of::<sys::inotify_event>();
 
@@ -106,9 +109,17 @@ impl Inotify {
 
 impl Watcher for Inotify {
     fn watch(&mut self, dir: &[u8]) -> io::Result<()> {
-        let p = c(&self.path(dir))?;
-        // SAFETY: a valid descriptor and C string.
-        let wd = cvt(unsafe { sys::inotify_add_watch(self.file.as_raw_fd(), p.as_ptr(), MASK) })?;
+        let path = self.path(dir);
+        let p = c(&path)?;
+        let mut tries = WATCH_TRIES;
+        let wd = loop {
+            tries -= 1;
+            // SAFETY: a valid descriptor and C string.
+            match cvt(unsafe { sys::inotify_add_watch(self.file.as_raw_fd(), p.as_ptr(), MASK) }) {
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) && tries > 0 && path.is_dir() => {}
+                r => break r?,
+            }
+        };
         self.dirs.insert(wd, dir.to_vec());
         #[cfg(target_os = "freebsd")]
         if let Some((mount, looker)) = &mut self.mount {
@@ -132,6 +143,31 @@ impl Watcher for Inotify {
 
     fn changed(&mut self, rel: &[u8]) -> io::Result<i64> {
         Ok(Stamp::of(&self.look_up(rel)?).ctime)
+    }
+
+    /// A read lease is refused while the file is open for writing. Held for a moment: an open for
+    /// writing meanwhile waits for its end.
+    #[cfg(target_os = "linux")]
+    fn at_rest(&mut self, rel: &[u8]) -> bool {
+        use std::os::unix::fs::OpenOptionsExt;
+        /// Not in `libc` for every target.
+        const F_SETSIG: libc::c_int = 10;
+        let f = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.path(rel));
+        // SAFETY: a valid descriptor, which ends the lease when it is closed. The signal of that
+        // open, SIGIO by default, would end the agent: SIGURG is ignored.
+        f.is_ok_and(|f| unsafe {
+            libc::fcntl(f.as_raw_fd(), F_SETSIG, libc::SIGURG) == 0
+                && libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) == 0
+        })
+    }
+
+    /// FreeBSD does not tell: a later close or move does, or the end sends the file.
+    #[cfg(target_os = "freebsd")]
+    fn at_rest(&mut self, _: &[u8]) -> bool {
+        false
     }
 
     fn events(&mut self) -> Vec<Event> {
@@ -206,6 +242,68 @@ mod tests {
         fs::remove_dir_all(root.join("e")).unwrap();
         assert!(w.events().is_empty());
         assert!(w.watch(b"e").is_err());
+    }
+
+    /// Also while a build opens the file for writing again and again: neither it nor the agent is
+    /// disturbed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_open_for_writing_is_not_at_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f");
+        let mut w = Inotify::new(dir.path().into()).unwrap();
+        // A process another test starts meanwhile has the file open too, until its exec.
+        let rests = |w: &mut Inotify| {
+            (0..500).any(|_| {
+                w.at_rest(b"f") || {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    false
+                }
+            })
+        };
+        let held = File::create(&p).unwrap();
+        assert!(!w.at_rest(b"f"));
+        drop(held);
+        assert!(rests(&mut w));
+        let _read = File::open(&p).unwrap();
+        assert!(rests(&mut w));
+        assert!(!w.at_rest(b"gone"));
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                for _ in 0..2000 {
+                    File::options().append(true).open(&p).unwrap();
+                }
+            });
+            while !writer.is_finished() {
+                w.at_rest(b"f");
+            }
+        });
+        assert!(rests(&mut w));
+    }
+
+    /// A build makes and removes files in the directory meanwhile.
+    #[test]
+    fn a_busy_directory_is_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let busy = std::sync::atomic::AtomicBool::new(true);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while busy.load(std::sync::atomic::Ordering::Relaxed) {
+                    for n in 0..8 {
+                        fs::write(dir.path().join(n.to_string()), "").unwrap();
+                    }
+                    for n in 0..8 {
+                        fs::remove_file(dir.path().join(n.to_string())).unwrap();
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            });
+            let failed = (0..200)
+                .filter(|_| (Inotify::new(dir.path().into()).unwrap().watch(b"")).is_err())
+                .count();
+            busy.store(false, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(failed, 0);
+        });
     }
 
     /// More events than the kernel's queue holds: some are lost, and it says so.

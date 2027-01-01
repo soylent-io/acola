@@ -112,6 +112,8 @@ pub trait Watcher {
     fn list(&mut self, dir: &[u8]) -> io::Result<Vec<(Vec<u8>, bool)>>;
     /// When the file `rel` changed last (ctime).
     fn changed(&mut self, rel: &[u8]) -> io::Result<i64>;
+    /// Whether nothing has the file `rel` open for writing; false where that cannot be told.
+    fn at_rest(&mut self, rel: &[u8]) -> bool;
     /// What happened since the last call, in order.
     fn events(&mut self) -> Vec<Event>;
 }
@@ -185,7 +187,7 @@ impl<W: Watcher> Queue<W> {
     }
 
     /// Watches `dir` and the directories below it. Each is listed once it is watched: what was
-    /// made in it before raised no event.
+    /// made in it before raised no event. A file still being written raises one when it is closed.
     fn add(&mut self, dir: Vec<u8>, since: Option<i64>, now: Instant, stop: &dyn Fn() -> bool) {
         let mut dirs = vec![dir];
         while let Some(dir) = dirs.pop() {
@@ -210,6 +212,7 @@ impl<W: Watcher> Queue<W> {
                     dirs.push(rel);
                 } else if let Some(route) = self.scope.route(&rel)
                     && since.is_none_or(|t| w.changed(&rel).is_ok_and(|c| c >= t))
+                    && w.at_rest(&rel)
                 {
                     found.push((rel, route));
                 }
