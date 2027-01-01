@@ -2797,7 +2797,8 @@ fn a_delta_end_before_its_signature_ends_the_upload() {
 mod git_index {
     use super::*;
     use crate::git_index::tests::{T as TIME, index};
-    use crate::git_index::{INO, Index, be32};
+    use crate::git_index::{INO, Index};
+    use acola_proto::git_index::be32;
 
     fn entry(name: &'static [u8], node: u64, kind: Kind, size: u64, ctime: i64) -> Entry<'static> {
         Entry {

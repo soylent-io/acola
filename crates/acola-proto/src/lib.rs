@@ -15,6 +15,7 @@ mod frame;
 #[cfg(any(test, feature = "arbitrary"))]
 pub mod fuzz;
 pub mod git;
+pub mod git_index;
 pub mod hello;
 mod message;
 mod messages;

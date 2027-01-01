@@ -1,29 +1,15 @@
 //! Git's index as the build reads it (change git-index): entries that match the client's file
 //! get the inode and owner the mount shows, so git finds unchanged files unchanged.
 
-use std::ops::Range;
-
+use acola_proto::git_index::{Entry, STAT, be32, entries};
 use aws_lc_rs::digest::{Algorithm, SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
 
-const HEADER: usize = 12;
-/// An entry's fields before the object id: ctime, mtime (seconds and nanoseconds), device,
-/// inode, mode, uid, gid and size, 4 bytes each.
-const STAT: usize = 40;
 const CTIME: usize = 0;
 const MTIME: usize = 8;
 pub(crate) const INO: usize = 20;
 const UID: usize = 28;
 const GID: usize = 32;
 const SIZE: usize = 36;
-/// Two more bytes of flags follow (version 3 and later).
-const EXTENDED: u16 = 0x4000;
-const NAME_MASK: u16 = 0x0fff;
-/// No file has a longer path: Linux's PATH_MAX.
-const PATH_LEN: usize = 4096;
-
-pub(crate) fn be32(b: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes(b[at..at + 4].try_into().expect("4 bytes"))
-}
 
 /// A tracked file as the mount shows it, and its inode on the client.
 #[derive(Debug, Clone, Copy)]
@@ -33,14 +19,6 @@ pub struct Shown {
     pub size: u64,
     pub mtime: i64,
     pub ctime: i64,
-}
-
-/// Where an entry starts. Its path is the one before it without its last `strip` bytes, then
-/// the bytes at `suffix`.
-struct Entry {
-    at: usize,
-    strip: usize,
-    suffix: Range<usize>,
 }
 
 /// User and group.
@@ -74,7 +52,7 @@ impl Index {
             if !skipped && digest(hash, b).as_ref() != sum {
                 continue;
             }
-            let Some(entries) = entries(b, hash.output_len()) else {
+            let Some(entries) = entries(b, hash.output_len(), false) else {
                 continue;
             };
             if !skipped {
@@ -174,96 +152,6 @@ impl Index {
     }
 }
 
-impl Entry {
-    /// Turns the path of the entry before into this one's.
-    fn path(&self, bytes: &[u8], path: &mut Vec<u8>) {
-        path.truncate(path.len() - self.strip);
-        path.extend_from_slice(&bytes[self.suffix.clone()]);
-    }
-}
-
-/// The entries of an index without its checksum, whose object ids have `id` bytes.
-fn entries(b: &[u8], id: usize) -> Option<Vec<Entry>> {
-    if b.len() < HEADER || !b.starts_with(b"DIRC") {
-        return None;
-    }
-    let version = be32(b, 4);
-    if !(2..=4).contains(&version) {
-        return None;
-    }
-    let fixed = STAT + id + 2;
-    let count = be32(b, 8) as usize;
-    if count > b.len() / fixed {
-        return None;
-    }
-    let mut entries = Vec::with_capacity(count);
-    let mut at = HEADER;
-    // The length of the path before.
-    let mut before = 0;
-    for _ in 0..count {
-        let e = b.get(at..)?;
-        let flags = u16::from_be_bytes([*e.get(fixed - 2)?, *e.get(fixed - 1)?]);
-        let extended = flags & EXTENDED != 0;
-        if extended && version == 2 {
-            return None;
-        }
-        let mut name = fixed + if extended { 2 } else { 0 };
-        let strip = if version == 4 {
-            let (strip, n) = varint(e.get(name..)?)?;
-            name += n;
-            strip
-        } else {
-            before
-        };
-        let suffix = e.get(name..)?.iter().position(|&b| b == 0)?;
-        let len = before.checked_sub(strip)? + suffix;
-        if !(1..=PATH_LEN).contains(&len)
-            || usize::from(flags & NAME_MASK) != len.min(usize::from(NAME_MASK))
-        {
-            return None;
-        }
-        before = len;
-        let used = name + suffix;
-        // Versions 2 and 3 pad with 1 to 8 NULs to a multiple of 8.
-        let padded = if version == 4 {
-            used + 1
-        } else {
-            (used + 8) & !7
-        };
-        if e.get(used..padded)?.iter().any(|&b| b != 0) {
-            return None;
-        }
-        entries.push(Entry {
-            at,
-            strip,
-            suffix: at + name..at + used,
-        });
-        at += padded;
-    }
-    // Extensions: one whose signature starts with a small letter changes what entries mean.
-    while at < b.len() {
-        let head = b.get(at..at + 8)?;
-        if !head[0].is_ascii_uppercase() {
-            return None;
-        }
-        at = (at + 8).checked_add(be32(head, 4) as usize)?;
-    }
-    (at == b.len()).then_some(entries)
-}
-
-/// Git's offset varint, and its length.
-fn varint(b: &[u8]) -> Option<(usize, usize)> {
-    let mut v = 0usize;
-    for (i, &c) in b.iter().enumerate() {
-        v = v.checked_mul(128)?.checked_add(usize::from(c & 127))?;
-        if c & 128 == 0 {
-            return Some((v, i + 1));
-        }
-        v = v.checked_add(1)?;
-    }
-    None
-}
-
 /// The entry records the file as it is on the client now, with the inode `ino`.
 fn matches(e: &[u8], s: &Shown, ino: u64) -> bool {
     let time = |at: usize, ns: i64| {
@@ -283,6 +171,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::git::test_server::{git, has};
+    use acola_proto::git_index::{EXTENDED, HEADER, PATH_LEN};
 
     const SHA1_LEN: usize = 20;
     /// An entry up to its path, version 2 with SHA-1.

@@ -10,7 +10,101 @@ pub fn from_wire(linux: u32) -> i32 {
     imp::from_wire(linux)
 }
 
-#[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
+#[cfg(windows)]
+use windows as imp;
+
+/// Win32 error codes.
+#[cfg(any(windows, test))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "used on Windows; tested everywhere")
+)]
+mod windows {
+    /// (Win32, Linux). Where several have one Linux number, the first is the one `from_wire` gives.
+    pub(super) const TABLE: &[(i32, u32)] = &[
+        // ERROR_PRIVILEGE_NOT_HELD.
+        (1314, 1),
+        // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_INVALID_NAME, ERROR_BAD_PATHNAME,
+        // ERROR_DELETE_PENDING.
+        (2, 2),
+        (3, 2),
+        (123, 2),
+        (161, 2),
+        (303, 2),
+        // ERROR_IO_DEVICE, ERROR_CRC, ERROR_GEN_FAILURE.
+        (1117, 5),
+        (23, 5),
+        (31, 5),
+        // ERROR_RETRY.
+        (1237, 11),
+        // ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, ERROR_NO_SYSTEM_RESOURCES.
+        (8, 12),
+        (14, 12),
+        (1450, 12),
+        // ERROR_ACCESS_DENIED.
+        (5, 13),
+        // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_BUSY, ERROR_USER_MAPPED_FILE.
+        (32, 16),
+        (33, 16),
+        (170, 16),
+        (1224, 16),
+        // ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS.
+        (183, 17),
+        (80, 17),
+        // ERROR_NOT_SAME_DEVICE.
+        (17, 18),
+        // ERROR_DIRECTORY.
+        (267, 20),
+        // ERROR_DIRECTORY_NOT_SUPPORTED.
+        (336, 21),
+        // ERROR_INVALID_PARAMETER.
+        (87, 22),
+        // ERROR_TOO_MANY_OPEN_FILES.
+        (4, 24),
+        // ERROR_FILE_TOO_LARGE.
+        (223, 27),
+        // ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL.
+        (112, 28),
+        (39, 28),
+        // ERROR_WRITE_PROTECT.
+        (19, 30),
+        // ERROR_TOO_MANY_LINKS.
+        (1142, 31),
+        // ERROR_NO_DATA, ERROR_BROKEN_PIPE.
+        (232, 32),
+        (109, 32),
+        // ERROR_FILENAME_EXCED_RANGE.
+        (206, 36),
+        // ERROR_DIR_NOT_EMPTY.
+        (145, 39),
+        // ERROR_REPARSE_POINT_ENCOUNTERED, ERROR_CANT_RESOLVE_FILENAME.
+        (4395, 40),
+        (1921, 40),
+        // ERROR_ARITHMETIC_OVERFLOW.
+        (534, 75),
+        // ERROR_NOT_SUPPORTED, ERROR_INVALID_FUNCTION.
+        (50, 95),
+        (1, 95),
+        // ERROR_FILE_INVALID.
+        (1006, 116),
+        // ERROR_DISK_QUOTA_EXCEEDED.
+        (1295, 122),
+    ];
+
+    const EIO: (i32, u32) = (1117, 5);
+
+    pub fn to_wire(host: i32) -> u32 {
+        let found = TABLE.iter().find(|&&(h, _)| h == host);
+        found.unwrap_or(&EIO).1
+    }
+
+    pub fn from_wire(linux: u32) -> i32 {
+        let found = TABLE.iter().find(|&&(_, l)| l == linux);
+        found.unwrap_or(&EIO).0
+    }
+}
+
+#[cfg(not(any(windows, target_os = "freebsd", target_os = "macos")))]
 mod imp {
     pub fn to_wire(host: i32) -> u32 {
         host as u32
@@ -103,6 +197,17 @@ mod imp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn win32_codes_convert_both_ways() {
+        for &(h, l) in windows::TABLE {
+            assert_eq!(windows::to_wire(h), l, "{h}");
+            assert_eq!(windows::to_wire(windows::from_wire(l)), l, "{l}");
+        }
+        assert_eq!(windows::to_wire(9999), 5);
+        assert_eq!(windows::from_wire(200), 1117);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn low_numbers_are_kept() {
         for e in [1, 2, 13, 17, 20, 21, 22, 28, 34] {
