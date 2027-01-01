@@ -7,7 +7,16 @@ acola runs a build on a remote Unix host with FUSE against the source tree on th
 1. Implement.
 2. `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` must pass; `openspec validate --all --strict` must pass; the smoke suite runs as `openspec/config.yaml` says.
 3. Simplify the change's code (reuse, clarity, efficiency); re-run the tests.
-4. Review the diff for bugs, fix every real finding, re-run the tests. Repeat until a review finds no new real findings, for at most 5 rounds; if real findings remain after round 5, ask the maintainer whether to run more rounds. A finding already examined and rejected as not real, with the reason recorded in the session report, does not count again.
+4. Review the diff for bugs, without a limit on the number of findings, fix every real finding, re-run the tests. Repeat until a review finds no new real findings, for at most 5 rounds; if real findings remain after round 5, ask the maintainer whether to run more rounds. A finding already examined and rejected as not real, with the reason recorded in the session report, does not count again.
+
+## Writing style
+
+- Keep commit messages, PR descriptions and code comments short and precise.
+
+## Build hosts
+
+- Builds and tests run on the development host (`openspec/config.yaml` says which hosts are which).
+- The builder VM is for benchmarks and performance gates only: never run other builds or tests there.
 
 ## Public repository
 

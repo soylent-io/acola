@@ -2,7 +2,7 @@
 
 # Claude Code
 
-- Workflow simplify step: `/simplify`. Review step: `/code-review medium --max-findings 32`.
+- Workflow simplify step: `/simplify`. Review step: `/code-review medium --max-findings all`.
 - Start each larger change in a fresh session, or `/compact` between changes.
 
 ## Subagent models
