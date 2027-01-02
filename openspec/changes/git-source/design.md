@@ -84,6 +84,10 @@
   file unchanged since is not sent again; a file sent earlier and now gone is deleted on the
   client. Both are checked against the client's version first; one changed there is kept and
   the build's set aside, as today.
+- Until the client has confirmed a build's results (BYE), it may have the version before or the
+  new one: `checkout.sent.log` beside the manifest holds both from before the sending, and the
+  next build takes either for acola's. A file not sent, after a signal or a failure, keeps its
+  entry.
 - Unlike a local tree's results, they stay on the host too: the next build needs them.
 - They go through the write path of the client's tree, as pulls do (`replay.rs`). [v] It works
   without a FUSE mount: the agent's file system serves the walk's stats and writes over the link

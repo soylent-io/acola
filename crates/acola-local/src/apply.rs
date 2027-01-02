@@ -370,6 +370,10 @@ pub struct Applier {
     /// Content id → the pending file it belongs to.
     owners: HashMap<u64, NodeRef>,
     uploads: HashMap<u64, Upload>,
+    /// The file whose CLOSE_WRITE was the last operation applied: its times come with the next
+    /// one, and it is put in place with them, so a client killed in between leaves no file with
+    /// another time than the build host's record of it. At the end it counts as not arrived.
+    closed: Option<NodeRef>,
     /// Content of files removed before it arrived: its WDATA is dropped.
     dropped: HashSet<u64>,
     /// Content whose upload failed before its CLOSE_WRITE: the failure, reported with it.
@@ -427,6 +431,7 @@ impl Applier {
             in_place: HashMap::new(),
             owners: HashMap::new(),
             uploads: HashMap::new(),
+            closed: None,
             dropped: HashSet::new(),
             broken: HashMap::new(),
             failures: Vec::new(),
@@ -531,8 +536,23 @@ impl Applier {
         {
             self.next_seq += 1;
             let seq = op.seq;
+            let times =
+                matches!(op.kind, OpKind::SetAttr { object, .. } if Some(object) == self.closed);
+            if !times {
+                self.place_closed();
+            }
             let result = self.apply(op);
             self.report_fail(seq, result);
+            if times {
+                self.place_closed();
+            }
+        }
+    }
+
+    /// Puts a file that waited for its times in place, if its content is there.
+    fn place_closed(&mut self) {
+        if let Some(obj) = self.closed.take() {
+            self.try_place(obj);
         }
     }
 
@@ -1502,6 +1522,7 @@ impl Applier {
         hash: Option<[u8; 32]>,
         delta: bool,
     ) -> Step {
+        self.closed = Some(object);
         let r = self.take_content(object, content, hash, delta);
         if r.is_err() {
             // Nothing will place its data: what came is removed, and what comes is ignored
@@ -1683,6 +1704,9 @@ impl Applier {
 
     /// Puts a pending file in place once all its content is there.
     fn try_place(&mut self, obj: NodeRef) {
+        if self.closed == Some(obj) {
+            return;
+        }
         let Some(c) = self.pending.get(&obj).and_then(|p| p.content) else {
             return;
         };

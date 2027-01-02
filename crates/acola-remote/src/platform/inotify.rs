@@ -213,6 +213,19 @@ mod tests {
         (out.status.success()).then(|| String::from_utf8(out.stdout).unwrap())
     }
 
+    /// The next events, waited for: a process another test starts meanwhile has a written file
+    /// open too, until its exec, and the close comes then.
+    pub(super) fn next(w: &mut Inotify) -> Vec<Event> {
+        for _ in 0..1000 {
+            let e = w.events();
+            if !e.is_empty() {
+                return e;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Vec::new()
+    }
+
     /// The kernel's own events, for what builds do.
     #[test]
     fn inotify_reports_what_builds_do() {
@@ -225,21 +238,21 @@ mod tests {
         let file = |p: &str| Event::File(p.into());
 
         fs::write(root.join("d/f"), "x").unwrap();
-        assert_eq!(w.events(), [file("d/f")]);
+        assert_eq!(next(&mut w), [file("d/f")]);
         fs::rename(root.join("d/f"), root.join("g")).unwrap();
-        assert_eq!(w.events(), [file("g")]);
+        assert_eq!(next(&mut w), [file("g")]);
         fs::hard_link(root.join("g"), root.join("d/h")).unwrap();
-        assert_eq!(w.events(), [file("d/h")]);
+        assert_eq!(next(&mut w), [file("d/h")]);
         fs::read(root.join("g")).unwrap();
         assert!(w.events().is_empty());
 
         // A watched directory renamed: watched again, it reports under its new path.
         fs::rename(root.join("d"), root.join("e")).unwrap();
-        assert_eq!(w.events(), [Event::Dir(b"e".to_vec())]);
+        assert_eq!(next(&mut w), [Event::Dir(b"e".to_vec())]);
         w.watch(b"e").unwrap();
         fs::write(root.join("e/h"), "y").unwrap();
         // FreeBSD reports its other name too.
-        assert!(w.events().contains(&file("e/h")));
+        assert!(next(&mut w).contains(&file("e/h")));
         assert_eq!(w.list(b"e").unwrap(), [(b"h".to_vec(), false)]);
         assert!(w.changed(b"e/h").unwrap() > 0);
 
@@ -253,7 +266,7 @@ mod tests {
         }
         w.events();
         fs::write(root.join("e/x/f"), "x").unwrap();
-        assert_eq!(w.events(), [file("e/x/f")]);
+        assert_eq!(next(&mut w), [file("e/x/f")]);
 
         fs::remove_dir_all(root.join("e")).unwrap();
         assert!(w.events().is_empty());

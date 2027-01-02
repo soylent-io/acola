@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use acola_tools::PullRules;
 
-use super::{CHECKOUT, Git, SENT};
+use super::{CHECKOUT, Git, SENT, SENT_LOG};
+use crate::overlay::not_found_ok;
 use crate::pull::{self, Client, Counts, Entry};
 
 /// Paths of git's `-z` output.
@@ -118,6 +119,11 @@ fn result(
     Ok(comes_back.then_some(Found::File(entry)))
 }
 
+/// The client has every result of the last [`send`]: the manifest alone says what it has.
+pub fn confirmed(work: &Path) -> io::Result<()> {
+    not_found_ok(std::fs::remove_file(work.join(SENT_LOG)))
+}
+
 /// Sends the results of the checkout under `work` to `client`, as pulls go (G5).
 pub fn send(
     git: &Git,
@@ -134,7 +140,11 @@ pub fn send(
         warn(w);
     })?;
     let scope = pull::Checkout { dir: &dir };
-    let mut counts = pull::sync(&scope, &work.join(SENT), found, &[], client, warn, stop);
+    let record = pull::Record {
+        manifest: &work.join(SENT),
+        log: &work.join(SENT_LOG),
+    };
+    let mut counts = pull::sync(&scope, record, found, &[], client, warn, stop);
     counts.failed += unread;
     Ok(counts)
 }

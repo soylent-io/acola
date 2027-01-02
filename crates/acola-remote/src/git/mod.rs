@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 use cred::{Askpass, Credential};
 
 use crate::lanes::private_dir;
+use crate::overlay::not_found_ok;
 use crate::workdir::lock_at;
 
 /// Caches and refs unused this long go (G3).
@@ -30,6 +31,8 @@ pub const MAX_AGE: Duration = crate::workdir::MAX_AGE;
 pub const CHECKOUT: &str = "checkout";
 /// What came back from the checkout, below a tree's host directory (G5).
 pub const SENT: &str = "checkout.sent";
+/// Versions the client may have instead, until it has confirmed a build's results.
+pub const SENT_LOG: &str = "checkout.sent.log";
 /// The tree's repository and commit: `CACHE-NAME HASH`, below its host directory.
 const USES: &str = "git-commit";
 /// Each cached commit's last use, by hash, below its cache.
@@ -692,7 +695,7 @@ fn checkout(git: &Git, cache: &Cache, work: &Path, url: &str, hash: &str) -> Res
             .unwrap_or_default();
         if origin.trim_ascii() != url.as_bytes() {
             fs::remove_dir_all(&dir).map_err(err)?;
-            let _ = fs::remove_file(work.join(SENT));
+            let _ = forget_sent(work);
         }
     }
     // Under the tree's lock: a lock file is a killed git's.
@@ -824,10 +827,13 @@ pub fn drop_outputs(git: &Git, work: &Path) -> io::Result<bool> {
     }
     git.out(&dir, &["clean", "-q", "-ffdx"])
         .map_err(io::Error::other)?;
-    match fs::remove_file(work.join(SENT)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(true),
-    }
+    forget_sent(work).map(|()| true)
+}
+
+/// Removes the record of what came back.
+fn forget_sent(work: &Path) -> io::Result<()> {
+    not_found_ok(fs::remove_file(work.join(SENT)))?;
+    not_found_ok(fs::remove_file(work.join(SENT_LOG)))
 }
 
 #[cfg(test)]

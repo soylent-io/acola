@@ -327,6 +327,36 @@ fn nothing_is_streamed_through_a_symlink_in_a_directorys_place() {
     assert_eq!(b.here("d"), Some("e"));
 }
 
+/// Directories made for pulls are the copy-back's: gone or replaced with the build's.
+#[test]
+fn a_directory_made_for_a_pull_follows_the_build() {
+    for link in [false, true] {
+        let b = Build::new(&[("there/x", b"x")]);
+        let (disk, mut client) = (b.disk.clone(), b.client);
+        let mut host = Host::new(&disk, paths(), keep());
+        host.start(&mut client, true, true).unwrap();
+        for f in ["gen/sub/a.o", "there/b.o", "target/c", "top.o"] {
+            disk.build_write(&up(f), b"1");
+        }
+        let bases = |rel: &[u8]| b.before.base(std::str::from_utf8(rel).unwrap());
+        let rels = ["gen/sub/a.o", "there/b.o", "target/c", "top.o"].map(Vec::from);
+        let ready = host.dirs_for_pulls(&mut client, rels.to_vec(), &bases, &|| false);
+        assert_eq!(ready.unwrap(), rels);
+        let dir = |c: &mut FakeClient, d: &[u8]| overlay::Client::stat(c, d).unwrap().is_some();
+        assert!(dir(&mut client, b"gen/sub") && !dir(&mut client, b"target"));
+        disk.build_remove(&up("gen"));
+        if link {
+            disk.build_link(&up("gen"), b"there");
+        }
+        let r = host.copy_back(&mut client, &bases).unwrap();
+        assert!(r.conflicts.is_empty() && r.failed.is_empty(), "{r:?}");
+        assert_eq!(client.get("gen"), link.then_some(&b"there"[..]));
+        assert!(!dir(&mut client, b"gen/sub"));
+        assert_eq!(dir(&mut client, b"gen"), link);
+        assert!(client.get("there/x").is_some());
+    }
+}
+
 /// Files in a directory made before its watch raised no event.
 #[test]
 fn a_new_directory_is_watched_then_listed() {

@@ -17,7 +17,7 @@ use acola_tools::PullRules;
 
 use crate::fs::Attr;
 use crate::hostfile::HostFile;
-use crate::overlay::{Disk, RealDisk, is_below, is_union_whiteout, join, prefixes};
+use crate::overlay::{Disk, RealDisk, is_below, is_union_whiteout, join, not_found_ok, prefixes};
 use crate::stream::{self, Offer, Stamp};
 
 /// The host's copy of `rel`, a path in an in-tree output directory: in the upper layer, in
@@ -50,10 +50,7 @@ pub(crate) fn set_unsent(work: &Path, unsent: bool) -> io::Result<()> {
         fs::create_dir_all(work.join("pull"))?;
         return fs::write(p, "");
     }
-    match fs::remove_file(p) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+    not_found_ok(fs::remove_file(p))
 }
 
 /// The versions of each file that may have come back, oldest first: one logged may not have
@@ -92,6 +89,8 @@ pub struct Streamed {
     work: PathBuf,
     /// Each file as it was sent, with its ctime then; none once it may have changed since.
     files: BTreeMap<Vec<u8>, (Entry, Option<i64>)>,
+    /// Files [`Streamed::remove_gone`] removed.
+    removed: u64,
 }
 
 impl Streamed {
@@ -99,7 +98,30 @@ impl Streamed {
         Streamed {
             work: work.to_path_buf(),
             files: BTreeMap::new(),
+            removed: 0,
         }
+    }
+
+    /// After the build, before the copy-back: removes the files streamed outside output
+    /// directories that the build has removed since, so the directories made for them can go.
+    /// What fails or is changed here is left to the pull, which reports it.
+    pub fn remove_gone(
+        &mut self,
+        rules: &PullRules,
+        client: &mut dyn Client,
+        stop: &dyn Fn() -> bool,
+    ) {
+        let scope = Outputs {
+            streamed: self,
+            rules,
+        };
+        let gone = (self.files.iter())
+            .filter(|(rel, _)| rules.dir_of(path_of(rel)).is_none())
+            .filter(|(rel, (entry, _))| {
+                matches!(removed(&scope, client, rel, entry, stop), Ok(Gone::Removed))
+            })
+            .count();
+        self.removed += gone as u64;
     }
 
     /// Sends the `files` that `rules` name and the client lacks, until `room` bytes go or `stop`.
@@ -129,13 +151,7 @@ impl Streamed {
                 Err(o) => *offer = o,
             }
         }
-        if !lines.is_empty() {
-            let log = streamed_path(&self.work);
-            fs::create_dir_all(log.parent().unwrap_or(Path::new(".")))?;
-            // A line of its own, should the last one be torn.
-            lines.insert(0, b'\n');
-            RealDisk.append(&log, &lines)?;
-        }
+        append_lines(&streamed_path(&self.work), lines)?;
         for (rel, offer, stamp) in ready {
             if stop() {
                 break;
@@ -353,7 +369,10 @@ pub fn pull_until(
     let scope = Outputs { streamed, rules };
     let mut counts = sync(
         &scope,
-        &manifest_path(work),
+        Record {
+            manifest: &manifest_path(work),
+            log: &streamed_path(work),
+        },
         found,
         dropped,
         client,
@@ -361,6 +380,7 @@ pub fn pull_until(
         stop,
     );
     counts.failed += unread;
+    counts.removed += streamed.removed;
     counts
 }
 
@@ -454,22 +474,32 @@ pub(crate) fn aside(rel: &[u8]) -> Vec<u8> {
     [rel, b".acola-build"].concat()
 }
 
+/// The files that say what came back.
+pub(crate) struct Record<'a> {
+    pub manifest: &'a Path,
+    /// The versions the client may have beside those of the manifest. Where local files are
+    /// guarded, [`sync`] adds to it before it sends, and it stays until the client has confirmed
+    /// the results; else [`sync`] puts it into the manifest.
+    pub log: &'a Path,
+}
+
 /// Sends `found` to `client` unless it has it, removes local copies of files that came back
-/// before and are gone, and keeps the manifest at `manifest`. `dropped`: entries that are not
+/// before and are gone, and keeps the manifest of `record`. `dropped`: entries that are not
 /// acola's any more (overlay-mode V6). Problems go to `warn`; none stops the sync. Ends between
 /// files once `stop` says so.
 pub(crate) fn sync(
     scope: &dyn Scope,
-    manifest: &Path,
+    record: Record,
     mut found: Vec<(Vec<u8>, Entry)>,
     dropped: &[Vec<u8>],
     client: &mut dyn Client,
     warn: &mut dyn FnMut(String),
     stop: &dyn Fn() -> bool,
 ) -> Counts {
+    let Record { manifest, log } = record;
     let mut old = read_manifest(manifest).unwrap_or_default();
-    let log = scope.streamed().map(|s| streamed_path(&s.work));
-    let read_log = || log.as_ref().and_then(|p| RealDisk.read(p).ok().flatten());
+    let guards = scope.guards_local();
+    let read_log = || RealDisk.read(log).ok().flatten();
     let logged = read_log();
     // Else the manifest on disk is `old`.
     let merged = logged.is_some();
@@ -484,13 +514,17 @@ pub(crate) fn sync(
         let last = all.next();
         let here = (last.iter().cloned().chain(all))
             .find(|e| has(client, &rel, seen.as_ref(), e).unwrap_or(false));
-        old.extend(here.or(last).map(|e| (rel, e)));
+        // A guarded file that is none of them is the user's.
+        old.extend(here.or(last.filter(|_| !guards)).map(|e| (rel, e)));
     }
     old.retain(|rel, _| !dropped.contains(rel));
     for (rel, (entry, _)) in scope.streamed().iter().flat_map(|s| &s.files) {
         old.insert(rel.clone(), entry.clone());
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
+    if guards && let Err(e) = log_changes(log, &old, &found) {
+        warn(format!("pull: {}: {e}", log.display()));
+    }
     // What takes the place of a directory files came back in goes after their removal; what has
     // a directory in its place now is removed before the files in that.
     let (later, found): (Vec<_>, Vec<_>) = found.into_iter().partition(|(rel, _)| {
@@ -525,12 +559,40 @@ pub(crate) fn sync(
         && let Err(e) = write_manifest(manifest, &new)
     {
         warn(format!("pull: {}: {e}", manifest.display()));
-    } else if merged && read_log() == logged {
+    } else if merged && !guards && read_log() == logged {
         // The manifest has it all now. Else a session beside this one added to it.
-        let _ = log.as_ref().map(fs::remove_file);
+        let _ = fs::remove_file(log);
     }
     counts.round_trips = client.requests() - requests;
     counts
+}
+
+/// Adds to `log` what a sync of `found`, sorted, after `old` changes on the client, with what it
+/// has now.
+fn log_changes(log: &Path, old: &Manifest, found: &[(Vec<u8>, Entry)]) -> io::Result<()> {
+    let sent = |rel: &Vec<u8>| {
+        let i = found.binary_search_by(|(r, _)| r.cmp(rel)).ok()?;
+        Some(&found[i].1)
+    };
+    let mut lines = Vec::new();
+    for (rel, e) in old.iter().filter(|(rel, e)| sent(rel) != Some(*e)) {
+        write_line(&mut lines, rel, e)?;
+    }
+    for (rel, e) in found.iter().filter(|(rel, e)| old.get(rel) != Some(e)) {
+        write_line(&mut lines, rel, e)?;
+    }
+    append_lines(log, lines)
+}
+
+/// Adds `lines` to `log`, unless there are none.
+fn append_lines(log: &Path, mut lines: Vec<u8>) -> io::Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(log.parent().unwrap_or(Path::new(".")))?;
+    // A line of its own, should the last one be torn.
+    lines.insert(0, b'\n');
+    RealDisk.append(log, &lines)
 }
 
 /// A sync under way.
@@ -550,9 +612,12 @@ struct Sync<'s> {
 impl Sync<'_> {
     fn put(&mut self, found: Vec<(Vec<u8>, Entry)>) {
         let total = found.len();
-        for (i, (rel, entry)) in found.into_iter().enumerate() {
+        let mut found = found.into_iter().enumerate();
+        while let Some((i, (rel, entry))) = found.next() {
             if (self.stop)() {
                 *self.counts.stopped.get_or_insert(0) += (total - i) as u64;
+                self.unsent(&rel);
+                found.for_each(|(_, (rel, _))| self.unsent(&rel));
                 break;
             }
             let old = self.old.get(&rel);
@@ -569,8 +634,18 @@ impl Sync<'_> {
                 Ok(()) => {
                     self.new.insert(rel, entry);
                 }
-                Err(e) => self.failed(&rel, e),
+                Err(e) => {
+                    self.failed(&rel, e);
+                    self.unsent(&rel);
+                }
             }
+        }
+    }
+
+    /// `rel` was found but not sent: what came back before still counts.
+    fn unsent(&mut self, rel: &[u8]) {
+        if let Some(e) = self.old.get(rel) {
+            self.new.insert(rel.to_vec(), e.clone());
         }
     }
 

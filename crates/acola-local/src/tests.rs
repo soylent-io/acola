@@ -1420,6 +1420,40 @@ fn names(dir: &Path) -> Vec<String> {
     v
 }
 
+/// A client killed between a CLOSE_WRITE and its time leaves no file that the next build would
+/// take for one changed here, whichever comes last: content, time or another operation.
+#[test]
+fn a_file_is_placed_with_its_time() {
+    let t = TempDir::new();
+    let (tree, mut a) = applier(&t);
+    let root = tree.root();
+    let mtime = |n: &str| fs::metadata(t.path().join(n)).ok().map(|m| m.mtime_nsec());
+    a.journal(create(1, root, "empty", 1));
+    a.journal(close(2, NodeRef(R | 1), 1, 0));
+    assert!(names(t.path()).is_empty());
+    assert_eq!(a.report().seq, 1, "not applied yet");
+    a.journal(set_mtime(3, NodeRef(R | 1)));
+    assert_eq!(mtime("empty"), Some(123_456_789));
+    assert_eq!(a.report().outputs.len(), 1);
+
+    a.journal(create(4, root, "early", 2));
+    a.data(2, 0, b"abc");
+    a.journal(close(5, NodeRef(R | 2), 2, 3));
+    assert_eq!(mtime("early"), None);
+    a.journal(set_mtime(6, NodeRef(R | 2)));
+    assert_eq!(mtime("early"), Some(123_456_789));
+
+    // Its name moves on: placed first, as the journal has it.
+    a.journal(create(7, root, "a", 3));
+    a.journal(close(8, NodeRef(R | 3), 3, 0));
+    a.journal(rename(9, root, "a", root, "b"));
+    assert_eq!(names(t.path()), ["b", "early", "empty"]);
+    a.journal(create(10, root, "last", 4));
+    a.journal(close(11, NodeRef(R | 4), 4, 0));
+    assert_eq!(a.finish().len(), 1, "its time never came");
+    assert_eq!(names(t.path()), ["b", "early", "empty"]);
+}
+
 /// After PLAIN (overlay-mode V5), a refused overlay's results are applied without a sync.
 #[test]
 fn results_after_plain_are_not_synced() {
@@ -1437,6 +1471,7 @@ fn results_after_plain_are_not_synced() {
         );
         a.journal(create(1, root, "out", 1));
         a.journal(close(2, NodeRef(R | 1), 9, 2));
+        a.journal(set_mtime(3, NodeRef(R | 1)));
         a.data(9, 0, b"hi");
         assert_eq!(fs::read(t.path().join("out")).unwrap(), b"hi");
         assert_eq!(a.synced(), synced, "plain after {plain_after}");
@@ -1604,6 +1639,7 @@ fn rewrite_of_an_existing_file_replaces_it() {
     let (tree, mut a) = applier(&t);
     let f = node(&tree, tree.root(), "f");
     a.journal(close(1, f, 3, 3));
+    a.journal(set_mtime(2, f));
     a.data(3, 0, b"new");
     assert_eq!(fs::read(t.path().join("f")).unwrap(), b"new");
     assert_eq!(
@@ -1632,7 +1668,9 @@ fn rewrite_with_the_same_content_keeps_the_file() {
         op
     };
     a.journal(hashed(node(&tree, tree.root(), "same"), 1, "unchanged"));
-    a.journal(hashed(node(&tree, tree.root(), "other"), 2, "new stuff"));
+    let other = node(&tree, tree.root(), "other");
+    a.journal(hashed(other, 2, "new stuff"));
+    a.journal(set_mtime(3, other));
     let r = a.report();
     let have: Vec<_> = r.hashed.iter().map(|h| (h.content, h.have)).collect();
     assert_eq!(have, [(1, true), (2, false)]);
@@ -1897,6 +1935,7 @@ fn a_link_renamed_over_an_existing_file_replaces_it() {
     a.journal(rename(7, root, "y", root, "e"));
     a.journal(unlink(8, root, "x"));
     a.journal(close(9, g, 2, 3));
+    a.journal(set_mtime(10, g));
     a.data(1, 0, b"one");
     a.data(2, 0, b"two");
     assert!(a.finish().is_empty(), "{:?}", a.failures());
@@ -1939,6 +1978,7 @@ fn a_link_renamed_over_a_linked_file_does_not_take_its_links() {
         "the linked c was kept as the build's file"
     );
     a.journal(close(6, f, 2, 3));
+    a.journal(set_mtime(7, f));
     a.data(2, 0, b"new");
     assert!(a.finish().is_empty(), "{:?}", a.failures());
     assert_eq!(fs::read(p.join("c")).unwrap(), b"new");
@@ -1965,6 +2005,7 @@ fn a_link_renamed_over_an_existing_file_and_then_removed() {
     a.journal(rename(3, root, "b", root, "c"));
     a.journal(unlink(4, root, "c"));
     a.journal(close(5, f, 1, 3));
+    a.journal(set_mtime(6, f));
     a.data(1, 0, b"new");
     assert!(a.finish().is_empty(), "{:?}", a.failures());
     assert_eq!(fs::read(t.path().join("a")).unwrap(), b"new");
@@ -2084,6 +2125,7 @@ fn a_file_shown_again_after_it_was_changed_here_is_kept() {
     ask(&tree, Request::GetAttr { req: 1, node: f });
     node(&tree, root, "f");
     a.journal(close(1, f, 1, 3));
+    a.journal(set_mtime(2, f));
     a.data(1, 0, b"new");
     assert_eq!(
         kept_failure(&a),
@@ -2113,6 +2155,7 @@ fn a_file_listed_afresh_after_an_edit_is_the_one_the_build_saw() {
     };
     ask(&tree, again);
     a.journal(close(1, f, 1, 3));
+    a.journal(set_mtime(2, f));
     a.data(1, 0, b"new");
     a.finish();
     assert_eq!(fs::read(p.join("f")).unwrap(), b"new");
@@ -2209,6 +2252,7 @@ fn a_listing_older_than_the_applier_change_is_not_recorded() {
     a.data(1, 0, b"one");
     tree.learn_all(d, &stale, false).unwrap();
     a.journal(close(2, f, 2, 3));
+    a.journal(set_mtime(3, f));
     a.data(2, 0, b"two");
     assert!(a.finish().is_empty(), "{:?}", a.failures());
     assert_eq!(fs::read(p.join("d/b")).unwrap(), b"two");
@@ -2224,6 +2268,7 @@ fn a_file_set_aside_before_is_not_replaced() {
     let (tree, mut a) = applier(&t);
     let f = node(&tree, tree.root(), "f");
     a.journal(close(1, f, 1, 3));
+    a.journal(set_mtime(2, f));
     write(&p.join("f"), "mine");
     a.data(1, 0, b"new");
     let detail = kept_failure(&a);
@@ -2400,6 +2445,7 @@ fn an_in_place_rewrite_of_a_changed_linked_file_is_refused() {
     let (tree, mut a) = applier(&t);
     let f = node(&tree, tree.root(), "a");
     a.journal(close(1, f, 1, 3));
+    a.journal(set_mtime(2, f));
     set_mode(&p.join("a"), 0o644);
     write(&p.join("a"), "mine");
     set_mode(&p.join("a"), 0o444);
@@ -2444,6 +2490,7 @@ fn a_file_replaced_after_it_was_made_writable_keeps_its_mode() {
         let (tree, mut a) = applier(&t);
         let f = node(&tree, tree.root(), "a");
         a.journal(close(1, f, 1, 3));
+        a.journal(set_mtime(2, f));
         let dir = p.to_path_buf();
         a.on_writable = Some(Box::new(move || replace_both(&dir, theirs)));
         a.data(1, 0, b"new");
@@ -2476,6 +2523,7 @@ fn an_unreadable_linked_file_is_rewritten_in_place() {
     let (tree, mut a) = applier(&t);
     let f = node(&tree, tree.root(), "a");
     a.journal(close(1, f, 1, 3));
+    a.journal(set_mtime(2, f));
     a.data(1, 0, b"new");
     assert!(a.finish().is_empty(), "{:?}", a.failures());
     assert_eq!(mode_of(&p.join("b")), 0o000);
@@ -2516,6 +2564,7 @@ fn a_rewrite_in_place_of_a_file_replaced_here_fails() {
     let (tree, mut a) = applier(&t);
     let f = node(&tree, tree.root(), "a");
     a.journal(close(1, f, 1, 3));
+    a.journal(set_mtime(2, f));
     replace_both(p, 0o640);
     a.data(1, 0, b"new");
     replacements_left_alone(&mut a, p, 0o640);
@@ -2534,6 +2583,7 @@ fn a_file_replaced_while_it_is_opened_keeps_its_mode() {
         let (tree, mut a) = applier(&t);
         let f = node(&tree, tree.root(), "a");
         a.journal(close(1, f, 1, 3));
+        a.journal(set_mtime(2, f));
         let dir = p.to_path_buf();
         a.on_open = Some(Box::new(move || replace_both(&dir, theirs)));
         a.data(1, 0, b"new");
@@ -2603,6 +2653,7 @@ fn a_rename_exchange_swaps_files_on_disk_only() {
     assert!(detail.contains("still uploading"), "{detail}");
     a.journal(rename_with(3, root, "a", "b", EXCHANGE));
     a.journal(close(4, NodeRef(R | 1), 1, 2));
+    a.journal(set_mtime(5, NodeRef(R | 1)));
     a.data(1, 0, b"up");
     assert_eq!(a.finish().len(), 1, "{:?}", a.failures());
     assert_eq!(fs::read(p.join("a")).unwrap(), b"B");
@@ -2645,6 +2696,7 @@ fn a_new_file_does_not_replace_one_made_here() {
     let (tree, mut a) = applier(&t);
     a.journal(create(1, tree.root(), "out", 1));
     a.journal(close(2, NodeRef(R | 1), 1, 3));
+    a.journal(set_mtime(3, NodeRef(R | 1)));
     write(&p.join("out"), "mine");
     a.data(1, 0, b"new");
     let (errno, detail) = only_failure(&a);
@@ -2778,6 +2830,7 @@ fn a_rewrite_of_a_linked_file_reaches_the_name_written() {
     assert_eq!(fs::read(t.path().join("a")).unwrap(), b"onetwo");
     // printf three >> a, now its only name.
     a.journal(close(6, f, 3, 11));
+    a.journal(set_mtime(7, f));
     a.data(3, 0, b"onetwothree");
     assert_eq!(fs::read(t.path().join("a")).unwrap(), b"onetwothree");
     assert!(a.finish().is_empty());
@@ -3551,6 +3604,7 @@ fn an_earlier_mtime_keeps_a_placed_file_known() {
     a.journal(touch(8, 2));
     a.journal(touch(9, 2));
     a.journal(close(10, NodeRef(R | 2), 3, 1));
+    a.journal(set_mtime(11, NodeRef(R | 2)));
     a.data(3, 0, b"2");
     assert!(a.finish().is_empty(), "{:?}", a.finish());
     let ino = |n| fs::metadata(t.path().join(n)).unwrap().ino();
@@ -3628,7 +3682,9 @@ fn delta_setup(t: &TempDir) -> (Arc<Tree>, Applier, Vec<u8>, crate::Sums) {
     new.splice(1 << 20..1 << 20, random(4096, 2));
     new.drain(300_000..305_000);
     let (tree, mut a) = applier(t);
-    a.journal(close_delta(1, node(&tree, tree.root(), "big"), 7, &new));
+    let big = node(&tree, tree.root(), "big");
+    a.journal(close_delta(1, big, 7, &new));
+    a.journal(set_mtime(2, big));
     let mut r = a.report();
     assert!(r.hashed.is_empty(), "answered by the signature");
     assert_eq!(r.signatures.len(), 1);
@@ -3742,7 +3798,7 @@ fn delta_parts_that_do_not_fit_are_refetched() {
 fn delta_of_a_removed_file_ends() {
     let t = TempDir::new();
     let (tree, mut a, new, s) = delta_setup(&t);
-    a.journal(unlink(2, tree.root(), "big"));
+    a.journal(unlink(3, tree.root(), "big"));
     assert_eq!(ends(&a.report()), [(7, false)]);
     a.delta(7, 0, &parts(&s, &new));
     assert!(a.finish().is_empty());
@@ -3789,6 +3845,7 @@ fn delta_over_a_file_renamed_onto_the_base() {
     a.journal(create(1, root, "out.tmp", 1));
     a.journal(rename(2, root, "out.tmp", root, "out"));
     a.journal(close_delta(3, NodeRef(R | 1), 9, &new));
+    a.journal(set_mtime(4, NodeRef(R | 1)));
     let s = a.report().signatures.pop().expect("a signature");
     let p = parts(&s, &new);
     let literal: usize = p.iter().map(|p| p.literal.len()).sum();

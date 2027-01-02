@@ -368,6 +368,9 @@ impl<D: Disk, W: Watcher> Streamer<'_, '_, D, W> {
                 .stream(copy_back, &back, bases, &busy, room, stop)?;
             self.again(back, &offers, Route::CopyBack, now);
         }
+        if self.queue.scope.overlay {
+            pulled = self.host.dirs_for_pulls(copy_back, pulled, bases, stop)?;
+        }
         if let Some(rules) = &self.queue.scope.rules
             && !pulled.is_empty()
         {

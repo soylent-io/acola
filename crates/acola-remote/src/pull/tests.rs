@@ -511,8 +511,20 @@ fn an_unreadable_directory_leaves_the_rest_and_the_manifest() {
     assert_eq!(n.removed, 1);
 }
 
-/// A checkout's results (change git-source G5): `found` as the walk would give it.
+/// A checkout's results (change git-source G5): `found` as the walk would give it, and the
+/// client confirms them.
 fn sync_checkout(dir: &Path, client: &mut Fake, files: &[&str]) -> (Counts, Vec<String>) {
+    let r = sync_checkout_until(dir, client, files, &|| false);
+    let _ = fs::remove_file(dir.join(".sent.log"));
+    r
+}
+
+fn sync_checkout_until(
+    dir: &Path,
+    client: &mut Fake,
+    files: &[&str],
+    stop: &dyn Fn() -> bool,
+) -> (Counts, Vec<String>) {
     let found = files
         .iter()
         .map(|f| {
@@ -527,17 +539,95 @@ fn sync_checkout(dir: &Path, client: &mut Fake, files: &[&str]) -> (Counts, Vec<
         .collect();
     let mut warnings = Vec::new();
     let manifest = dir.join(".sent");
+    let record = Record {
+        manifest: &manifest,
+        log: &dir.join(".sent.log"),
+    };
     let scope = Checkout { dir };
     let c = sync(
         &scope,
-        &manifest,
+        record,
         found,
         &[],
         client,
         &mut |w| warnings.push(w),
-        &|| false,
+        stop,
     );
     (c, warnings)
+}
+
+/// A build of a commit cut short, by a signal or a failure: what the client has from before is
+/// still acola's, and the next build replaces or removes it.
+#[test]
+fn a_checkout_cut_short_leaves_acolas_files_its_own() {
+    for signal in [true, false] {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let write = |f: &str, v: &str| fs::write(dir.join(f), v).unwrap();
+        let mut c = Fake::default();
+        for f in ["a", "b", "gone"] {
+            write(f, "1");
+        }
+        sync_checkout(dir, &mut c, &["a", "b", "gone"]);
+        write("a", "22");
+        fs::remove_file(dir.join("gone")).unwrap();
+        c.fail_puts = !signal;
+        let (n, _) = sync_checkout_until(dir, &mut c, &["a", "b"], &|| signal);
+        assert!(!n.complete());
+        c.fail_puts = false;
+        write("a", "333");
+        write("b", "333");
+        let (n, w) = sync_checkout(dir, &mut c, &["a", "b"]);
+        assert!(w.is_empty(), "signal={signal}: {w:?}");
+        assert_eq!((n.sent, n.aside), (2, 0), "signal={signal}");
+        assert_eq!(c.file("a"), Some(&b"333"[..]));
+        assert_eq!(c.file("gone"), None);
+    }
+}
+
+/// The link went before the client had the results the manifest names, or after it had some the
+/// manifest does not.
+#[test]
+fn a_checkout_not_confirmed_knows_both_versions() {
+    for (got, manifest) in [(false, true), (true, false), (true, true), (false, false)] {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let mut c = Fake::default();
+        let write = |v: &str| {
+            fs::write(dir.join("a"), v).unwrap();
+            fs::write(dir.join("gone"), v).unwrap();
+        };
+        write("1");
+        sync_checkout(dir, &mut c, &["a", "gone"]);
+        let old = (c.objs.clone(), fs::read(dir.join(".sent")).unwrap());
+        write("22");
+        fs::remove_file(dir.join("gone")).unwrap();
+        sync_checkout_until(dir, &mut c, &["a"], &|| false);
+        if !got {
+            c.objs = old.0;
+        }
+        if !manifest {
+            fs::write(dir.join(".sent"), old.1).unwrap();
+        }
+        fs::write(dir.join("a"), "333").unwrap();
+        let (n, w) = sync_checkout(dir, &mut c, &["a"]);
+        assert!(w.is_empty(), "{got} {manifest}: {w:?}");
+        assert_eq!(n.aside, 0);
+        assert_eq!(c.file("a"), Some(&b"333"[..]));
+        assert_eq!(c.file("gone"), None);
+        // The user's own change is still kept.
+        c.objs.insert(
+            b"a".to_vec(),
+            Obj::File {
+                mode: 0o644,
+                mtime: 1,
+                data: b"mine".to_vec(),
+            },
+        );
+        fs::write(dir.join("a"), "4444").unwrap();
+        assert_eq!(sync_checkout(dir, &mut c, &["a"]).0.aside, 1);
+        assert_eq!(c.file("a"), Some(&b"mine"[..]));
+    }
 }
 
 #[test]
@@ -691,6 +781,40 @@ fn a_streamed_file_the_build_removed_goes() {
         assert_eq!(n.removed, 1, "interrupted={interrupted}");
         assert_eq!(c.file("target/debug/app"), None);
     }
+}
+
+/// A file kept by a glob goes before the copy-back, which then finds its directory empty; one in
+/// an output directory, one still there and one changed here wait for the pull.
+#[test]
+fn a_kept_file_the_build_removed_goes_before_the_copy_back() {
+    let h = Host::new(&["target"]);
+    let config = acola_tools::Config::parse(r#"pull_files = ["**/*.o", "target/*"]"#).unwrap();
+    let rules = (PullRules::new(&h.dirs, &config.pull_files.pulls).unwrap())
+        .with_globs(&["**/*.o".to_string()])
+        .unwrap();
+    let files = ["gen/a.o", "gen/b.o", "gen/c.o", "target/d"];
+    for f in files {
+        h.write(f, "x", 0o644);
+    }
+    let mut c = Fake::default();
+    let mut s = Streamed::new(h.work.path());
+    h.stream(&mut s, &rules, &mut c, &files);
+    assert!(files.iter().all(|f| c.file(f).is_some()));
+    for f in ["gen/a.o", "gen/c.o", "target/d"] {
+        fs::remove_file(h.path(f)).unwrap();
+    }
+    let mine = Obj::File {
+        mode: 0o644,
+        mtime: 1,
+        data: b"mine".to_vec(),
+    };
+    c.objs.insert(b"gen/c.o".to_vec(), mine);
+    c.take_log();
+    s.remove_gone(&rules, &mut c, &|| false);
+    assert_eq!(c.take_log(), ["rm gen/a.o"]);
+    let n = pull_until(&s, &rules, &[], &mut c, &mut |_| {}, &|| false);
+    assert_eq!((n.removed, n.left), (2, 1));
+    assert_eq!(c.file("gen/c.o"), Some(&b"mine"[..]));
 }
 
 /// Puts a symlink to `to` where the directory `dir` is, which moves there.

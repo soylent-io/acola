@@ -1028,18 +1028,7 @@ impl<'a, D: Disk> Host<'a, D> {
                 Err(o) => *offer = o,
             }
         }
-        for dir in dirs.keys() {
-            records.extend(base_record(dir, MADE_DIR));
-        }
-        if !records.is_empty() {
-            self.disk.append(&self.paths.journal(), &records)?;
-        }
-        for (dir, mode) in dirs {
-            self.touch(&dir);
-            self.bases.insert(dir.clone(), MADE_DIR);
-            // A failure shows at the files below it.
-            let _ = client.dir(&dir, mode, None);
-        }
+        self.make_dirs(client, dirs, records)?;
         for (rel, offer, meta, noted) in ready {
             if stop() {
                 break;
@@ -1060,6 +1049,88 @@ impl<'a, D: Disk> Host<'a, D> {
             }
         }
         Ok(offers)
+    }
+
+    /// Makes `dirs` on the client, once they are on disk as what streaming made, with `records`.
+    fn make_dirs(
+        &mut self,
+        client: &mut dyn Client,
+        dirs: BTreeMap<Vec<u8>, u32>,
+        mut records: Vec<u8>,
+    ) -> io::Result<()> {
+        for dir in dirs.keys() {
+            records.extend(base_record(dir, MADE_DIR));
+        }
+        if !records.is_empty() {
+            self.disk.append(&self.paths.journal(), &records)?;
+        }
+        for (dir, mode) in dirs {
+            self.touch(&dir);
+            self.bases.insert(dir.clone(), MADE_DIR);
+            // A failure shows at the files below it.
+            let _ = client.dir(&dir, mode, None);
+        }
+        Ok(())
+    }
+
+    /// Before the kept files `rels` are pulled while the build runs: makes the directories they
+    /// need, which are the copy-back's to remove or replace when the build does. Returns those
+    /// to pull now; the others are left to the end.
+    pub fn dirs_for_pulls(
+        &mut self,
+        client: &mut dyn Client,
+        mut rels: Vec<Vec<u8>>,
+        bases: &dyn Fn(&[u8]) -> Base,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<Vec<Vec<u8>>> {
+        let mut dirs = BTreeMap::new();
+        rels.retain(|rel| {
+            // A kept directory is not the copy-back's.
+            if self.keep.kept(crate::fs::split_path(rel).0) {
+                return true;
+            }
+            let above = (!stop()).then(|| self.dirs_above(client, rel, bases, &dirs));
+            match above {
+                Some(Ok(above)) => {
+                    dirs.extend(above);
+                    true
+                }
+                _ => false,
+            }
+        });
+        self.make_dirs(client, dirs, Vec::new())?;
+        for rel in rels.iter() {
+            self.touch(rel);
+        }
+        Ok(rels)
+    }
+
+    /// The directories to make on the client above `rel` beside `dirs`, with their modes.
+    fn dirs_above(
+        &self,
+        client: &mut dyn Client,
+        rel: &[u8],
+        bases: &dyn Fn(&[u8]) -> Base,
+        dirs: &BTreeMap<Vec<u8>, u32>,
+    ) -> Result<Vec<(Vec<u8>, u32)>, Offer> {
+        // From the nearest one: those above a directory are there.
+        let mut above = Vec::new();
+        let mut dir = crate::fs::split_path(rel).0;
+        while !dir.is_empty() && !dirs.contains_key(dir) {
+            match client.stat(dir)? {
+                Some(s) if s.is_dir() => break,
+                Some(_) => return Err(Offer::Left),
+                None => {}
+            }
+            let known = self.bases.get(dir).copied();
+            let absent = known.map_or_else(|| bases(dir), |b| b.base) == Base::Absent;
+            match self.disk.meta(&self.paths.in_upper(dir))? {
+                Some(m) if m.kind == Kind::Dir && absent => above.push((dir.to_vec(), m.mode)),
+                _ => return Err(Offer::Left),
+            }
+            dir = crate::fs::split_path(dir).0;
+        }
+        Ok(above)
     }
 
     /// The upper file at `rel` and its bases, when it can be streamed, and in `dirs` the
@@ -1091,23 +1162,7 @@ impl<'a, D: Disk> Host<'a, D> {
         if known.base == Base::Unknown {
             return Err(Offer::Left);
         }
-        // From the nearest one: those above a directory are there.
-        let mut above = Vec::new();
-        let mut dir = crate::fs::split_path(rel).0;
-        while !dir.is_empty() && !dirs.contains_key(dir) {
-            match client.stat(dir)? {
-                Some(s) if s.is_dir() => break,
-                Some(_) => return Err(Offer::Left),
-                None => {}
-            }
-            let known = self.bases.get(dir).copied();
-            let absent = known.map_or_else(|| bases(dir), |b| b.base) == Base::Absent;
-            match self.disk.meta(&self.paths.in_upper(dir))? {
-                Some(m) if m.kind == Kind::Dir && absent => above.push((dir.to_vec(), m.mode)),
-                _ => return Err(Offer::Left),
-            }
-            dir = crate::fs::split_path(dir).0;
-        }
+        let above = self.dirs_above(client, rel, bases, dirs)?;
         let now = client.stat(rel)?;
         let other = now.is_some_and(|n| n.kind != acola_proto::Kind::File);
         let same = !again && meta.version(b"").still(now, None);
@@ -1847,7 +1902,7 @@ pub const UNION_TEMP: &[u8] = b".acola-union-";
 /// The real disk.
 pub struct RealDisk;
 
-fn not_found_ok<T: Default>(r: io::Result<T>) -> io::Result<T> {
+pub(crate) fn not_found_ok<T: Default>(r: io::Result<T>) -> io::Result<T> {
     match r {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
         r => r,

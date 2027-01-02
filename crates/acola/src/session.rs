@@ -1903,6 +1903,7 @@ mod tests {
             hash: None,
             delta: None,
         }));
+        send(mtime(3, obj));
         send(RemoteMsg::WData(WData {
             content: 7,
             offset: 0,
@@ -2116,6 +2117,7 @@ mod tests {
             hash: None,
             delta: None,
         }));
+        a.send(mtime(3, obj));
         a.exit(Some(0), None, vec![]);
         std::thread::sleep(Duration::from_millis(200));
         for ((_, l), (offset, bytes)) in lanes.iter().zip([(0, b"hello"), (5, b"world")]) {
@@ -2193,6 +2195,7 @@ mod tests {
             hash: None,
             delta: None,
         }));
+        a.send(mtime(3, obj));
         a.exit(Some(0), None, vec![]);
         std::thread::sleep(Duration::from_millis(300));
         let (_, l) = join_lane(asked);
@@ -2319,6 +2322,7 @@ mod tests {
                 hash: None,
                 delta: None,
             }));
+            a.send(mtime(3, obj));
             a.send(RemoteMsg::WData(WData {
                 content: 7,
                 offset: 0,
@@ -2588,6 +2592,7 @@ mod tests {
             hash: Some(*blake3::hash(&new).as_bytes()),
             delta: Some(true),
         }));
+        a.send(mtime(2, big));
         let sig = loop {
             let (ty, body) = a.rx.recv_timeout(Duration::from_secs(30)).unwrap();
             match LocalMsg::decode(ty, &body).unwrap() {
@@ -2714,14 +2719,30 @@ mod tests {
         (p, trace)
     }
 
+    /// The SETATTR an agent sends after each CLOSE_WRITE.
+    fn mtime(seq: u64, object: NodeRef) -> RemoteMsg<'static> {
+        RemoteMsg::SetAttr(acola_proto::SetAttr {
+            seq,
+            object,
+            mode: None,
+            size: None,
+            atime: None,
+            mtime: Some(1),
+        })
+    }
+
     /// Waits until the client has read a message named `name`.
     fn wait_read(trace: &Path, name: &str) {
+        let line = format!("< 0x{:02x} {name} ", remote_code(name));
+        wait_until(&format!("the client reads {name}"), || {
+            std::fs::read_to_string(trace).unwrap().contains(&line)
+        });
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !std::fs::read_to_string(trace)
-            .unwrap()
-            .contains(&format!("< 0x{:02x} {name} ", remote_code(name)))
-        {
-            assert!(Instant::now() < deadline, "the client did not read {name}");
+        while !done() {
+            assert!(Instant::now() < deadline, "not in time: {what}");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -2778,11 +2799,9 @@ mod tests {
         a.exit(Some(3), None, vec![]);
         wait_read(&trace, "EXIT");
         signals.store(1, Ordering::SeqCst);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while signals.load(Ordering::SeqCst) > 0 {
-            assert!(Instant::now() < deadline, "the signal was not polled");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the signal is polled", || {
+            signals.load(Ordering::SeqCst) == 0
+        });
         stdout.release();
         next(&a.rx, "BYE");
         let outcome = a.end();
@@ -2791,21 +2810,37 @@ mod tests {
         assert_eq!(stdout.bytes(), b"out\n");
     }
 
+    /// The applier, held on its first result.
+    #[derive(Default)]
+    struct Hold {
+        held: std::sync::atomic::AtomicBool,
+        /// The stop let it go.
+        released: std::sync::atomic::AtomicBool,
+    }
+
+    impl Hold {
+        /// Waits until the applier took its first result: a stop before that drops the result.
+        fn wait(&self) {
+            wait_until("the applier takes a result", || {
+                self.held.load(Ordering::SeqCst)
+            });
+        }
+    }
+
     /// Hooks that hold the applier on its first result, as a long hash would, until it is
-    /// stopped (at most 10 s). `released` tells whether the stop let it go.
-    fn hold_the_applier(released: &Arc<std::sync::atomic::AtomicBool>) -> Hooks {
-        let released = released.clone();
-        let held = std::sync::atomic::AtomicBool::new(false);
+    /// stopped (at most 10 s).
+    fn hold_the_applier(hold: &Arc<Hold>) -> Hooks {
+        let hold = hold.clone();
         Hooks {
             before_apply: Some(Box::new(move |stop| {
-                if held.swap(true, Ordering::SeqCst) {
+                if hold.held.swap(true, Ordering::SeqCst) {
                     return;
                 }
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                released.store(stop.load(Ordering::SeqCst), Ordering::SeqCst);
+                (hold.released).store(stop.load(Ordering::SeqCst), Ordering::SeqCst);
             })),
         }
     }
@@ -2827,20 +2862,21 @@ mod tests {
         let traces = tempfile::tempdir().unwrap();
         let (p, trace) = traced(t.path(), traces.path());
         let signals = Arc::new(AtomicU32::new(0));
-        let released = Arc::default();
+        let hold = Arc::<Hold>::default();
         let a = start_with(
             p,
             Box::new(Sink::default()),
             Box::new(Sink::default()),
             ctrl_c(&signals),
-            hold_the_applier(&released),
+            hold_the_applier(&hold),
         );
         create_new(&a);
         wait_read(&trace, "CREATE");
+        hold.wait();
         signals.store(2, Ordering::SeqCst);
         let (outcome, _) = a.give_up();
         assert!(
-            released.load(Ordering::SeqCst),
+            hold.released.load(Ordering::SeqCst),
             "the applier was not stopped"
         );
         assert!(outcome.gave_up);
@@ -2856,23 +2892,24 @@ mod tests {
         let traces = tempfile::tempdir().unwrap();
         let (p, trace) = traced(t.path(), traces.path());
         let signals = Arc::new(AtomicU32::new(0));
-        let released = Arc::default();
+        let hold = Arc::<Hold>::default();
         let a = start_with(
             p,
             Box::new(Sink::default()),
             Box::new(Sink::default()),
             ctrl_c(&signals),
-            hold_the_applier(&released),
+            hold_the_applier(&hold),
         );
         signals.store(1, Ordering::SeqCst);
         next(&a.rx, "SIGNAL");
         create_new(&a);
         a.exit(None, Some(2), vec![]);
         wait_read(&trace, "EXIT");
+        hold.wait();
         signals.store(1, Ordering::SeqCst);
         let (outcome, sent) = a.give_up();
         assert!(
-            released.load(Ordering::SeqCst),
+            hold.released.load(Ordering::SeqCst),
             "the applier was not stopped"
         );
         assert!(outcome.gave_up);

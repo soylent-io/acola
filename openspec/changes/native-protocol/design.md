@@ -987,7 +987,8 @@ Scheduling:
   tree's expiry (D24). A file is journaled
   100 ms after its last close: CLOSE_WRITE leaves then, not at the close, so write-then-rename
   journals CREATE, RENAME, CLOSE_WRITE and then SETATTR with the build's mtime, and sends the
-  content once. A write during the file's upload goes to a copy. That copy, and a copy-up whose
+  content once. The client puts the file in place with that SETATTR, not before: killed in
+  between, it would leave a file that looks changed locally. A write during the file's upload goes to a copy. That copy, and a copy-up whose
   chunks are all in the content store, are made on the agent's copy thread outside the file
   system's lock; an open or truncate that needs one waits for it. A copy is complete when the
   bytes received add up to the size the piece with eof gives, and the staged file is cut to that

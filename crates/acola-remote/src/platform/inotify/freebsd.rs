@@ -105,7 +105,7 @@ mod tests {
 
     use super::*;
     use crate::platform::Inotify;
-    use crate::platform::inotify::tests::run;
+    use crate::platform::inotify::tests::{next, run};
     use crate::stream::{Event, Watcher};
 
     /// `upper` shown at `seen` by a file system of type `fs`, until dropped; none where a user
@@ -149,15 +149,15 @@ mod tests {
         let file = |p: &str| Event::File(p.into());
         for f in ["f", "d/f"] {
             fs::write(m.at("seen").join(f), "x").unwrap();
-            assert_eq!(w.events(), [file(f)]);
+            assert_eq!(next(&mut w), [file(f)]);
             fs::write(m.at("seen").join(f), "y").unwrap();
-            assert_eq!(w.events(), [file(f)], "again");
+            assert_eq!(next(&mut w), [file(f)], "again");
         }
         fs::create_dir(m.at("seen/new")).unwrap();
-        assert_eq!(w.events(), [Event::Dir(b"new".to_vec())]);
+        assert_eq!(next(&mut w), [Event::Dir(b"new".to_vec())]);
         w.watch(b"new").unwrap();
         fs::write(m.at("seen/new/f"), "x").unwrap();
-        assert_eq!(w.events(), [file("new/f")]);
+        assert_eq!(next(&mut w), [file("new/f")]);
         // Reported twice, by nullfs and below it.
         fs::rename(m.at("seen/f"), m.at("seen/g")).unwrap();
         assert!(w.events().iter().all(|e| *e == file("g")));
@@ -176,15 +176,18 @@ mod tests {
         let file = |p: &str| Event::File(p.into());
         fs::write(m.at("seen/tmp"), "x").unwrap();
         fs::rename(m.at("seen/tmp"), m.at("seen/f")).unwrap();
-        assert_eq!(w.events(), [file("f")]);
+        // Where unionfs_create() tells, or the close comes late, `tmp` is reported too.
+        let mut seen = next(&mut w);
+        seen.retain(|e| *e != file("tmp"));
+        assert_eq!(seen, [file("f")]);
 
         let mut held = File::create(m.at("seen/held")).unwrap();
         assert!(w.events().is_empty());
         io::Write::write_all(&mut held, b"x").unwrap();
         assert!(w.events().is_empty());
         drop(held);
-        assert_eq!(w.events(), [file("held")]);
+        assert_eq!(next(&mut w), [file("held")]);
         fs::write(m.at("seen/held"), "y").unwrap();
-        assert_eq!(w.events(), [file("held")]);
+        assert_eq!(next(&mut w), [file("held")]);
     }
 }

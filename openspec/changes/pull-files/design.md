@@ -249,7 +249,9 @@ pull_files = ["**/target/*.jar"]
   the same applier. An interrupted pull needs no reconcile: the host copy stays, and the next end
   scan sends it again.
 - In the mode a directory host output is not created in the client's tree (V13); pulling a file
-  below it creates the directories on the way.
+  below it creates the directories on the way. Those made while the build runs are in the
+  overlay's journal as streaming's own, and pulled files the build has removed since go before
+  the copy-back, which then removes or replaces the directories as the build did.
 - Plain mode and the mode share the manifest and the upper directory, so switching modes needs
   nothing here.
 

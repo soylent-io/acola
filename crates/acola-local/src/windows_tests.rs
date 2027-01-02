@@ -220,7 +220,7 @@ fn applier(t: &tempfile::TempDir) -> (Arc<Tree>, Applier) {
     (tree, a)
 }
 
-/// Creates `name` with `text`, as a build does.
+/// Creates `name` with `text`, as a build does: three operations.
 fn output(a: &mut Applier, seq: u64, parent: NodeRef, name: &str, text: &str) {
     let object = NodeRef(R | seq);
     a.journal(Op {
@@ -242,7 +242,21 @@ fn output(a: &mut Applier, seq: u64, parent: NodeRef, name: &str, text: &str) {
             delta: false,
         },
     });
+    a.journal(set_mtime(seq + 2, object));
     a.data(seq, 0, text.as_bytes());
+}
+
+fn set_mtime(seq: u64, object: NodeRef) -> Op {
+    Op {
+        seq,
+        kind: OpKind::SetAttr {
+            object,
+            mode: None,
+            size: None,
+            atime: None,
+            mtime: Some(1_700_000_000_000_000_000),
+        },
+    }
 }
 
 fn rename(seq: u64, dir: NodeRef, from: &str, to: &str) -> Op {
@@ -263,7 +277,7 @@ fn a_reserved_name_fails_alone() {
     let t = temp();
     let (tree, mut a) = applier(&t);
     output(&mut a, 1, tree.root(), "aux.txt", "no");
-    output(&mut a, 3, tree.root(), "fine.txt", "yes");
+    output(&mut a, 4, tree.root(), "fine.txt", "yes");
     let failed = a.finish().to_vec();
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert!(failed[0].detail.contains("aux.txt"), "{failed:?}");
@@ -275,7 +289,7 @@ fn names_that_differ_in_case_collide() {
     let t = temp();
     let (tree, mut a) = applier(&t);
     output(&mut a, 1, tree.root(), "Out.txt", "first");
-    output(&mut a, 3, tree.root(), "out.txt", "second");
+    output(&mut a, 4, tree.root(), "out.txt", "second");
     let failed = a.finish().to_vec();
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(names(t.path()), ["Out.txt"]);
@@ -297,7 +311,7 @@ fn an_output_held_open_is_replaced() {
     // The build saw it.
     tree.learn_shown(tree.root(), &list(t.path())[0]).unwrap();
     output(&mut a, 1, tree.root(), "out.tmp", "new");
-    a.journal(rename(3, tree.root(), "out.tmp", "out"));
+    a.journal(rename(4, tree.root(), "out.tmp", "out"));
     let failed = a.finish().to_vec();
     if std::env::var_os("ACOLA_TEST_FAT").is_some() {
         // No POSIX semantics: an error, and both files stay.
@@ -361,6 +375,7 @@ fn a_directory_is_renamed_while_a_file_in_it_is_uploaded() {
             delta: false,
         },
     });
+    a.journal(set_mtime(4, NodeRef(R | 1)));
     a.data(1, 2, b"c");
     assert!(a.finish().is_empty(), "{:?}", a.failures());
     assert_eq!(fs::read(t.path().join("e").join("f")).unwrap(), b"abc");

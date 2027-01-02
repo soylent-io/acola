@@ -816,6 +816,8 @@ fn session(h: &Handle, s: &Arc<Shared>, opts: &Options) -> Result<()> {
                 }
                 thread::sleep(Duration::from_millis(5));
             };
+            let stopped = || signal().is_some() || h.stopped();
+            pulls.remove_gone(&rules_for(true), &mut replay(), &stopped);
             let r = host.copy_back_until(&mut replay(), &bases, &stop)?;
             for line in r.lines() {
                 say(h, &line);
@@ -1235,6 +1237,7 @@ fn git_session(h: &Handle, s: &Arc<Shared>, opts: &Options, url: &str, rev: &str
     list.push(("deleted_trees", s.deleted.ready()));
     send_exit(h, status, late, &list, &names, None);
     if s.wait(h, Duration::from_secs(600), || s.bye.load(Ordering::SeqCst)) && counts.complete() {
+        git::results::confirmed(&work)?;
         crate::pull::set_unsent(&work, false)?;
     }
     drop(tree_lock);
