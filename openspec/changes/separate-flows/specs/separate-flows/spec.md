@@ -11,6 +11,13 @@ Each session SHALL use connections that no other session uses at the same time.
 - **WHEN** a session starts within 10 minutes of another session's end on the same host
 - **THEN** it reuses that session's idle connection and starts as fast as through a shared one
 
+### Requirement: Idle connections of concurrent sessions
+Connections to one build host beyond the first 6 SHALL close 1 minute after their last session.
+
+#### Scenario: After many builds at once
+- **WHEN** 9 sessions to one build host ran at the same time and ended more than a minute ago
+- **THEN** at most 6 ssh connections of theirs are still open
+
 ### Requirement: Control apart from bulk
 A session SHALL carry control frames and small reads on a connection that carries no bulk data
 once its bulk connection is up.

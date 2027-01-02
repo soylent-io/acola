@@ -193,7 +193,8 @@ background and in predicted order (D12).
   master socket (`ControlMaster=auto`, `ControlPersist`) and `Compression=no`, since it
   compresses itself (D6). The second run then starts in ≈ 275 ms instead of 1.8 s [v].
   The master's socket is `~/.config/acola/ssh/<hash>`, named by a hash of the ssh command and
-  the host (macOS caps socket paths at 104 bytes), with `-T`, `ControlPersist=10m`, and
+  the host (macOS caps socket paths at 104 bytes), with `-T`, `ControlPersist=10m`
+  (1 minute for what concurrent builds add, separate-flows F1), and
   `-v -E <socket>.log` so the cipher can be read from the master's log; `ssh -O check` before
   each start tells whether a master runs, and a new master logs into an emptied file. acola's
   options follow the user's own words, so an option the user gives wins (ssh keeps an option's

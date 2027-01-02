@@ -1,5 +1,5 @@
 //! The launcher (D4, D20, D26): starts the agent on the host through ssh, with acola's own master
-//! socket, `ControlPersist=10m`, `Compression=no`, no tty and D20's cipher order, or through a
+//! socket, `ControlPersist`, `Compression=no`, no tty and D20's cipher order, or through a
 //! connect command. Windows' OpenSSH has no master (change windows-client W7): each lane is a
 //! connection of its own there, a slot only names its log.
 
@@ -17,7 +17,12 @@ use crate::{Error, Result};
 const MASTER: bool = !cfg!(windows);
 
 /// The master stays this long after the last session (D4).
-pub const PERSIST: &str = "10m";
+const PERSIST: &str = "10m";
+/// From slot [`KEPT`] on: what concurrent builds opened would count against the host's limit, 42
+/// connections on macOS, long after their end (separate-flows F1).
+const PERSIST_EXTRA: &str = "1m";
+/// Two builds' connections.
+const KEPT: u32 = 6;
 /// A master log above this size is cut down to its last cipher line.
 const LOG_MAX: u64 = 1 << 20;
 
@@ -26,6 +31,8 @@ const LOG_MAX: u64 = 1 << 20;
 pub struct Control {
     pub socket: PathBuf,
     pub log: PathBuf,
+    /// Its `ControlPersist`.
+    persist: &'static str,
 }
 
 impl Control {
@@ -47,6 +54,7 @@ impl Control {
         Control {
             log: socket.with_extension("log"),
             socket,
+            persist: PERSIST,
         }
     }
 
@@ -56,7 +64,10 @@ impl Control {
         if n == 0 {
             return self.clone();
         }
-        Control::at(PathBuf::from(format!("{}-{n}", self.socket.display())))
+        Control {
+            persist: if n < KEPT { PERSIST } else { PERSIST_EXTRA },
+            ..Control::at(PathBuf::from(format!("{}-{n}", self.socket.display())))
+        }
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -233,7 +244,7 @@ fn options(control: &Control, ciphers: Option<&[String]>, master: bool) -> Vec<S
         opts.extend([
             "ControlMaster=auto".to_string(),
             control_path(control),
-            format!("ControlPersist={PERSIST}"),
+            format!("ControlPersist={}", control.persist),
         ]);
     }
     opts.push("Compression=no".to_string());
@@ -1028,6 +1039,10 @@ mod tests {
         );
         assert!(a.contains(" -o ControlPersist=10m -o Compression=no -o Ciphers=aes256-gcm@openssh.com,chacha20-poly1305@openssh.com -v -E "));
         assert_eq!(p[p.len() - 2..], words(&["box", "acola-agent --x"])[..]);
+        for (slot, persist) in [(0, "10m"), (5, "10m"), (6, "1m"), (63, "1m")] {
+            let o = ssh_options(&c.slot(slot), None);
+            assert!(o.contains(&format!("ControlPersist={persist}")), "{slot}");
+        }
         assert_eq!(c.log, c.socket.with_extension("log"));
         // Another command or host gets another master.
         assert_ne!(

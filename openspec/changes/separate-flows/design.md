@@ -27,6 +27,14 @@
   through an exclusive lock on the slot's lock file, released at the session's end.
 - An idle slot stays up for `ControlPersist` (10 minutes) and the next session takes it, so builds
   run one after another keep the fast start. Concurrent sessions open further slots.
+- Slots from 6 on, past two builds' connections, stay up for 1 minute only. macOS starts an `sshd`
+  per connection, at most 42 at a time (`Instances` in the system's `ssh.plist`, which cannot be
+  changed), and closes further connections at once. [v] 2027-01-02, a macOS build host: 9 builds at
+  once left 27 idle connections for 10 minutes; a smoke run in that time needed about 30 more, and
+  with 42 open `launchd` logged `Could not create new instance of inetd service: 67: Too many
+  processes` and every new login failed. The cost is a handshake per connection when as many
+  builds start together again more than a minute later. With the change [v]: 9 builds at once left
+  27 connections, 6 of them 70 s later, and a smoke run right after had no refused login.
 - Connect commands and the `tcp` transport open a connection per flow the same way.
 - Built (task 2.2): slot 0 is the master socket of before, so a master already up is reused;
   slot `n` is `<socket>-n`, with its own log and forwards file, and `<socket>[-n].lock` held

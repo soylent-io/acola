@@ -33,7 +33,7 @@ A run:
    with `.git`, else the current directory) and its tree id, a random 128-bit id
    kept in the client's registry by the root's volume and file id, so a moved tree keeps it
    (D24). Nothing is written into the tree.
-2. It starts `ssh -T HOST .acola/bin/acola-agent` over its own ssh master (`ControlPersist=10m`,
+2. It starts `ssh -T HOST .acola/bin/acola-agent` over its own ssh master (`ControlPersist`,
    `Compression=no`, the cheapest cipher your ssh configuration allows: D4, D20), so a second run
    starts in about a quarter of a second.
 3. Both sides send HELLO at once; the client then pushes the listings from the root down to the

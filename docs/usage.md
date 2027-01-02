@@ -214,8 +214,10 @@ ssh_command = "ssh -F ~/.ssh/build_config"
 connect = ["virtctl", "ssh", "-n", "builds", "vmi/vm1", "--local-ssh=false", "--command"]
 ```
 
-Over ssh acola keeps a master connection open for 10 minutes after the last session, so the
-next run starts without a new handshake.
+Over ssh each build has up to 3 connections of its own. acola keeps the first 6 to a host open for
+10 minutes after their last session, so the next run starts without a new handshake, and those that
+more builds at once opened for 1 minute. A macOS build host takes 42 ssh connections at a time and
+closes any beyond that at once: about 14 builds.
 
 ### Toolchains on the host
 
@@ -369,7 +371,7 @@ acola --forget buildhost
 
 `--stats` prints after the build's output: transport and cipher, the session's connections (the
 ssh connection slot of lane 0 and of the bulk lanes: each session has its own, and a slot left
-idle is taken again by the next session within 10 minutes), round-trip time and rate, the
+idle is taken again by the next session while it is open), round-trip time and rate, the
 build host's clock offset, the
 time the build waited on the network (metadata and data), requests and misses, content-store
 hits, listings and files pushed ahead of the build (and how many pushed files the build read), results sent and skipped, files of
