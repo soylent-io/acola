@@ -38,5 +38,9 @@ crate is published from the maintainer's machine, with `scripts/publish-crate.sh
 6. `gh variable set CRATES_IO_PUBLISH --body true`. From the next tag on, the release
    workflow's `crates-io` job publishes with a short-lived token from trusted publishing.
 
+A tag whose `crates-io` job stopped halfway cannot be rerun: cargo refuses versions already
+published. Publish the missing crates from `main` instead:
+`gh workflow run release.yml --ref main -f crates_tag=v<version>`.
+
 A version on crates.io can be yanked (`cargo yank --version <version> <crate>`) but never
 replaced: a broken release needs a new version.
