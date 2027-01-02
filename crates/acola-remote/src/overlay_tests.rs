@@ -2383,7 +2383,13 @@ fn the_real_disk_reads_a_unionfs_upper_layer() {
             .args(["-t", "unionfs"])
             .args([&upper, &lower]))
     };
-    let umount = || run(Command::new("umount").arg(&lower));
+    // Forced where it is busy for a moment, as the agent does.
+    let umount = || {
+        let plain = Command::new("umount").arg(&lower).status().unwrap();
+        if !plain.success() {
+            run(Command::new("umount").arg("-f").arg(&lower));
+        }
+    };
     mount();
     let removed = (|| {
         std::fs::remove_file(lower.join("a"))?;
