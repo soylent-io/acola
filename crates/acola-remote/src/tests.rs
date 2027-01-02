@@ -3375,4 +3375,12 @@ fn a_streamed_result_is_taken_or_refused() {
     // Passed without a word: skipped.
     applied(d.0, vec![], vec![]);
     assert_eq!(taken(b"d"), Some(false));
+    // Unless the word comes late, as from older clients.
+    let late = acola_proto::AppliedOutput {
+        content: d.1,
+        node: NodeRef(51),
+        version: 7,
+    };
+    applied(d.0, vec![], vec![late]);
+    assert_eq!(taken(b"d"), Some(true));
 }

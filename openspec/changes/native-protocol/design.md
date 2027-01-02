@@ -433,8 +433,9 @@ background and in predicted order (D12).
 
 ### D7. Priority classes
 
-Classes are strictly ordered. Within a class: shortest remaining first, then oldest (aging), and
-round-robin across files, so one large file cannot starve the others. A job's score is its bytes
+Classes are strictly ordered. The control classes C0 and U0 are first in, first out: their
+messages depend on the earlier ones. Within the others: shortest remaining first, then oldest
+(aging), and round-robin across files, so one large file cannot starve the others. A job's score is its bytes
 left minus twice the bytes its class sent for other files since its file last got a frame; the
 lowest score goes, the oldest first on a tie. So a small file overtakes a large one being sent,
 and a waiting large file gets its turn once its doubled wait outweighs the difference in size.
@@ -455,6 +456,12 @@ tests, task 3.1, 2026-12-04).
     the staged copy went back over the local file when the build wrote it. A range READ answered
     tail first asked again for the chunks still on the way. Test: three DATA pieces of one READ
     and another request's short one leave in offset order (`acola` tests).
+- Control messages leave in the order they were queued.
+  - [v] Changed 2027-01-02: shortest first, a short APPLIED whose sequence passed a file went
+    before the longer one that said the file was placed. The agent took a streamed file as refused:
+    it left one the build had removed on the client, or set the build's last version aside. Found
+    by fsstress in the overlay mode. With an older client, which still reorders them, an output that
+    comes late ends a refusal, which leaves only the moment between the two.
 
 Local → remote:
 

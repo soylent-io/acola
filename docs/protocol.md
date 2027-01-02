@@ -103,7 +103,7 @@ This build: protocol 1, accepting peers from 1.
 
 ## Priority classes
 
-Strictly ordered within a direction. Within a class: shortest remaining first, then oldest, round-robin across files (D7). Bulk classes are paced by the bulk window and may use extra lanes.
+Strictly ordered within a direction. The control classes C0 and U0 are first in, first out; within the others: shortest remaining first, then oldest, round-robin across files (D7). Bulk classes are paced by the bulk window and may use extra lanes.
 
 | Class | Bulk | Messages | Purpose |
 |---|---|---|---|

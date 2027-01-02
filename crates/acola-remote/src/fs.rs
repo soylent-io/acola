@@ -1135,7 +1135,7 @@ impl Fs {
         match self.lock().streaming.results.get(&ino) {
             None => Some(true),
             Some(Answer::Waiting(_)) => None,
-            Some(Answer::Refused) => Some(false),
+            Some(Answer::Refused(_)) => Some(false),
         }
     }
 
@@ -1545,7 +1545,7 @@ struct Streaming {
 enum Answer {
     /// Nothing yet.
     Waiting(Carrier),
-    Refused,
+    Refused(Carrier),
 }
 
 /// The journal operations of a streamed file's result, once they are sent.
@@ -3237,7 +3237,8 @@ impl State {
     }
 
     /// What APPLIED says of streamed results: a file placed reports its content, a failure the
-    /// operation; one passed without either was skipped, as an object it needs had failed.
+    /// operation; one passed without either was skipped, as an object it needs had failed. Older
+    /// clients may send the report of a file placed after one that passes it.
     fn streamed_applied(&mut self, a: &acola_proto::Applied<'_>) {
         let results = &mut self.streaming.results;
         if results.is_empty() {
@@ -3246,7 +3247,7 @@ impl State {
         let failed: HashSet<u64> = a.errors.iter().map(|e| e.seq).collect();
         let placed: HashSet<u64> = a.outputs.iter().map(|o| o.content).collect();
         results.retain(|_, r| {
-            let Answer::Waiting(c) = r else { return true };
+            let (Answer::Waiting(c) | Answer::Refused(c)) = *r;
             if c.close
                 .is_some_and(|(_, content)| placed.contains(&content))
             {
@@ -3255,7 +3256,7 @@ impl State {
             if c.create.is_some_and(|seq| failed.contains(&seq))
                 || (c.close).is_some_and(|(seq, _)| failed.contains(&seq) || a.seq >= seq)
             {
-                *r = Answer::Refused;
+                *r = Answer::Refused(c);
             }
             true
         });

@@ -1,5 +1,6 @@
-//! Priority scheduler (D5, D7): strict order between classes; within a class, shortest remaining
-//! first with aging and round-robin by file; data cut into frames of the link's bulk size.
+//! Priority scheduler (D5, D7): strict order between classes; the control classes first in, first
+//! out, the others shortest remaining first with aging and round-robin by file; data cut into
+//! frames of the link's bulk size.
 
 use std::collections::HashMap;
 
@@ -263,7 +264,12 @@ impl Scheduler {
         let i = class as usize;
         let clock = self.clock[i];
         let queue = &mut self.queues[i];
-        let score = |e: &Entry| e.job.remaining() as i64 - AGE_WEIGHT * (clock - e.mark) as i64;
+        // Control messages depend on the earlier ones: with equal scores the oldest goes.
+        let control = matches!(class, Class::C0 | Class::U0);
+        let score = |e: &Entry| match control {
+            true => 0,
+            false => e.job.remaining() as i64 - AGE_WEIGHT * (clock - e.mark) as i64,
+        };
         // An ordered job waits for the earlier ordered jobs of its key.
         let mut first: HashMap<Option<u64>, u64> = HashMap::new();
         for e in queue.iter().filter(|e| e.job.ordered) {
@@ -407,6 +413,50 @@ mod tests {
         let nodes: Vec<u64> =
             std::iter::from_fn(|| s.pop(|_| true, 64 << 10).map(|p| decode(&p).0)).collect();
         assert_eq!(nodes, [2, 3, 1]);
+    }
+
+    #[test]
+    fn control_messages_keep_their_order() {
+        use acola_proto::{Applied, AppliedOutput, Bye, Exit};
+        // APPLIED: the longer one says a file was placed, the shorter one passes it.
+        let applied = |outputs: usize| {
+            let output = AppliedOutput {
+                content: 1,
+                node: NodeRef(5),
+                version: 1,
+            };
+            Job::message(&LocalMsg::Applied(Applied {
+                seq: 9,
+                errors: vec![],
+                outputs: vec![output; outputs],
+                hashed: vec![],
+            }))
+        };
+        let mut s = Scheduler::new();
+        for outputs in [3, 0, 1] {
+            s.push(applied(outputs));
+        }
+        s.push(Job::message(&LocalMsg::Bye(Bye {})));
+        let mut got = vec![];
+        while let Some(p) = s.pop(|_| true, 4096) {
+            got.push(match LocalMsg::decode(p.ty, &p.body).unwrap() {
+                LocalMsg::Applied(a) => Some(a.outputs.len()),
+                _ => None,
+            });
+        }
+        assert_eq!(got, [Some(3), Some(0), Some(1), None]);
+        s.push(Job::message(&RemoteMsg::Exit(Exit {
+            code: Some(0),
+            signal: None,
+            stats: vec![],
+            cache: None,
+            waits: None,
+        })));
+        s.push(Job::message(&RemoteMsg::Bye(Bye {})));
+        let names: Vec<_> = std::iter::from_fn(|| s.pop(|_| true, 4096))
+            .map(|p| RemoteMsg::decode(p.ty, &p.body).unwrap().name())
+            .collect();
+        assert_eq!(names, ["EXIT", "BYE"]);
     }
 
     #[test]

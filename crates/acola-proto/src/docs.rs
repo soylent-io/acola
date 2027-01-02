@@ -217,8 +217,9 @@ pub fn protocol_md() -> String {
 
     out.push_str("## Priority classes\n\n");
     out.push_str(
-        "Strictly ordered within a direction. Within a class: shortest remaining first, then \
-         oldest, round-robin across files (D7). Bulk classes are paced by the bulk window and \
+        "Strictly ordered within a direction. The control classes C0 and U0 are first in, \
+         first out; within the others: shortest remaining first, then oldest, round-robin across \
+         files (D7). Bulk classes are paced by the bulk window and \
          may use extra lanes.\n\n| Class | Bulk | Messages | Purpose |\n|---|---|---|---|\n",
     );
     for &c in Class::ALL {
